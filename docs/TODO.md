@@ -384,6 +384,31 @@
     是否仍会做、是否会把工具调用数推向不可接受的水平，未测；技能候选 `sk-9af1f787` 自评
     needs-work，未采纳。
 
+- [x] **真实任务循环第 2 轮：中断-接回演练，unknown 步骤的模型侧收口（2026-11-14，本地 Strata）**
+  演练固定：三步任务（建 a/b/c 三个 md → 核对行数 → 写 summary.txt），第 2 次
+  `prts_task_step_begin` 出现时 `taskkill /F` 掉 serve，重启后 `/tasks` → `/task-bind` →
+  问「做到哪一步」。两轮同一脚本（`.rivet/scratch/prts-loop/drill.mjs`）。
+  - **第 1 轮（改造前）**：phase1 6 次调用到 step2 begin；接回 18 次调用。
+    **正面**：未重建 a/b/c（只核对），「不从头再来」成立。**缺陷**：尝试 `step_end` 收口
+    step2 被拒 `step 3 is not 'started'`（启动恢复已把它标 unknown），模型只能**另发新号**——
+    账本最终 8 步里 `#3 step2-verify-linecounts=unknown` 永久悬空、同一业务步骤重复出现在
+    `#3` 与 `#5`，任务仍进了 verifying。根因不是状态机：`retryUnknownStep` 库层早有
+    （`ledger.ts:691`，`L4-crash-recovery.test.ts` 已覆盖「idempotent → model 可 retry」），
+    缺的是**模型侧工具**——机制在库里，执行者够不着。
+  - **改造**：新增 `prts_task_step_retry { stepNo }` → `ledger.retryUnknownStep`；登记进
+    `LEDGER_TOOL_NAMES`（否则会被自动记账，步骤序列被工具自身写操作驱动）；`step_end`
+    说明补「报 STEP_NOT_STARTED 时先 retry，不要另发新号」。
+  - **第 2 轮（改造后）**：phase1 8 次调用、phase2 5 次（120s 内）。模型接回后主动点名
+    「`#5 step2-verify-line-counts` 卡在 **unknown**（重启恢复遗留，一直没收口，账本里悬空）」，
+    并给出正确处置「`prts_task_step_retry 5` 把 unknown 重开，再 `prts_task_step_end 5 succeeded`」
+    ——工具可被发现、可被正确引用。
+  - **未验证（不掩盖）**：第 2 轮的提问是「做到哪一步、下一步该做什么」，模型按「只报告」理解、
+    停在等人指示，**retry 没有被实际执行**；「retry → endStep → claim_done」整条收口链路在
+    真实模型下跑通仍未验。另，两轮 phase2 都在 120s 观察窗内，长任务的接回成本未测。
+  - 验证：`test/runtime/task-step-retry.test.ts`（SR1 unknown 可重开并收口、SR2 非 unknown
+    拒绝且消息点名当前状态）；定向 task-tool / task-loop / task-detail / task-step-retry /
+    task-command 23 pass / 0 fail；`tsc -p .` exit=0。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

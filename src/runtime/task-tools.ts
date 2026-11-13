@@ -60,6 +60,7 @@ export const LEDGER_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   'prts_task_set_resume',
   'prts_task_step_begin',
   'prts_task_step_end',
+  'prts_task_step_retry',
   'prts_task_add_evidence',
   'prts_task_claim_done',
   'prts_task_block',
@@ -707,7 +708,9 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   writeTool(
     'prts_task_step_end',
-    '结束一个已开始的步骤，标记成功或失败。',
+    '结束一个已开始的步骤，标记成功或失败。'
+    + '若步骤在重启恢复中被标为 unknown（工具报 STEP_NOT_STARTED），先用 prts_task_step_retry <stepNo> 重开它再 end——'
+    + '不要为同一件业务另发一个新号（那会让账本里留下永远悬空的 unknown 步骤）。',
     {
       type: 'object',
       properties: {
@@ -733,6 +736,29 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
         outputRef: typeof a.outputRef === 'string' && a.outputRef !== '' ? a.outputRef : undefined,
       })
       return { message: `步骤 ${stepNo} 已结束（${status}）`, task: summarize(ledger.get(taskId)) }
+    },
+  )
+
+  writeTool(
+    'prts_task_step_retry',
+    '把一个因重启恢复被标记 unknown 的步骤重新开始（unknown → started），之后用 prts_task_step_end 正常收口。'
+    + '只有 unknown 可重试；非幂等步骤只有博士能重试（模型调用会被拒）。',
+    {
+      type: 'object',
+      properties: {
+        ...TASK_ID_PARAM,
+        stepNo: { type: 'number', description: '被标记 unknown 的步骤编号（prts_task_get 的步骤列表里可见）' },
+      },
+      required: ['stepNo'],
+      additionalProperties: false,
+    },
+    { task: { type: 'object' } },
+    (c, a) => {
+      const stepNo = Number(a.stepNo)
+      if (!Number.isInteger(stepNo) || stepNo <= 0) throw new Error('prts: stepNo 必须是正整数')
+      const taskId = taskIdOf(c)
+      ledger.retryUnknownStep(c.model, taskId, stepNo)
+      return { message: `步骤 ${stepNo} 已重新开始（unknown → started）`, task: summarize(ledger.get(taskId)) }
     },
   )
 
