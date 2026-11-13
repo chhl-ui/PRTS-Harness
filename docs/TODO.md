@@ -198,6 +198,9 @@
   `PRTS_CLOCK=off` 关闭；测试上下文默认关（`NODE_TEST_CONTEXT`），live 测试用 `PRTS_CLOCK=on` 打开。
   **未做/已知**：`PRTS_CLOCK_STALE_HOURS=0`
   表达不出来（`envNum` 要求 `>0`，传 0 静默回落 2h，已实测）。
+  **2026-11-13 已改判**：搬进专用解析函数 `resolveClockStaleMs`（0 原样返回，
+  消费端 `collectStaleTaskReasons` 显式返回空），并纳入 env 数值解析守卫，
+  改坏会红——见 §J。
   ④「长时间未见」情感事件源已于 2026-11-10 接上（DESIGN-06，见 §G2 ④ 条目）——
   寄生时钟 `onTick`，只写情绪不说话，不占 dailyCap。
   **2026-11-10 补第三路数据源「惦记着的事」**：`MemoryStore.lonelyFacts`（`store.ts`）——
@@ -426,3 +429,38 @@
 
 升级后的验证基线：全量 **848 pass / 0 fail × 3**、`tsc` exit 0、不带 `--force`
 的 `npm install` 也 exit 0（新 lock 自洽）。
+
+## J. env 数值解析守卫（附属说明，2026-11-13）
+
+**不是验收物，是 §G2 ① 两次踩坑的补救**：:199-200 记 `PRTS_CLOCK_STALE_HOURS=0`
+被 `envNum` 静默吃掉、:237 记 `PRTS_CLOCK_SILENT_LIMIT` 是「第二个同类坑」——
+同一判据在文档里写了两次，一次也没拦住。判据写进文档只证明「有人知道」，
+不证明「改坏会红」。所以这次落的是可执行守卫。
+
+**落地**：`src\runtime\env-registry.ts`（登记表 + 三个纯函数
+`scanEnvNumCalls` / `findViolations` / `findGhostEntries` / `findManualListViolations`）
++ `test\runtime\env-zero-registry.test.ts`（G1—G3 自证 + a—d 不变式）。
+
+**覆盖范围（分三种形态，能扫的才扫）**：
+- P1 `envNum('PRTS_X', ...)` 调用点，正则扫描；当前 `src/` 实测 13 个调用点 /
+  12 个名字（复现：`grep -c "envNum(" src\runtime\start.ts`）。全部登记。
+- P2 `MANUAL_NUMERIC_ENV`：手写解析点，正则无法安全识别（同名 env 可能在别处只做
+  字符串比较），人工登记 + 每条带理由。当前 4 项：`PRTS_TURN_TIMEOUT_MS`、
+  `PRTS_TURN_PROGRESS_MS`、`PRTS_CLOCK_SILENT_LIMIT`、`PRTS_CLOCK_STALE_HOURS`。
+- P3（P2 的子类）专用解析函数：`resolveTurnTimeoutMs` / `resolveProgressHintMs` /
+  `parseSilentLimit` / `resolveClockStaleMs`。`zero='means-off'` 的条目必须有
+  `resolver` 且有一条断言证明解析函数真接受 0（d 项），不靠注释自称。
+
+**盲区（写进代码注释，不假装全覆盖）**：不经 `envNum`、又不在 `MANUAL_NUMERIC_ENV`
+里的数值读取点扫不到。典型漏法：`const raw = process.env.PRTS_X` 之后隔几行才
+`Number(raw)`；经通用 helper 中转（名字是参数不是字面量）；名字动态拼出。
+首版靠一次性人工清点 `src/` 下 80 处 `process.env.PRTS_*`（11 文件）挑名单，
+之后靠 code review。扫描器是词法级的，注释/字符串里同形状也算调用点——假红而非假绿。
+
+**同族仍有未改判的（同类坑，登记为 `zero='invalid'`）**：
+`PRTS_CLOCK_MIN_GAP_MS`（`wake-clock-live.test.ts` 传 `'0'` 想表达「不节流」，
+实际被回落成 30 分钟，只因该测只手动 tick 一次才绿）、
+`PRTS_CLOCK_DAILY_CAP`（0 本该是「今天不开口」）、
+`PRTS_CLOCK_INTERVAL_MS`（0 语义上无意义，是 `PRTS_CLOCK=off` 的活）。
+前两者若要支持「用 0 表达」，须各自搬进专用解析函数并由消费端显式处理，
+在那之前它们如实登记为「0 不被接受」，不在表里写假话。
