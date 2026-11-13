@@ -342,6 +342,9 @@
 - [x] **沙箱三档 `/sandbox view|edit|full`**：confine → runner `--mode` → appcontainer 授 RX / RX,W，fs 侧守卫拒写删；`prts-chat.cmd` 切 `appcontainer`（`55339e9`）
 - [x] **工具活动推送 M3**：`attachToolFeed` 把 tools/execute·result 翻成 `type:'tool'` 推给客户端（`77d1307`）；README 修正 local 后端档位语义（`109c1f9`）
 - [x] 全量 **843 pass / 0 fail**（2026-11-06 实测，49.8s），`tsc -p .` exit=0
+- [x] 全量 **1139 pass / 0 fail**（2026-11-14 实测，99.8s，218 文件），`tsc -p .` exit=0
+      ——session-l 挂账的「全量未跑」由此核销；同时修 `scripts/eval-blind-v1.mjs` 后端 banner
+      （原写死「deepseek 官方」，r3-local 本地跑也打官方；现与 `summary.backend` 共用同一判据）
 
 - [x] V1-14 4 项 / V1-06 3 项 / V1-15 2 项 / V1-09 7 项 → `scripts/verify-v1-acceptance.mjs` **16 项全 PASS**（`51e0c72`、`2223c36`）
 - [x] **V1-06 真实链路**：10 条对话 turn → `consolidateFacts` → 重启后 ≥9 可检索；含反证（stub 返回空则测试红）与解析失败不污染（`6ae72da`）

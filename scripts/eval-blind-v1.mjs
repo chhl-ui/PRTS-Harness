@@ -505,8 +505,14 @@ function packageBlind() {
 
 const t0 = Date.now()
 const usageTotal = { inputTokens: 0, outputTokens: 0 }
+// 后端如实标注：`DEEPSEEK_BASE_URL` 覆盖即非官方端点（本地 Strata 等）。
+// 曾写死「deepseek 官方」，r3-local 实为本地跑却打了官方 banner。现在 banner 与
+// summary 共用同一个判据，不会再漂。
+const backendLabel = process.env.DEEPSEEK_BASE_URL
+  ? `local:${process.env.PRTS_LLM_MODEL ?? '?'} @ ${process.env.DEEPSEEK_BASE_URL}`
+  : 'deepseek-official（config 默认模型）'
 console.log(`RUN_DIR=${RUN_DIR}`)
-console.log(`后端：deepseek 官方（生产 profile），模型取 config 默认；人格臂 20×2 + 陷阱 5 + 情感 10`)
+console.log(`后端：${backendLabel}；人格臂 20×2 + 陷阱 5 + 情感 10`)
 
 const r1 = await personaArm('prts')
 if (r1) { usageTotal.inputTokens += r1.usage.inputTokens; usageTotal.outputTokens += r1.usage.outputTokens }
@@ -521,11 +527,8 @@ const packaged = packageBlind()
 const summary = {
   finishedAt: new Date().toISOString(),
   totalMs: Date.now() - t0,
-  // 后端如实标注：DEEPSEEK_BASE_URL 覆盖即非官方端点（本地 Strata 等）。
-  // 曾写死「deepseek-official」，r3-local 实为本地跑的 summary 被误标。
-  backend: process.env.DEEPSEEK_BASE_URL
-    ? `local:${process.env.PRTS_LLM_MODEL ?? '?'} @ ${process.env.DEEPSEEK_BASE_URL}`
-    : 'deepseek-official（config 默认模型）',
+  // 后端如实标注：与上方 banner 同一判据（DEEPSEEK_BASE_URL 覆盖即非官方端点）。
+  backend: backendLabel,
   personaSegments: packaged,
   trapRows: bank.traps.filter((t) => isDone('trap', t.id)).length,
   emotionRows: bank.emotion.filter((s) => isDone('emotion', s.id)).length,
