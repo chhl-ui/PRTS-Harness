@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startRuntime } from '../../src/runtime/start.ts'
 import { runChat, describeOpenTasks } from '../../src/cli/chat.ts'
-import { createTerminalServer, attachToolFeed } from '../../src/runtime/terminal-server.ts'
+import { createTerminalServer, attachToolFeed, serveBanner } from '../../src/runtime/terminal-server.ts'
 import { createOwnerQuery } from '../../src/runtime/owner-query.ts'
 import { ownerTermPipeName, pipeConnect, lineParser, encode, queryErrorPush } from '../../src/runtime/owner-protocol.ts'
 import type { OwnerPush, QueryRequest, QueryResultPush } from '../../src/runtime/owner-protocol.ts'
@@ -345,6 +345,8 @@ test('⑨ 工具活动推送：call/result 成对到达，detail 带截断参数
   }
 })
 
+// 同时是 chat:serve「断开后仍能连上第二次」的验收证据：serve 的 accept 循环与此处同构，
+// 断开只结束本代、回到 accept 等下一个客户端——改这条用例即等于改对 chat-serve 行为的断言。
 test('⑧ 断开重连：同一 runtime 下第二个客户端继续对话，agent 复用', { timeout: 180000 }, async () => {
   const t = makeTmp('pipe-reconnect-')
   const dataRoot = join(t.dir, 'data')
@@ -536,4 +538,37 @@ test('⑪ 查询的拒绝路径与相位：未知 what / memory 缺 query / 审�
     await r.close()
     t.cleanup()
   }
+})
+
+// 横幅是「服务端语义」的文案，必须与本文件的 accept 循环（⑦/⑧ 验的行为）同源。
+// 旧文案「断开后服务退出」曾把排查引向「重连必然 ENOENT」的错误结论（2026-11-14
+// 实测：同一 endpoint 连两次都拿到 /tasks 响应）。
+test('⑫ 启动横幅文案与 accept 循环语义一致', () => {
+  const line = serveBanner('\\\\.\\pipe\\prts-term-0123456789abcdef0123456789abcdef')
+  assert.match(line, /同一时刻/, `横幅应说明「同一时刻只接受一个客户端」，实际 ${JSON.stringify(line)}`)
+  assert.match(line, /继续等下一个/, `横幅应说明断开后服务端继续 accept，实际 ${JSON.stringify(line)}`)
+  assert.ok(line.includes('prts-term-0123456789abcdef'), '横幅应带上真实管道名')
+  assert.ok(
+    !line.includes('断开后服务退出'),
+    '横幅不得声称断开后服务退出——实测断开只结束本代，服务继续 accept 下一个客户端',
+  )
+})
+
+// 入口调用点覆盖不到（chat-serve.ts 是顶层执行脚本，import 就会起服务/退进程），
+// 这里只做源码文本守卫：保证入口用的是 serveBanner，不把文案再写回字面量。
+// 这不是行为覆盖——真跑一遍 chat:serve 的核对见交付报告里的 file:line。
+test('⑫b 入口文本守卫：chat-serve.ts 经 console.error(serveBanner(pipeName)) 打横幅', () => {
+  const source = readFileSync(
+    fileURLToPath(new URL('../../src/cli/chat-serve.ts', import.meta.url)),
+    'utf8',
+  )
+  assert.match(
+    source,
+    /console\.error\(serveBanner\(pipeName\)\)/,
+    'chat-serve.ts 应把横幅交给 serveBanner，避免文案与行为再次分叉',
+  )
+  assert.ok(
+    !source.includes('断开后服务退出'),
+    'chat-serve.ts 里不应残留旧文案字面量',
+  )
 })

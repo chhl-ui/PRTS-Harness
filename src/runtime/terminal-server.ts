@@ -102,6 +102,22 @@ export interface TerminalServerOptions {
   onQuery?: (req: QueryRequest) => Promise<QueryResultPush>
 }
 
+/**
+ * `chat:serve` 启动横幅里的管道行。
+ *
+ * 文案必须与本层的行为同源（见文件头「会话代际：断开 ≠ 关闭」）：**同一时刻**只接受
+ * 一个客户端，但断开只让本代输入流 EOF，服务端继续 `accept()` 下一个。旧文案写成
+ * 「断开后服务退出」，实测与之相反（2026-11-14：同一 endpoint 连两次都拿到 /tasks
+ * 响应），且把排查引向「重连必然 ENOENT」的错误结论。
+ *
+ * 放在本模块而不是 chat-serve.ts：入口是顶层执行脚本（顶层 `process.exit(2)` +
+ * `await startRuntime`），import 就会起服务，断言只能落在可安全 import 的模块上。
+ * 本函数是纯函数，无副作用。
+ */
+export function serveBanner(pipeName: string): string {
+  return `prts chat:serve — 管道：${pipeName}（同一时刻只接受一个客户端；断开只结束本代，服务端继续等下一个客户端）`
+}
+
 export function createTerminalServer(
   pipeName: string,
   options: TerminalServerOptions = {},

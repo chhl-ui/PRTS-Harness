@@ -27,7 +27,7 @@ import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
 import { OWNER_ENDPOINT_FILE, ownerTermPipeName, queryErrorPush } from '../runtime/owner-protocol.ts'
 import type { QueryRequest, QueryResultPush } from '../runtime/owner-protocol.ts'
-import { createTerminalServer, attachToolFeed } from '../runtime/terminal-server.ts'
+import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
 import { createOwnerQuery } from '../runtime/owner-query.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { profileEnv, readProfileIfPresent } from '../runtime/model-profile.ts'
@@ -79,7 +79,7 @@ mkdirSync(dataRoot, { recursive: true })
 writeFileSync(tmpPath, JSON.stringify({ pipe: pipeName, pid: process.pid, startedAt: Date.now() }), 'utf8')
 renameSync(tmpPath, endpointPath)
 console.error(`prts chat:serve — 端点已发布：${endpointPath}`)
-console.error(`prts chat:serve — 管道：${pipeName}（只接受一个客户端；断开后服务退出）`)
+console.error(serveBanner(pipeName))
 
 const app = await startRuntime({
   configPath,
