@@ -160,12 +160,46 @@ export function resolveTurnTimeoutMs(): number {
   return Math.floor(n)
 }
 
-/** 等回合收敛：followup 后 status 仍可能是 idle，必须给 kick 留时间。 */
-export async function waitIdle(agent: { status: string }, ms = resolveTurnTimeoutMs()): Promise<boolean> {
+/**
+ * 回合内「还在等」的提示阈值（毫秒）。
+ *
+ * 为什么需要：`agent.followup` 之后只有 `agent/assistant-stream` 能把内容流出去。
+ * 后端不可达时一个 delta 都没有，人要盯着空屏等满 `resolveTurnTimeoutMs()`（默认 120s）
+ * 才知道没跑起来——这段时间里「在等」和「卡死」在终端上完全同形。
+ *
+ * 0 或负数表示**显式关闭**（与超时不同：超时配 0 会让每回合都判失败，提示关掉只是少一行字）。
+ * 非数字、NaN、Infinity 等非法值回落默认 20s——宁可多一行提示，也不要静默失去可见性。
+ */
+export function resolveProgressHintMs(): number {
+  const raw = process.env.PRTS_TURN_PROGRESS_MS
+  if (raw === undefined || raw.trim() === '') return 20_000
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return 20_000
+  if (n <= 0) return 0
+  return Math.floor(n)
+}
+
+/**
+ * 等回合收敛：followup 后 status 仍可能是 idle，必须给 kick 留时间。
+ *
+ * `onStall` 是纯轮询回调：本函数不知道「多久没输出」，也不判断该不该提示——
+ * 时间基准由调用方维护（`runChat` 在 delta 出口更新 lastOutputAt），这里只按 50ms
+ * 的轮询节奏把机会递出去。不传时零副作用（`src/runtime/subtask.ts` 的子会话路径、
+ * 既有超时测试都是这个形态）。回调抛错被吞掉：一条提示不该终止回合。
+ */
+export async function waitIdle(
+  agent: { status: string },
+  ms = resolveTurnTimeoutMs(),
+  onStall?: (elapsedMs: number) => void,
+): Promise<boolean> {
   await new Promise((r) => setTimeout(r, 150))
   const t0 = Date.now()
   while (Date.now() - t0 < ms) {
     if (agent.status === 'idle' && Date.now() - t0 > 200) return true
+    const elapsed = Date.now() - t0
+    if (onStall !== undefined) {
+      try { onStall(elapsed) } catch { /* 提示失败不终止回合 */ }
+    }
     await new Promise((r) => setTimeout(r, 50))
   }
   return false
@@ -1201,6 +1235,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
   let streamed = ''
   /** 当前 attempt 累积到的完整文本；换 attempt 即重置（重试会从头重发 delta）。 */
   let attemptText = ''
+  /**
+   * 最后一次有模型输出出口被触碰的时刻（毫秒）。进度提示的唯一时间基准：
+   * `waitIdle` 只轮询、不观测输出，所以「多久没动静」必须在这里维护。
+   */
+  let lastOutputAt = Date.now()
   let attemptId: AssistantStreamFrame['attemptId'] | undefined
   // 续接已有会话时，日志里已有历史 assistant 消息；seenSeq 必须从当前最大 seq 起，
   // 否则重连后的第一轮会把旧回复当成新回复再打一遍。
@@ -1223,6 +1262,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     if (delta === '') return
     attemptText += delta
     streamed += delta
+    lastOutputAt = Date.now()
     if (deps.onAssistantDelta !== undefined) deps.onAssistantDelta(delta)
     else deps.out(delta)
     // 模型文本出口见上：回调与 out 二选一，不可双写（否则 host 通道会混入模型文本）。
@@ -1556,11 +1596,29 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       }
       streamed = ''
       attemptText = ''
+      // 本回合的进度提示状态：时间基准是本回合最后一次模型输出（followup 起算）。
+      lastOutputAt = Date.now()
+      const progressHintMs = resolveProgressHintMs()
+      let stallHinted = false
+      const stallHint = (): ((elapsedMs: number) => void) | undefined => {
+        if (progressHintMs <= 0) return undefined
+        return () => {
+          if (stallHinted) return
+          const silentMs = Date.now() - lastOutputAt
+          if (silentMs < progressHintMs) return
+          stallHinted = true
+          // 只走 out，不进 replies / onAssistantDelta：这句说的是「还在等」，
+          // 不是模型说的话。REPL 直跑时它与模型文本同在一个 stdout，唯一的区分手段
+          // 是 `[prts]` 前缀（本文件既有惯例）；chat-serve 那边还有 host 通道分流。
+          deps.out(`[prts] 已等待 ${Math.round(silentMs / 1000)}s 尚未收到模型输出，回合仍在等待`
+            + '（后端可能未响应；上限见 PRTS_TURN_TIMEOUT_MS）\n')
+        }
+      }
       agent.followup(createUserMessage({
         content: [{ type: 'text', text: line }],
         source: { kind: 'user' },
       }))
-      const settled = await waitIdle(agent)
+      const settled = await waitIdle(agent, resolveTurnTimeoutMs(), stallHint())
       if (!settled) deps.out('[prts] 回合未在时限内收敛，已放弃等待')
       // 日志兜底：某 provider 只发完整 block 不发 text-delta 时全靠它。
       // 会话日志的 assistant/message 可能晚于 status 变 idle 落盘，所以要多试几次；
