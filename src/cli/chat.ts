@@ -1515,7 +1515,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runTaskCommand(deps, sessionId, line.slice('/task'.length).trim())
         continue
       }
-      if (line.startsWith('/task-approve')) {
+      // 命令边界必须带空格：裸前缀会把 `/task-approvexx` 当成 `/task-approve`、
+      // `/rejectxxx` 当成 `/reject`（理由取 x）去执行——错打一条命令的后果是
+      // 执行了一个破坏性动作，而不是报未知命令。2026-11-14 PRTS 自己的文档审计发现
+      // 这三条与其余 23 条不一致，`test/cli/command-boundary.test.ts` 钉住。
+      if (line === '/task-approve' || line.startsWith('/task-approve ')) {
         await runTaskApprove(deps, line.slice('/task-approve'.length).trim(), sessionId)
         continue
       }
@@ -1559,7 +1563,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runAccept(deps, line.slice('/accept'.length).trim(), sessionId)
         continue
       }
-      if (line.startsWith('/reject')) {
+      if (line === '/reject' || line.startsWith('/reject ')) {
         await runReject(deps, '', line.slice('/reject'.length).trim(), sessionId)
         continue
       }
@@ -1567,7 +1571,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runCancel(deps, line.slice('/cancel'.length).trim(), sessionId)
         continue
       }
-      if (line.startsWith('/budget')) {
+      if (line === '/budget' || line.startsWith('/budget ')) {
         await runBudget(deps, '', line.slice('/budget'.length).trim(), sessionId)
         continue
       }

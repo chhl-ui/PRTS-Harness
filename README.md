@@ -90,16 +90,20 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | --- | --- |
 | `/task <目标>` | 建任务并**直接激活**、绑定当前会话（owner 通道）；`/task-approve` 只处理 draft，对它无效。完成裁决走 `/accept` |
 | `/task-approve [taskId]` | 批准本会话待批的任务（省略 id 时用本会话最近一个 draft） |
-| `/tasks` | 列账本里的任务 |
+| `/tasks [--all]` | 列**未结**任务（draft/active/blocked/verifying），每行带步骤进度与 unknown 数；`--all` 列全部（含终态） |
 | `/accept [taskId]` · `/reject <理由>` · `/cancel [taskId]` · `/budget [JSON]` | 裁决与预算；省略 taskId 时作用于本会话进行中的任务 |
 | `/memory <检索词>` | 检索长期记忆 |
 | `/forget <id,...> [--yes]` · `/forget-session <sessionId,...> [--yes]` · `/correct <factId> <新内容>` | 记忆删除与纠正 |
 | `/intent [list [--all] \| cancel <id,...>]` | 前瞻意图 |
 | `/persona [预设名]` | 人格预设；切换后需重启 `prts chat`（人格在启动时装配） |
-| `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt\|reject\|retire\|restore <id> [理由]]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条 |
+| `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出 |
 | `/model <预设名>` | 模型后端；切换后需重启 `chat:serve`（窗口在启动期定） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session |
 | `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话 |
+| `/task-bind <taskId>` | 把已有未结任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft） |
+| `/step-retry <taskId> <stepNo>` | 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有 owner 能重试，模型侧会被拒） |
+| `/step-end <taskId> <stepNo> <succeeded\|failed>` | 结束一个已 started 的步骤（与 `/step-retry` 配套收口） |
+| `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次 |
 | `/dispatch <任务>` | 分派给 worker，只回摘要 |
 | `/exit` · `/quit` | 退出 |
 

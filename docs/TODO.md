@@ -511,6 +511,23 @@
   - **遗留观察**：情绪 reason 仍记「在场技能：sk-9a4d0782」——`minScore=2` 只是挡住单 token
     噪声，「继续/任务」这类多 token 组合仍在线上。想更严需要停用词或 IDF（已知未做）。
 
+- [x] **让 PRTS 审自己的文档：发现 3 条命令边界缺陷（2026-11-14）**
+  发布真实审计任务：核对 README 命令表与 `src/cli/chat.ts` 实现，分三组列差异、每条带
+  file:line。它在 36 次工具调用里自行写 `.verify\cite-check.ps1` 校验引用行号，产出
+  `C:\prts-workspace\doc-audit.md`：
+  - **组一**（README 有、代码没有）：**0 条**；
+  - **组二**（代码有、README 表没有）：**4 条**——`/task-bind`、`/step-retry`、`/step-end`、
+    `/clock`；我方独立 `grep -c` 复核四条在 README 全文命中数均为 0，属实；
+  - **组三**（说明与实现不符）：6 条，前三条核对为真——`/tasks` 说明未写「默认只列未结」；
+    `/skill` 的 `[理由]` 写成可选而实现必填（`chat.ts:1278`「理由必填」）；
+    `/task-approve` / `/reject` / `/budget` 用**裸前缀**匹配（`chat.ts:1518/1562/1570`），
+    其余 23 条是 `line === 'cmd' || line.startsWith('cmd ')`。
+  - **第三条是代码缺陷不是文档问题**：`/rejectxxx` 会被判成拒绝、理由取 `xxx`。
+    `test/cli/command-boundary.test.ts` CB1 复现——错打一条命令把 verifying 任务退回了
+    active（CB2/CB3 同类）。修法：三处统一为带空格边界，CB1—CB4 钉住（CB4 保证正常写法仍生效）。
+  - **文档**：README 补 4 条命令、`/tasks` 加 `--all` 与「默认只列未结」、`/skill` 理由改必填。
+  - 验证：`test/cli/*` 118 pass / 0 fail；`tsc -p .` exit=0。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。
