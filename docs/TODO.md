@@ -445,6 +445,22 @@
   - 验证：`step-retry-command` SRC3（verifying 下 owner 可重开）/ SRC4（`/step-end` 闭合）；
     `test/ledger/*` + step-retry-command 36 pass / 0 fail；`tsc -p .` 未报告错误。
 
+- [x] **未结任务的可见性与演练清账（2026-11-14）**
+  五轮演练堆了 6 个残留任务，而 `/tasks` 只打印 `id  phase` 两列、启动提示
+  `describeOpenTasks` 只列 `draft/active/blocked`——**verifying 完全不出现**，而堆积的
+  正是 verifying（等裁决）。真实运行实测：启动提示报 3 个，实际未结 9 个。
+  - `renderTaskLine`（导出纯函数）：一行给 id / 相位 / 步骤进度（`7/8 步（1 unknown）`）/ 标题；
+    `/tasks` 与启动提示共用同一渲染。
+  - `describeOpenTasks` 相位集合加 `verifying`；`/tasks` 默认只列未结、`--all` 看全部——
+    带标题后终态任务会与待办混成一团（实测 9 行里混着 2 个 done、1 个 cancelled）。
+  - **清账**：用 `/cancel` 逐条取消本轮演练产生的 6 个任务（`task-bf62a0c8` /
+    `task-48c1e92d` / `task-4761178f` / `task-819ec056` / `task-ce51949a` / `task-08b79bd0`）。
+    账本现状：active 2 / cancelled 7 / done 4 / draft 1 / **verifying 0**。
+    未动更早会话留下的 3 个（`task-56357bdf` 32/32 步、`task-42ea2339` 0 步、
+    `task-c619b6c4` draft）——不属于本次演练，处置留给博士。
+  - 验证：`test/cli/tasks-list.test.ts`（TL1 行格式含进度与 unknown、TL2 verifying 计入未结）；
+    `test/cli/*` 114 pass / 0 fail；`tsc -p .` exit=0；真实运行 `/tasks` 输出确认新格式。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

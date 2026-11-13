@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Ledger } from '../ledger/index.ts'
+import type { Ledger, TaskSnapshot } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
 import { findForOwner, forgetFlow, correctFlow } from '../memory/forget-flow.ts'
 import { listSessions, renderSessionLine } from '../runtime/session-table.ts'
@@ -327,17 +327,42 @@ export interface ChatResult {
  * 不含审批应答：本组合下审批不可达（见文件头）。
  */
 /**
- * 列出未结任务作为启动线索：draft（待批准）、active、blocked。
+ * 一条任务行的统一渲染（`/tasks` 与启动提示共用）。
+ *
+ * 只给 `id  phase` 时博士看不出它是谁、做到哪——五轮演练后账本堆了 6 个未结任务，
+ * 每行都要再敲一次 `prts_task_get` 才能判断该 accept 还是 cancel。
+ * 一行里给四件事：id、相位、步骤进度（含 unknown 悬空数）、标题。
+ */
+export function renderTaskLine(
+  t: TaskSnapshot,
+  steps: readonly { status: string }[],
+): string {
+  const title = t.title.length > 40 ? `${t.title.slice(0, 40)}…` : t.title
+  const closed = steps.filter((s) => s.status === 'succeeded' || s.status === 'failed').length
+  const unknown = steps.filter((s) => s.status === 'unknown').length
+  const progress = steps.length === 0
+    ? '0 步'
+    : `${closed}/${steps.length} 步${unknown > 0 ? `（${unknown} unknown）` : ''}`
+  return `  ${t.id}  ${t.phase.padEnd(9)} ${progress.padEnd(22)} ${title}`
+}
+
+/** 未结相位（启动提示与 `/tasks` 默认视图共用）。verifying = 模型已声明完成、等博士裁决。 */
+const OPEN_TASK_PHASES = ['draft', 'active', 'blocked', 'verifying'] as const
+
+/**
+ * 列出未结任务作为启动线索：draft（待批准）、active、blocked、**verifying（等裁决）**。
  * **只列出，不自动恢复**——恢复必须由博士显式动作（对应前瞻记忆的线索触发，
  * 而不是后台轮询）。已终结的（done / cancelled / stopped-by-owner）不出现。
+ *
+ * verifying 原先被漏掉：它正是「模型已声明完成、等博士裁决」的未结状态，实测堆积的
+ * 正是这一类——不列出来等于把最需要处理的那部分任务藏起来。
  */
 export function describeOpenTasks(ledger: Ledger): string {
-  const phases = ['draft', 'active', 'blocked'] as const
-  const open = phases.flatMap((phase) => ledger.list({ phase }))
+  const open = OPEN_TASK_PHASES.flatMap((phase) => ledger.list({ phase }))
   if (open.length === 0) return ''
   const lines = [`[prts] 未结任务 ${open.length} 个：`]
   for (const t of open) {
-    lines.push(`  ${t.phase.padEnd(8)} ${t.id}  ${t.title}`)
+    lines.push(renderTaskLine(t, ledger.steps(t.id)))
   }
   lines.push('  用 /task-approve <id> 批准草案；用 /task-bind <id> 把已有任务接回本会话。')
   lines.push('  用 /step-retry <taskId> <stepNo> 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有你能重试）。')
@@ -794,17 +819,23 @@ async function runCorrect(deps: ChatDeps, arg: string): Promise<void> {
   }
 }
 
-async function runTasks(deps: ChatDeps): Promise<void> {
-  if (deps.ledger === undefined) {
+async function runTasks(deps: ChatDeps, arg = ''): Promise<void> {
+  const ledger = deps.ledger
+  if (ledger === undefined) {
     deps.out('[prts] 未配置 ledger，/tasks 不可用\n')
     deps.onIdle?.()
     return
   }
-  const tasks = deps.ledger.list()
+  // 默认只列未结：终态任务（done/cancelled）带标题后会与待办混成一团，
+  // 真正的待办反而被淹（2026-11-14 真实运行：9 个未结里混着 2 个 done 1 个 cancelled）。
+  const all = arg.trim() === '--all'
+  const tasks = all ? ledger.list() : OPEN_TASK_PHASES.flatMap((phase) => ledger.list({ phase }))
   if (tasks.length === 0) {
-    deps.out('[prts] 账本里还没有任务\n')
+    deps.out(all ? '[prts] 账本里还没有任务\n' : '[prts] 没有未结任务（/tasks --all 看全部）\n')
   } else {
-    for (const t of tasks) deps.out(`  ${t.id}  ${t.phase}\n`)
+    deps.out(all ? `[prts] 全部任务 ${tasks.length} 个：\n` : `[prts] 未结任务 ${tasks.length} 个：\n`)
+    for (const t of tasks) deps.out(renderTaskLine(t, ledger.steps(t.id)) + '\n')
+    deps.out('  裁决：/accept <id> · /reject <理由> · /cancel <id>；步骤收口：/step-retry · /step-end\n')
   }
   deps.onIdle?.()
 }
@@ -1540,8 +1571,8 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runBudget(deps, '', line.slice('/budget'.length).trim(), sessionId)
         continue
       }
-      if (line === '/tasks') {
-        await runTasks(deps)
+      if (line === '/tasks' || line.startsWith('/tasks ')) {
+        await runTasks(deps, line.slice('/tasks'.length).trim())
         continue
       }
       // ---- Wave 3：会话表（live ∪ disk），只读 ----
