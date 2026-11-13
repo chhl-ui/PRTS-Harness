@@ -64,7 +64,7 @@
 | V1-07 主动回忆 | ✅ | ❌ | 7 天试用 ≥70% 恰当（需真实使用） |
 | V1-08 上下文 | ✅ | ⚠️ | ① 超窗口 3 倍 + 5 约束 **2026-11-14 实跑 PASS**（A1/A2/A3）；② 跨天未完成事项未验。产品路径 `maxTokens` 已修（C1—C3 守） |
 | V1-09 进化 | ✅ | ✅ | propose→evaluate→adopt→retire→restore + 人格核心守卫（验收脚本 7 项） |
-| V1-10 干活 | ✅ | ✅ | 2026-11-09 真机跑通（`docs/v1-10-real-tasks-2026-11-09.md`）：日常＝磁盘盘点 `task-adb68f47`（33 步全成功、报告 3,824B、SHA256 与账本逐字符一致）；科研＝谐振子基态 `task-5df74571`（29 步全成功、E₀=0.50000000019、**独立实现 0.500000000191**、收敛比 4.000 对应 h²）。两条都 verifying→done。**resume 路径 2026-11-14 验证**：经 `chat:serve` 所有者通道建任务（`task-56357bdf`）→ `/task-approve` 转 active → 中途 SIGKILL serve → 重起后 `/tasks` 仍见 `active`、`/task-bind` 接回成功（同一 endpoint 连两次都拿到响应，账本状态不随客户端代际丢失）。**接回后行为**：同一连接内追问「你做到哪一步」，模型**没有从头重跑**（不重建任务、不重做复核），先调 `prts_task_list`/`prts_task_get` 找账本；因该任务被中断在「已批准、未执行」、账本里 0 步，它转去翻 `core.sqlite` 摸索 **34 次工具调用**后触发 `[prts] 回合未在时限内收敛`。**结论：接回链路通、「不从头再来」成立**；新缺口是**账本无步骤时模型无法快速确认「这任务还没开始」**，只能自己写 sqlite 脚本到处找 |
+| V1-10 干活 | ✅ | ✅ | 2026-11-09 真机跑通（`docs/v1-10-real-tasks-2026-11-09.md`）：日常＝磁盘盘点 `task-adb68f47`（33 步全成功、报告 3,824B、SHA256 与账本逐字符一致）；科研＝谐振子基态 `task-5df74571`（29 步全成功、E₀=0.50000000019、**独立实现 0.500000000191**、收敛比 4.000 对应 h²）。两条都 verifying→done。**resume 路径 2026-11-14 验证**：经 `chat:serve` 所有者通道建任务（`task-56357bdf`）→ `/task-approve` 转 active → 中途 SIGKILL serve → 重起后 `/tasks` 仍见 `active`、`/task-bind` 接回成功（同一 endpoint 连两次都拿到响应，账本状态不随客户端代际丢失）。**接回后行为**：同一连接内追问「你做到哪一步」，模型**没有从头重跑**（不重建任务、不重做复核），先调 `prts_task_list`/`prts_task_get` 找账本；因该任务被中断在「已批准、未执行」、账本里 0 步，它转去翻 `core.sqlite` 摸索 **34 次工具调用**后触发 `[prts] 回合未在时限内收敛`。**结论：接回链路通、「不从头再来」成立**；当轮暴露的缺口是**账本无步骤时模型无法快速确认「这任务还没开始」**，只能自己写 sqlite 脚本到处找 34 次。**该缺口已由 `510d574` 修复，同日复用同一场景做工具序列实测复核**（原始证据：`.rivet/scratch/v1-10-proof/`——`client.mjs` 脚本客户端 + `serve-A|B|C.log` + `events-B|C.jsonl`；serve 环境 `PRTS_TURN_TIMEOUT_MS=900000`）：建草案 `task-42ea2339`（统计 `C:\prts-workspace` 下 .txt 数量写 report.txt）→ `/task-approve` 转 active（账本 0 步）→ `taskkill /F` 中断 serve（端点残留指向死 pid）→ 重启 serve → `/tasks` 仍见 active → `/task-bind` 接回 → 问「这个任务做到哪一步了？」。**两轮都是 2 次工具调用**：轮 1 = `prts_task_list`（首次）→ `prts_task_get{taskId: task-42ea2339…}` → 10.4s 收敛；轮 2 = `prts_task_list` → `prts_task_get{}`（空参数，靠会话绑定寻址）→ 4.4s 收敛；**两轮均正常收到 turn-end（settled=true，非时限截断），工具序列里没有 sqlite / pwsh / grep / 文件搜索中的任何一次调用**。对比记的 34 次 → **2 次**。注意**首个被调工具是 `prts_task_list` 而不是 `prts_task_get`**：模型先 list 定位「当前任务」，第二步才 get 取现场；语义正确但多一次往返，要让「首个工具即 get」成立需在会话已绑定时引导跳过 list（未做，未新开条目）。答复文本两轮都直接给出「未开工 / 账本 0 步 / 0 条证据 / rev」并列出待定口径（递归、隐藏目录、report.txt 自身是否计入），没有重建任务、没有重做复核，接回链路与不重做结论在 2 轮里都复现。**局限**（不掩盖）：这 2 轮的任务都停在「0 步」形态，只覆盖「中断在未执行」这一种 resume；「中断在步骤中途」的工具序列未测。另外客户端脚本对 `/tasks` 的等待条件先被服务端启动 hint（`未结任务 N 个`）满足，故 `/tasks` 命令自身输出未单独断言——不影响工具序列与次数结论 |
 | **V1-11 语音** | ❌ **零代码** | ❌ | **已移出初版，见 §G** |
 | V1-12 停止权与导出 | ✅ | ⚠️ | 导出导入 12 项核对过；**停机权未验**（等真实误报率） |
 | V1-13 连续使用 | ✅ | ❌ | 7 个跨日周期（自动化部分已有，人工待） |
@@ -111,16 +111,39 @@
       在服务端路径上**均不成立**。
       **真正的缺陷是延迟**：默认 120s 超时下，这 120 秒里只有 `phase:'idle'`，用户无从
       判断是「模型在思考」还是「后端没起来」，120 秒后才收到那行超时文案。
-      修法因此不是「补空回复兜底」（已有，且已验证生效），而是**让不可达快速可见**：
-      低成本做法是回合开始后 N 秒仍无任何 delta 时 push 一条进度提示（不终止回合）；
-      彻底做法是启动时对 `baseUrl` 探一次 `/models` 并在失败时打印警告
-      （`createOllamaProbe` 已有同类实现可复用），但中途挂掉仍得靠前者。
-      两条都未实现。
-- [ ] **`chat:serve` 的管道提示与行为不符**（2026-11-14 实测）：启动打印
+      修法因此不是「补空回复兜底」（已有，且已验证生效），而是**让不可达快速可见**。
+      **已落地（2026-11-13）**：`waitIdle` 增加第三可选参 `onStall`（纯轮询回调，不传则零副作用），
+      `runChat` 用 `lastOutputAt` + `stallHinted` 保证一轮只提示一次；阈值 `PRTS_TURN_PROGRESS_MS`
+      （默认 20000，`<=0` 关闭，非法值回落默认）。提示只走 `deps.out`（`[prts]` 前缀），
+      不进 `replies`/`onAssistantDelta`，不终止回合、不改 settled、不新增轮次。
+      验证：`test/cli/turn-progress-hint.test.ts` 5/5 绿（13.9s）；全量 1154 pass / 0 fail。
+      **仍未做**：启动时对 `baseUrl` 探一次 `/models` 的彻底做法（`createOllamaProbe` 可复用），
+      以及「中途挂掉」的独立检测——前者只覆盖启动期，后者目前只有上面的 20s 提示。
+- [x] **「error 提前收敛回合」这条路已被实测证伪**（2026-11-13 时间线探针）：
+      曾有一个假设——`agent/error` 已经产生，但 `waitIdle` 唯一判据是 `agent.status==='idle'`，
+      所以让 error 让回合提前收敛就能消除静默。探针（`.rivet/scratch/` 一次性脚本，指向
+      `127.0.0.1:1` 必然 ECONNREFUSED，`PRTS_TURN_TIMEOUT_MS=12000`，每 200ms 采样 status）
+      实测时间线：**`agent/error` 发生在 15398ms**；`status` 从 200ms 到 15454ms **全程 running**，
+      只变了一次 `running → idle`；`settled=false`；总时长 15518ms。
+      结论：**error 产生在回合即将结束的那一刻，不早于 `waitIdle` 超时**（12s 超时 + 最多 3s
+      日志兜底 ≈ 15s，对得上）——没有可以提前收敛的信号，`waitIdle` 的判据没有错。
+      `AgentStatus` 也只有 `idle|running`（`node_modules/@deepseek-ai/dsh-agent/runtime-types.d.ts:115`），
+      不存在「status 卡在别的值」这回事。
+      真正的延迟在**上游 provider**：ECONNREFUSED 本应立即失败，实测要 ~15s 才 emit `agent/error`
+      （疑为重试/退避，未定位到具体参数）。这条决定了一件事：`PRTS_TURN_PROGRESS_MS` 默认 20000
+      在「15s 就失败」的场景下**来不及触发**，只有默认 120s 超时才用得上——若要让短超时场景也有
+      反馈，阈值应低于 provider 的失败延迟，或改成「可配 + 按超时比例联动」，两者都未做。
+- [x] **`chat:serve` 的管道提示与行为不符**（2026-11-14 实测，2026-11-13 修复）：启动打印
       「（只接受一个客户端；断开后服务退出）」，但实测客户端断开后服务端继续 `accept()` 下一个
       ——同一 endpoint、同一管道名连两次，两次都拿到 `/tasks` 响应。
       文案会把排查引向「重连必然 ENOENT」的错误结论（本轮就被它误导过一次）。
-      要改的是文案，不是逻辑：真实语义是「同一时刻只服务一个客户端；断开只结束本代，服务继续等下一个」
+      要改的是文案，不是逻辑：真实语义是「同一时刻只服务一个客户端；断开只结束本代，服务继续等下一个」。
+      **已修**：文案抽成 `src/runtime/terminal-server.ts:117` 的纯函数 `serveBanner(pipeName:)`，
+      `src/cli/chat-serve.ts:82` 改为调用它。抽出来的原因是 `chat-serve.ts` 是顶层执行脚本
+      （顶层 `process.exit(2)` + `await startRuntime`），`test/` 下无任何文件 import 它，
+      文案断言只能落在可安全 import 的模块上。「调用点是否真的调用了」**无法被测试覆盖**，
+      只能靠人工核对上面那个 file:line。行为对照复用 `test/runtime/terminal-pipe.test.ts`
+      既有的「⑧ 断开重连」用例。
 - [x] **V1-06 的提炼质量（2026-11-13，Strata 真机）**：`scripts/verify-v1-06-extract.mjs` 全判据走完——
   12 turn（10 事实 + 2 噪声）→ `OpenAIGenerator`→Strata `consolidateFacts` → 命中 10/10（判据 ≥9）、
   多余抽取 0 条、重启后 10/10 可检；3 条带更正标记的对话 turn 经**真实抽取**触发 `supersedeSameSlot`
