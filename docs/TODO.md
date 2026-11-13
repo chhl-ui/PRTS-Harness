@@ -461,6 +461,22 @@
   - 验证：`test/cli/tasks-list.test.ts`（TL1 行格式含进度与 unknown、TL2 verifying 计入未结）；
     `test/cli/*` 114 pass / 0 fail；`tsc -p .` exit=0；真实运行 `/tasks` 输出确认新格式。
 
+- [x] **真实任务循环第 5 轮：完整链路 `/task` → 执行 → claim_done → `/accept` → done（2026-11-14）**
+  此前几轮演练都停在 `verifying`，accept 之后的链路从未在真实后端跑过。本轮补上：
+  - 任务：在 `C:\prts-workspace\accept-drill\` 写 README.md（三段、≥8 行）。模型 11 次工具
+    调用完成（`step_begin` → `write` → `pwsh` → `read` → `add_evidence` → `step_end` →
+    `note` → `claim_done`），产物 10 行、三段与三个要点齐全、内容准确描述账本流程。
+  - `/accept`：先打印「步骤 5（成功 5 / 失败 0），证据 1 条」，再 `已验收（done）`；
+    脚本实测 `phaseBefore=verifying` → `phaseAfter=done`。
+  - **验收后的链路真的触发了**：`emotion_events` seq37
+    `actor={kind:'system',component:'skill-outcome'}`、
+    `payload={label:'欣慰', valence:0.5, arousal:0.35, reason:'任务 … 验收通过；在场技能：sk-9a4d0782…'}`；
+    `emotion_state` 同步为「欣慰 / 0.5」。即 DESIGN-05「学习→情感」在真实验收路径上生效。
+  - **顺带发现（未改）**：技能库现有 5 条，其中 `sk-9a4d0782`「博士说「继续」时，先列未结任务
+    再谈别的」与 `sk-660a94b8`「统计报告用不动点口径」是模型在演练中自主 propose/adopt 的；
+    每轮都被 `skill.offered` 注入——写 README 的任务也拿到了「先列未结任务」这条。
+    技能注入目前不筛任务相关性，是否该筛属于产品决策，未动。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。
