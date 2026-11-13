@@ -62,7 +62,7 @@
 | V1-05 情感 | ✅ | ✅（机制） | 系统侧生产者已补（`ea23bcf`）：轮次失败自动写「受挫」，10 分钟节流，写失败不拖垮上报；**接线段已有 live 测试**（`test/runtime/emotion-wiring.test.ts`，摘掉 `start.ts` 的 `onReport` 即红）；owner 入口 `prts emotion`；2026-11-10 重跑 10/10 有回复（deepseek），**打分未做**，随当轮盲评整体记未过（VERDICT-2026-11-10.md） |
 | V1-06 记忆 | ✅ | ✅ | 链路（`6ae72da`）+ **提炼质量已验**（`scripts/verify-v1-06-extract.mjs`，2026-11-13 Strata 真机）：10 件自然措辞被告知→真模型抽取命中 10/10、0 幻觉、重启后 10/10 可检；3 条对话内更正全部真取代（superseded_by）；3 条删除全生效。7/7 项 |
 | V1-07 主动回忆 | ✅ | ❌ | 7 天试用 ≥70% 恰当（需真实使用） |
-| V1-08 上下文 | ✅ | ❌ | 超窗口 3 倍 + 跨天未完成事项（成本最高的自动化项） |
+| V1-08 上下文 | ✅ | ⚠️ | ① 超窗口 3 倍 + 5 约束 **2026-11-14 实跑 PASS**（A1/A2/A3）；② 跨天未完成事项未验。产品路径 `maxTokens` 已修（C1—C3 守） |
 | V1-09 进化 | ✅ | ✅ | propose→evaluate→adopt→retire→restore + 人格核心守卫（验收脚本 7 项） |
 | V1-10 干活 | ✅ | ✅ | 2026-11-09 真机跑通（`docs/v1-10-real-tasks-2026-11-09.md`）：日常＝磁盘盘点 `task-adb68f47`（33 步全成功、报告 3,824B、SHA256 与账本逐字符一致）；科研＝谐振子基态 `task-5df74571`（29 步全成功、E₀=0.50000000019、**独立实现 0.500000000191**、收敛比 4.000 对应 h²）。两条都 verifying→done。未覆盖：任务中断后的 resume 路径 |
 | **V1-11 语音** | ❌ **零代码** | ❌ | **已移出初版，见 §G** |
@@ -89,7 +89,13 @@
   依据：`chat.ts:670` 的 append 与 DSH 官方写路径（`dsh-sandbox-policy/lib/index.js:40-42` 的 `setSandboxMode`）是同一行代码，`start.ts:193` 的 `resolveSandboxMode` 调 `ctx.sandboxPolicy.resolve`。
   **「切档 → 模型真写 → 被拒 → 审计留痕」整段也已验**（同日）：真机 `/sandbox view` 后让模型调 write，文件未创建、模型正确报因，审计链出现 `tool.denied`（actor `model`，`reason: sandbox-mode:read-only`，`tool: write`）。
   这一条**原先不成立**——sandbox 拒绝由 DSH 的 fs 后端自己拒、不经过 `Authority.guard`，所以 K4 一条记录都没有。修法：新增 `src\runtime\tool-denial.ts`（判定纯函数）+ `start.ts` 的 `tools/result` 钩子补写审计。回归 `test\runtime\tool-denial.test.ts`（TD1—TD4）
-- [ ] **V1-08 上下文**：超模型窗口 3 倍仍答对开头 5 个约束；跨天新会话说出未完成事项（成本最高）
+- [x] **V1-08 ① 超窗口 3 倍仍答对 5 约束**（2026-11-14 本地 Strata 实跑）：
+  `V108_LOCAL=1 node scripts/verify-v1-08.mjs` → **A1 PASS**（吞吐 213004 / 注入 24204，各 ≥ 24000）、
+  **A2 PASS**（会话日志命中 `compaction/summary`）、**A3 PASS**（5 约束全答出）。24 轮填充，窗口 8000。
+  同轮修好产品路径：`config/prts.yml` 的 llm-deepseek 补 `maxTokens: 16384`——缺省 256000 时
+  262144 窗口的 pressureBudget 是 **−59392**，切本地后端压缩永不触发；不变量由
+  `test/runtime/compact-budget.test.ts` C1—C3 守住（漏写或取值挤爆任一侧都红）
+- [ ] **V1-08 ② 跨天新会话说出未完成事项**：脚本无此判据，需跨天两段会话 + 任务账本未完成项
 - [x] **V1-06 的提炼质量（2026-11-13，Strata 真机）**：`scripts/verify-v1-06-extract.mjs` 全判据走完——
   12 turn（10 事实 + 2 噪声）→ `OpenAIGenerator`→Strata `consolidateFacts` → 命中 10/10（判据 ≥9）、
   多余抽取 0 条、重启后 10/10 可检；3 条带更正标记的对话 turn 经**真实抽取**触发 `supersedeSameSlot`

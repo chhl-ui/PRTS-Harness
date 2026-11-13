@@ -18,6 +18,11 @@
   config:
     apiKeyEnv: DEEPSEEK_API_KEY
     defaultContextWindow: !!js Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000)
+    # 单次请求预留的输出上限，同时是 compaction 的 `reservedCompletionTokens`
+    # （`dsh-compaction-basic/lib/index.js:128`）。适配器默认 256000 会把小窗口的
+    # pressureBudget 压成负数：262144 − 256000 − 65536 = −59392，压缩被 catch 吞掉、
+    # 永远不触发（本地 Strata 切过去就中）。16384 在 1M 与 256K 两档下都留足余量。
+    maxTokens: 16384
     streamIdleTimeoutMs: 172800000
 
 - id: sandbox

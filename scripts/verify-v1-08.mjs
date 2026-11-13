@@ -84,8 +84,13 @@ const app = await startRuntime({
   // ② **headroom**：默认 65536（`dsh-compaction-basic:63`），`pressureBudget = messageBudget −
   //    headroom`（`:130`）也要为正。
   //
-  // 两处都在这里覆盖，让验收真正走到压缩那一步。这是验收脚手架，不是产品修复——
-  // 产品路径上的同一问题记在 docs/TODO.md「压缩在小窗口部署下静默失效」。
+  // 两处都在这里覆盖，让验收真正走到压缩那一步——这是**验收脚手架**，只为把窗口
+  // 缩到 8000 还跑得起 60 轮。
+  //
+  // 产品路径（2026-11-14 修）：`config/prts.yml` 的 llm-deepseek 已显式
+  // `maxTokens: 16384`——262144 窗口下 `262144 − 16384 − 65536 = 180224 > 0`，
+  // 切到本地 Strata 后压缩可触发（此前缺省 256000 时是 −59392，永不触发）。
+  // 该不变量由 `test/runtime/compact-budget.test.ts` 的 C1–C3 守住。
   patches: [
     {
       id: 'llm-deepseek',
