@@ -56,7 +56,7 @@ async function rig(script: Parameters<typeof scriptedLlmPlugin>[0]) {
   mkdirSync(ws, { recursive: true })
 
   process.env.PRTS_CLOCK = 'on'
-  process.env.PRTS_CLOCK_STALE_HOURS = '0.0001'
+  process.env.PRTS_CLOCK_STALE_HOURS = '0.0001' // 0.36 秒即停滞；'0' 是「关掉这路数据源」，不是「立刻提醒」（resolveClockStaleMs）
   process.env.PRTS_CLOCK_INTERVAL_MS = '3600000'
   process.env.PRTS_CLOCK_MIN_GAP_MS = '0'
   process.env.PRTS_CLOCK_DAILY_CAP = '5'

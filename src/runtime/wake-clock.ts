@@ -139,6 +139,173 @@ export function parseSilentLimit(raw: string | undefined): number {
   return Number.isInteger(n) && n >= 0 ? n : DEFAULT_SILENT_LIMIT
 }
 
+/** 「停滞任务」阈值的默认值：2 小时。 */
+export const DEFAULT_CLOCK_STALE_MS = 2 * 3_600_000
+
+/**
+ * 解析停滞任务阈值（`PRTS_CLOCK_STALE_HOURS`，单位小时）。
+ *
+ * 为什么不复用 `start.ts` 的 `envNum`：`envNum` 要求 `raw > 0`，而 `0` 在这里是
+ * **有意义的取值**——显式关掉「停滞任务」这路数据源。走 `envNum` 会让「关掉」被
+ * 静默回落成默认 2 小时（`docs/TODO.md` §G2 ① 的实测缺陷）。与 `parseSilentLimit`
+ * 同一纪律，区别只是这里允许小数。
+ *
+ * 与 `parseSilentLimit` 的另一处区别：`0` 的语义不能交给消费端的比较运算去「算」
+ * ——`nowMs - updatedAt < 0` 恒 false，会把每一个 blocked/verifying 任务都判成
+ * 停滞。所以这里如实返回 0，由 `collectStaleTaskReasons` 显式跳过这路数据源。
+ */
+export function resolveClockStaleMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_CLOCK_STALE_MS
+  const n = Number(raw)
+  // 负数 / NaN / Infinity 一律回落默认：它们不是「关掉」，是配错了。
+  // 不取整：`0.0001` 小时要留下来（live 测试靠它做到「0.36 秒即停滞」）。
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_CLOCK_STALE_MS
+  return n * 3_600_000
+}
+
+/** 账本任务的只读投影（收集停滞任务时只用到这三个字段）。 */
+export interface StaleTaskLike {
+  id: string
+  phase: string
+  title?: unknown
+  updatedAt?: unknown
+}
+
+/** 到期意图的只读投影。 */
+export interface ClockIntentLike {
+  intentId: string
+  fireAtMs: number
+  action: string
+}
+
+/** 「惦记着的事」的只读投影。 */
+export interface ClockFactLike {
+  factId: string
+  text: string
+}
+
+/**
+ * 合成一次 `collectDue` 的数据源。
+ *
+ * 为什么把装配从 `start.ts` 里拆出来：这份逻辑原本内联在 `start.ts` 的
+ * `collectDue` 闭包里，只能起真实 runtime 才能验；而 `PRTS_CLOCK_STALE_HOURS=0`
+ * 的正确性恰恰是关于「这一路数据源该不该参与」的判断，必须有能直接断言行为
+ * 的入口——否则「原子落地」就只能靠读源码文本自证。
+ */
+export interface ClockDueSources {
+  /** 到期意图（带计划时刻的事实）。 */
+  dueIntents(nowMs: number): ClockIntentLike[]
+  /** 账本里的任务。 */
+  tasks(): Iterable<StaleTaskLike>
+  /** 停滞阈值（ms）；`0` = 显式关闭这路数据源。 */
+  clockStaleMs: number
+  /** 第三路数据源：惦记着的事。不提供则该路缺席。 */
+  lonelyFacts?(opts: { nowMs: number; minImportance: number; minIdleMs: number }): ClockFactLike[]
+  /** 「这条记忆刚说过」的冷却判定。 */
+  isCoolingDown?(factId: string, nowMs: number): boolean
+  /** 「很久没被提起」的阈值，默认 14 天。 */
+  factIdleDays?: number
+  /** 惦记的事的重要性下限，默认 0.6。 */
+  factMinImportance?: number
+  log?(msg: string): void
+}
+
+const DEFAULT_FACT_IDLE_DAYS = 14
+const DEFAULT_FACT_MIN_IMPORTANCE = 0.6
+
+/**
+ * 收集「停滞的 blocked/verifying 任务」。
+ *
+ * `clockStaleMs === 0` 时**显式返回空**：0 的语义是「关掉这路数据源」。若把 0
+ * 交给下面的比较，`nowMs - updatedAt < 0` 恒 false，于是每一个 blocked/verifying
+ * 任务都会被判成停滞——比不配还糟。语义必须在这里说清，不能让比较运算「算」出来。
+ */
+export function collectStaleTaskReasons(
+  tasks: Iterable<StaleTaskLike>,
+  nowMs: number,
+  clockStaleMs: number,
+): WakeReason[] {
+  if (clockStaleMs === 0) return []
+  const due: WakeReason[] = []
+  for (const task of tasks) {
+    if (task.phase !== 'blocked' && task.phase !== 'verifying') continue
+    if (typeof task.updatedAt !== 'number' || !Number.isFinite(task.updatedAt)) continue
+    if (nowMs - task.updatedAt < clockStaleMs) continue
+    const elapsed = nowMs - task.updatedAt
+    // 小于 1 小时用分钟。真机实测（2026-11-10 探针）模型会把正文原样念出来，
+    // 而 `Math.round(0.36s / 3600000)` = 「已经 0 小时」——那种措辞会让她
+    // 显得没在认真看时间。阈值调到 2h 的生产配置不会命中这一档，但配置可改。
+    const age = elapsed < 3_600_000
+      ? `${Math.max(1, Math.round(elapsed / 60_000))} 分钟`
+      : `${Math.round(elapsed / 3_600_000)} 小时`
+    const title = typeof task.title === 'string' && task.title !== '' ? task.title : task.id
+    due.push({
+      kind: 'stale-task',
+      refId: task.id,
+      text: task.phase === 'verifying'
+        ? `任务「${title}」等你验收，已经 ${age}`
+        : `任务「${title}」被阻塞，已经 ${age}`,
+    })
+  }
+  return due
+}
+
+/**
+ * 把各路数据源合成 `collectDue`。顺序即优先级：到期意图是唯一带「计划时刻」的
+ * 事实，承诺过的先说。
+ *
+ * 每一路各自 try/catch：一路读失败不影响其他路（库故障不是「没有到期」，
+ * 但也不该把整个时钟打成一次投递失败）。
+ */
+export function createDueCollector(src: ClockDueSources): (nowMs: number) => WakeReason[] {
+  const log = src.log ?? ((msg: string) => console.error(msg))
+  const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+  return (nowMs: number): WakeReason[] => {
+    const due: WakeReason[] = []
+    try {
+      for (const r of src.dueIntents(nowMs)) {
+        due.push({
+          kind: 'intent',
+          refId: r.intentId,
+          text: `你原定 ${new Date(r.fireAtMs).toISOString()} 提醒的事：${r.action}`,
+        })
+      }
+    } catch (error) {
+      log(`[prts] clock: dueIntents 读取失败：${errMsg(error)}`)
+    }
+    try {
+      due.push(...collectStaleTaskReasons(src.tasks(), nowMs, src.clockStaleMs))
+    } catch (error) {
+      log(`[prts] clock: 任务列表读取失败：${errMsg(error)}`)
+    }
+    // 3) 惦记着的事：重要性高、且很久没被提起。
+    //    这是唯一一条**不看时间截止**的理由——前两路读的是「到点了」，这里读的是
+    //    「我惦记」。同一个定时器，读的东西不一样，说出来的话就不一样。
+    //    一次只挑一条：把「惦记的事」列成清单念出来，又变回闹钟了。
+    if (src.lonelyFacts !== undefined) {
+      try {
+        const idleDays = src.factIdleDays ?? DEFAULT_FACT_IDLE_DAYS
+        const minImportance = src.factMinImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
+        const picked = src.lonelyFacts({
+          nowMs,
+          minImportance,
+          minIdleMs: idleDays * 86_400_000,
+        })
+        for (const f of picked) {
+          // 提过就别再提：`proactive_mentions` 的冷却（默认 7 天）本来就是为
+          // 「这条记忆刚说过」准备的，时钟复用它，而不是另造一套去重。
+          if (src.isCoolingDown?.(f.factId, nowMs) === true) continue
+          due.push({ kind: 'fact', refId: f.factId, text: `你记着的一件事：${f.text}` })
+          break
+        }
+      } catch (error) {
+        log(`[prts] clock: 记忆检索失败：${errMsg(error)}`)
+      }
+    }
+    return due
+  }
+}
+
 export function attachWakeClock(deps: WakeClockDeps): WakeClock {
   const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS
   const minGapMs = deps.minGapMs ?? DEFAULT_MIN_GAP_MS

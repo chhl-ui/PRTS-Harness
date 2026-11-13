@@ -37,7 +37,10 @@ import { ToolLoopGuard } from './tool-loop-guard.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
 import { isSandboxDenial } from './tool-denial.ts'
 import { attachMemoryScheduler, createOllamaProbe, type MemoryScheduler } from './memory-scheduler.ts'
-import { attachWakeClock, parseSilentLimit, type WakeClock, type WakeReason } from './wake-clock.ts'
+import {
+  attachWakeClock, createDueCollector, parseSilentLimit, resolveClockStaleMs,
+  type WakeClock, type WakeReason,
+} from './wake-clock.ts'
 import { applyClockToolPolicy, clockPromptGuidance, clockToolPolicy, createClockToolState } from './clock-tools.ts'
 import { createAbsenceSignal } from './emotion-absence.ts'
 import { createMemoryRecallSignal, attachFailureMention } from './emotion-memory.ts'
@@ -1355,7 +1358,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   //
   // 账本与费用：v1 不绑任务、不动 ledger——自主回合只说一句话，不产生工作项；
   // 费用走 dsh 自己的 usage 记录，不记进任何任务预算。改这个口径要先改计划。
-  const clockStaleMs = envNum('PRTS_CLOCK_STALE_HOURS', 2) * 3_600_000
+  // 解析规则见 `resolveClockStaleMs`：`0` 有意义（关掉「停滞任务」这路数据源），
+  // 不能用 `envNum`——它要求 `raw > 0`，会把「关掉」静默回落成默认 2 小时。
+  const clockStaleMs = resolveClockStaleMs(process.env.PRTS_CLOCK_STALE_HOURS)
   // PRTS_CLOCK_MODEL 显式覆盖优先；其次跟随 profile 的 PRTS_LLM_MODEL，
   // 最后才是官方默认——否则切到本地后端后时钟还在请求不存在的 deepseek-chat。
   const clockModel = process.env.PRTS_CLOCK_MODEL ?? process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'
@@ -1421,68 +1426,17 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   const clockSilentLimit = parseSilentLimit(process.env.PRTS_CLOCK_SILENT_LIMIT)
   const clock: WakeClock | undefined =
     (memory === undefined || clockDisabled) ? undefined : attachWakeClock({
-      collectDue: (nowMs: number): WakeReason[] => {
-        const due: WakeReason[] = []
-        // 顺序即优先级：到期意图是唯一带「计划时刻」的事实，承诺过的先说。
-        try {
-          for (const r of memory.dueIntents(nowMs)) {
-            due.push({
-              kind: 'intent',
-              refId: r.intentId,
-              text: `你原定 ${new Date(r.fireAtMs).toISOString()} 提醒的事：${r.action}`,
-            })
-          }
-        } catch (error) {
-          console.error(`[prts] clock: dueIntents 读取失败：${error instanceof Error ? error.message : String(error)}`)
-        }
-        try {
-          for (const task of ledger.list()) {
-            if (task.phase !== 'blocked' && task.phase !== 'verifying') continue
-            if (typeof task.updatedAt !== 'number' || !Number.isFinite(task.updatedAt)) continue
-            if (nowMs - task.updatedAt < clockStaleMs) continue
-            const elapsed = nowMs - task.updatedAt
-            // 小于 1 小时用分钟。真机实测（2026-11-10 探针）模型会把正文原样念出来，
-            // 而 `Math.round(0.36s / 3600000)` = 「已经 0 小时」——那种措辞会让她
-            // 显得没在认真看时间。阈值调到 2h 的生产配置不会命中这一档，但配置可改。
-            const age = elapsed < 3_600_000
-              ? `${Math.max(1, Math.round(elapsed / 60_000))} 分钟`
-              : `${Math.round(elapsed / 3_600_000)} 小时`
-            const title = typeof task.title === 'string' && task.title !== '' ? task.title : task.id
-            due.push({
-              kind: 'stale-task',
-              refId: task.id,
-              text: task.phase === 'verifying'
-                ? `任务「${title}」等你验收，已经 ${age}`
-                : `任务「${title}」被阻塞，已经 ${age}`,
-            })
-          }
-        } catch (error) {
-          console.error(`[prts] clock: 任务列表读取失败：${error instanceof Error ? error.message : String(error)}`)
-        }
-        // 3) 惦记着的事：重要性高、且很久没被提起。
-        //    这是唯一一条**不看时间截止**的理由——前两路读的是「到点了」，这里读的是
-        //    「我惦记」。同一个定时器，读的东西不一样，说出来的话就不一样。
-        //    一次只挑一条：把「惦记的事」列成清单念出来，又变回闹钟了。
-        try {
-          const idleDays = envNum('PRTS_CLOCK_FACT_IDLE_DAYS', 14)
-          const minImportance = envNum('PRTS_CLOCK_FACT_MIN_IMPORTANCE', 0.6)
-          const picked = memory.lonelyFacts({
-            nowMs,
-            minImportance,
-            minIdleMs: idleDays * 86_400_000,
-          })
-          for (const f of picked) {
-            // 提过就别再提：`proactive_mentions` 的冷却（默认 7 天）本来就是为
-            // 「这条记忆刚说过」准备的，时钟复用它，而不是另造一套去重。
-            if (proactiveMentions?.isCoolingDown(f.factId, nowMs) === true) continue
-            due.push({ kind: 'fact', refId: f.factId, text: `你记着的一件事：${f.text}` })
-            break
-          }
-        } catch (error) {
-          console.error(`[prts] clock: 记忆检索失败：${error instanceof Error ? error.message : String(error)}`)
-        }
-        return due
-      },
+      // 三路数据源的合成见 `createDueCollector`（拆分理由：这层逻辑要能被单测直接
+      // 断言「staleMs=0 时哪一路被关掉」，内联闭包只能靠读源码文本自证）。
+      collectDue: createDueCollector({
+        dueIntents: (nowMs: number) => memory.dueIntents(nowMs),
+        tasks: () => ledger.list(),
+        clockStaleMs,
+        lonelyFacts: (opts) => memory.lonelyFacts(opts),
+        isCoolingDown: (factId, nowMs) => proactiveMentions?.isCoolingDown(factId, nowMs) === true,
+        factIdleDays: envNum('PRTS_CLOCK_FACT_IDLE_DAYS', 14),
+        factMinImportance: envNum('PRTS_CLOCK_FACT_MIN_IMPORTANCE', 0.6),
+      }),
       deliver: async (reason) => {
         const agents = ctx.get('agents') as {
           create(o: unknown): Promise<{

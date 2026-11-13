@@ -43,7 +43,7 @@ test('CL1 时钟起离屏回合：模型真被调用，clock.fired 进审计，�
   const saved = new Map<string, string | undefined>()
   for (const k of ENV_KEYS) saved.set(k, process.env[k])
   process.env.PRTS_CLOCK = 'on'
-  process.env.PRTS_CLOCK_STALE_HOURS = '0.0001' // 0.36 秒后就算停滞（envNum 拒绝 0，见下方注释）
+  process.env.PRTS_CLOCK_STALE_HOURS = '0.0001' // 0.36 秒后就算停滞（阈值解析见 resolveClockStaleMs，见下方注释）
   process.env.PRTS_CLOCK_INTERVAL_MS = '3600000' // 定时器别插手中断：本测手动 tick
   process.env.PRTS_CLOCK_MIN_GAP_MS = '0'
   process.env.PRTS_CLOCK_DAILY_CAP = '5'
@@ -64,9 +64,9 @@ test('CL1 时钟起离屏回合：模型真被调用，clock.fired 进审计，�
 
     // 造一个停滞任务：blocked 且阈值极小 → 短暂等一下就满足条件。
     //
-    // 为什么用 0.0001 而不是 0：`start.ts:921` 的 `envNum` 要求 `raw > 0`，
-    // 传 '0' 会被静默回落成默认 2 小时（本轮实测踩到）。「0 = 立刻提醒」
-    // 在这套解析里表达不出来——那是既有的配置约定，本测不去改它。
+    // 为什么用 0.0001 而不是 0：`0` 在 `resolveClockStaleMs`（src/runtime/wake-clock.ts）
+    // 里是**有意义的取值**——显式关掉「停滞任务」这路数据源，由 collectStaleTaskReasons
+    // 显式跳过，不是「立刻提醒」。要「0.36 秒即停滞」只能给一个很小的正数。
     const owner = { kind: 'owner' } as const
     const created = app.ledger.create(owner, {
       title: '被阻塞的验收',
