@@ -494,6 +494,23 @@
   - **未做**：停用词表与 IDF 加权——当前库只有 5 条技能，`score>=2` 已能分开噪声与信号；
     等技能上量（几十条）再谈，那时才需要区分「任务」「报告」这类高频词。
 
+- [x] **端到端串联演练：建 → 中断 → 接回 → 做完 → 验收 → done（2026-11-14）**
+  此前每段都是分开验的（drill 只到接回、accept-drill 只到验收），本轮串成一次连续任务：
+  - **phase1**：`/task` 建三步任务（建 `x.md` 60 行 / `y.md` 120 行 → 核对 → 写 `summary.txt`），
+    跑到第 2 次 `step_begin` 时 `taskkill /F` 掉 serve（6 次调用）。
+  - **phase2**：重启 serve → `/tasks` → `/task-bind` → 「请继续把它做完并收口」（21 次调用）：
+    `step_retry` → `step_end` → 新步骤 → `write` → `pwsh` → `step_end` → `read`×3 →
+    `add_evidence`×3 → `note` → `claim_done` → `set_resume`。**未重做已完成工作**；
+    自述复核「换工具 + 换口径」：`ReadAllLines` 与 `Measure-Object -Line` 双口径、
+    read 工具侧再核、`summary` 值从两个源文件重算比对。
+  - **phase3**：`/accept` → 「步骤 13（成功 13 / 失败 0），证据 3 条」→ done；
+    `phaseBeforeAccept=verifying`、`phaseAfterAccept=done`；产物 `x=60 y=120`；
+    情绪事件 `skill-outcome`「欣慰」0.5。
+  - **账本**：13 步全部 succeeded、**0 unknown**——对比第 2 轮演练（改造前 8 步里 1 条
+    unknown 永久悬空、业务步骤重复在 #3/#5），这条链路现在是干净的。
+  - **遗留观察**：情绪 reason 仍记「在场技能：sk-9a4d0782」——`minScore=2` 只是挡住单 token
+    噪声，「继续/任务」这类多 token 组合仍在线上。想更严需要停用词或 IDF（已知未做）。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。
