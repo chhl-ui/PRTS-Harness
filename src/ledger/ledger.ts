@@ -245,7 +245,9 @@ export class Ledger {
       updatedAt: row.updated_at,
     }
     if (row.phase === 'blocked' && row.blocked_json) {
-      snap.blockedReason = JSON.parse(row.blocked_json) as { code: string; message: string }
+      // 存的是 {code, message, by}（fold.ts 的 task.blocked 分支从事件 actor 取 by）。
+      // 按快照声明的完整形状断言，别在这里窄化——窄化会让 `by` 在类型上消失。
+      snap.blockedReason = JSON.parse(row.blocked_json) as NonNullable<TaskSnapshot['blockedReason']>
     }
     if (row.last_rejection !== null) {
       snap.lastRejection = row.last_rejection

@@ -46,8 +46,14 @@ export interface TaskSnapshot extends TaskRef {
   title: string
   objective: string
   phase: TaskPhase
-  /** 仅 phase==='blocked' 时存在。 */
-  blockedReason?: { code: string; message: string }
+  /**
+   * 仅 phase==='blocked' 时存在。
+   *
+   * `by` 是**造成阻塞的 actor 类别**，由 `fold.ts` 从事件 actor 写入（不是 payload 字段）——
+   * 它决定谁能解除：model 只能 unblock 自己造成的阻塞（AGENTS.md「预算」条）。
+   * 声明里漏掉它会让所有消费方看不到这个事实，只能各自再断言一次。
+   */
+  blockedReason?: { code: string; message: string; by?: string }
   /** 最近一次验收未通过的原因。 */
   lastRejection?: string
   acceptance: AcceptanceSpec

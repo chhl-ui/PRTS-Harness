@@ -31,7 +31,7 @@
 import { isAbsolute, resolve } from 'node:path'
 import { isWithin, normalizePath, realpathBestEffort } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
-import type { Actor, Ledger, TaskId, TaskSnapshot } from '../ledger/index.ts'
+import type { Actor, Ledger, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
 
 /** 只用到 register 这一个方法——不把整个 tools 服务拖进依赖。 */
 export interface ToolRegistry {
@@ -184,6 +184,125 @@ function outSchema(extra: Record<string, unknown>): Record<string, unknown> {
 
 function summarize(snap: TaskSnapshot): Record<string, unknown> {
   return { taskId: snap.id, phase: snap.phase, revision: snap.revision }
+}
+
+/**
+ * 模型侧阅读现场的规模上限。
+ *
+ * 为什么要有上限：账本没有步骤上限（长任务可以几百步），一次全量喂进上下文
+ * 会挤掉记忆/技能等注入链。超限时只给**最近** N 条（最新的进展最有判断价值），
+ * 同时 `stepCount` 仍报真实总数，模型不会把「看到的条数」当成「全部步数」。
+ */
+const MAX_STEPS_IN_DETAIL = 20
+const MAX_EVIDENCE_IN_DETAIL = 10
+
+/** 模型判断「做到哪」「有没有开始」的最小充分集。 */
+interface StepFacts {
+  stepCount: number
+  lastStepNo: number | null
+  lastStepStatus: StepRecord['status'] | null
+  failedStepNos: number[]
+}
+
+function factsFrom(steps: readonly StepRecord[]): StepFacts {
+  const last = steps.length > 0 ? steps[steps.length - 1] : undefined
+  return {
+    stepCount: steps.length,
+    lastStepNo: last?.stepNo ?? null,
+    lastStepStatus: last?.status ?? null,
+    failedStepNos: steps.filter((s) => s.status === 'failed').map((s) => s.stepNo),
+  }
+}
+
+function stepFacts(ledger: Ledger, taskId: TaskId): StepFacts {
+  return factsFrom(ledger.steps(taskId))
+}
+
+/**
+ * `prts_task_get` 的返回体：把 `TaskSnapshot` 里本来就有的现场 + `steps()` / `evidence()`
+ * 一并交给模型。
+ *
+ * 为什么必须有：2026-11-14 的 V1-10 resume 实测里，任务停在「已批准、未执行」、账本 0 步，
+ * 模型只拿到 `{taskId, phase, revision}`，无法确认「还没开始」，于是自己写 sqlite 脚本翻库，
+ * 34 次工具调用后用尽回合时限。数据一直在库里，缺的只是这个出口。
+ *
+ * 纯读，不改任何状态；归属校验在调用方 `taskIdOf` 里，不在这里放宽。
+ */
+interface TaskDetail {
+  taskId: TaskId
+  title: string
+  objective: string
+  phase: TaskSnapshot['phase']
+  revision: number
+  stepCount: number
+  steps: Array<{ stepNo: number; name: string; status: StepRecord['status'] }>
+  stepsTruncated: boolean
+  lastStepNo: number | null
+  lastStepStatus: StepRecord['status'] | null
+  failedStepNos: number[]
+  evidence: Array<{ artifactPath: string; sha256: string; producedBy: string }>
+  resume: TaskSnapshot['resume']
+  usage: TaskSnapshot['usage']
+  budget: TaskSnapshot['budget']
+  blockedReason?: { code: string; message: string; by?: string }
+  lastRejection?: string
+}
+
+function buildDetail(ledger: Ledger, taskId: TaskId): TaskDetail {
+  const snap = ledger.get(taskId)
+  const all = ledger.steps(taskId)
+  const facts = factsFrom(all)
+  const kept = all.length > MAX_STEPS_IN_DETAIL ? all.slice(-MAX_STEPS_IN_DETAIL) : all
+  const detail: TaskDetail = {
+    taskId: snap.id,
+    title: snap.title,
+    objective: snap.objective,
+    phase: snap.phase,
+    revision: snap.revision,
+    stepCount: facts.stepCount,
+    steps: kept.map((s) => ({ stepNo: s.stepNo, name: s.name, status: s.status })),
+    stepsTruncated: all.length > kept.length,
+    lastStepNo: facts.lastStepNo,
+    lastStepStatus: facts.lastStepStatus,
+    failedStepNos: facts.failedStepNos,
+    evidence: ledger.evidence(taskId).slice(-MAX_EVIDENCE_IN_DETAIL)
+      .map((e) => ({ artifactPath: e.artifactPath, sha256: e.sha256, producedBy: e.producedBy })),
+    resume: snap.resume,
+    usage: snap.usage,
+    budget: snap.budget,
+  }
+  if (snap.blockedReason !== undefined) detail.blockedReason = snap.blockedReason
+  if (snap.lastRejection !== undefined) detail.lastRejection = snap.lastRejection
+  return detail
+}
+
+/** 人读摘要。零步骤时**必须**说出「尚未开始」——这是实测缺口的正面治疗。 */
+function detailMessage(d: TaskDetail): string {
+  const lines: string[] = []
+  lines.push(`任务 ${d.taskId}（${d.phase}，rev ${d.revision}）：${d.title}`)
+  lines.push(`目标：${d.objective}`)
+  if (d.stepCount === 0) {
+    lines.push('步骤：账本里 0 步 —— 这个任务尚未开始；本工具返回的就是全部现状，不要另写脚本去读数据库')
+  } else {
+    lines.push(`步骤：共 ${d.stepCount} 步${d.stepsTruncated ? `（只列最近 ${d.steps.length} 条）` : ''}`)
+    for (const s of d.steps) lines.push(`  #${s.stepNo} ${s.status}  ${s.name}`)
+    if (d.failedStepNos.length > 0) {
+      lines.push(`失败步骤：${d.failedStepNos.map((n) => `#${n}`).join(' ')}`)
+    }
+  }
+  if (d.resume.lastCompletedStep !== null) lines.push(`最后完成步骤：#${d.resume.lastCompletedStep}`)
+  if (d.resume.next !== null) lines.push(`下一步：${d.resume.next}`)
+  if (d.resume.open.length > 0) lines.push(`未关闭待办：${d.resume.open.join('；')}`)
+  if (d.blockedReason !== undefined) {
+    // 报出 by：model 只能解除自己造成的阻塞，看不到归因就会直接去试 unblock 然后被拒。
+    const by = d.blockedReason.by !== undefined ? `（由 ${d.blockedReason.by} 造成）` : ''
+    lines.push(`阻塞：${d.blockedReason.code} — ${d.blockedReason.message}${by}`)
+  }
+  if (d.lastRejection !== undefined) lines.push(`上次验收未通过：${d.lastRejection}`)
+  lines.push(d.evidence.length > 0
+    ? `证据 ${d.evidence.length} 件：${d.evidence.map((e) => e.artifactPath).join('；')}`
+    : '证据：还没有登记')
+  return lines.join('\n')
 }
 
 export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTools {
@@ -347,26 +466,82 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   register({
     name: 'prts_task_list',
-    description: '列出本会话可见的任务（当前绑定任务与刚提交的草案）。',
+    description:
+      '列出本会话可见的任务（当前绑定任务与刚提交的草案），每条带步骤进度（stepCount / lastStepNo / '
+      + 'lastStepStatus）与接手信息（resumeNext / openCount）。先用它判断哪个任务有进展，再对需要的任务调 '
+      + 'prts_task_get 取完整现场。stepCount 为 0 表示该任务尚未开始。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: outSchema({ tasks: { type: 'array', items: { type: 'object' } } }),
+    output: outSchema({
+      tasks: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string' },
+            phase: { type: 'string' },
+            stepCount: { type: 'number' },
+          },
+        },
+      },
+    }),
     execute: async (_args: unknown, exec: unknown): Promise<unknown> => {
       const sessionId = sessionOf(exec)
+      // 一次 list() 建表，避免逐个任务再查一次（旧的 `list().some()` 是 O(n·m)）。
+      const known = new Map(ledger.list().map((t) => [t.id, t]))
       const tasks = visibleIds(sessionId)
-        .filter((id) => ledger.list().some((t) => t.id === id))
-        .map((id) => summarize(ledger.get(id)))
-      return { message: `本会话可见 ${tasks.length} 个任务：${JSON.stringify(tasks)}`, tasks }
+        .filter((id) => known.has(id))
+        .map((id) => {
+          const snap = known.get(id) as TaskSnapshot
+          const facts = stepFacts(ledger, id)
+          return {
+            taskId: snap.id,
+            title: snap.title,
+            phase: snap.phase,
+            revision: snap.revision,
+            stepCount: facts.stepCount,
+            lastStepNo: facts.lastStepNo,
+            lastStepStatus: facts.lastStepStatus,
+            resumeNext: snap.resume.next,
+            openCount: snap.resume.open.length,
+          }
+        })
+      const head = tasks.length === 0
+        ? '本会话没有可见任务：既没有绑定任务，也没有刚提交的草案。'
+        : `本会话可见 ${tasks.length} 个任务：`
+      const body = tasks.map((t) => {
+        const progress = t.stepCount === 0
+          ? '尚未开始'
+          : `共 ${t.stepCount} 步，最后 #${t.lastStepNo}（${t.lastStepStatus}）`
+        const resume = t.resumeNext !== null ? `；下一步：${t.resumeNext}` : ''
+        return `  ${t.taskId}（${t.phase}）${t.title} —— ${progress}${resume}`
+      })
+      return { message: [head, ...body].join('\n'), tasks }
     },
   })
 
   writeTool(
     'prts_task_get',
-    '读取本会话某个任务的当前状态。省略 taskId 时取当前绑定任务。',
+    '读取本会话某个任务的完整执行现场：步骤列表与各自状态、已登记证据、接手信息'
+    + '（下一步 / 未关闭待办 / 最后完成步骤）、阻塞原因、用量与预算。省略 taskId 时取当前绑定任务。'
+    + 'stepCount 为 0 表示这个任务尚未开始——直接据此判断，不要另写脚本去读数据库或翻文件找进度。',
     { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
-    { task: { type: 'object' } },
+    {
+      task: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string' },
+          phase: { type: 'string' },
+          stepCount: { type: 'number' },
+          steps: { type: 'array', items: { type: 'object' } },
+          evidence: { type: 'array', items: { type: 'object' } },
+          resume: { type: 'object' },
+          blockedReason: { type: 'object' },
+        },
+      },
+    },
     (c) => {
-      const snap = ledger.get(taskIdOf(c))
-      return { message: `任务 ${snap.id} 处于 ${snap.phase}`, task: summarize(snap) }
+      const detail = buildDetail(ledger, taskIdOf(c))
+      return { message: detailMessage(detail), task: detail }
     },
   )
 
