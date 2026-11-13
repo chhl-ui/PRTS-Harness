@@ -180,6 +180,23 @@ export function resolveProgressHintMs(): number {
 }
 
 /**
+ * 回合超时（`settled === false`）时给博士的一行提示。
+ *
+ * 为什么必须提 `/task-bind`：超时只放弃**等待**，不终止账本里的任务——回合被打断
+ * 时任务可能停在 active/verifying，模型已登记的步骤仍在账本里。只说「已放弃等待」
+ * 会让博士以为事情结束了，实际留下一个孤儿任务（2026-11-14 实测：默认 120s 超时下
+ * 用本地 Strata 跑真实盘点任务，超时后任务留在 active，下一轮 serve 启动恢复才把
+ * 中断步骤标 unknown，并提示 `/task-bind <taskId>`）。同一件事两个出口必须同一种
+ * 说法：本句与 `chat-serve` 启动恢复那句保持一致，否则排查又要多绕一轮。
+ *
+ * 原句「回合未在时限内收敛，已放弃等待」逐字保留——它已经是日志与文档的引用锚点。
+ */
+export function turnAbandonNotice(): string {
+  return '[prts] 回合未在时限内收敛，已放弃等待'
+    + '（任务未取消：/tasks 查看未结任务，/task-bind <taskId> 接回）'
+}
+
+/**
  * 等回合收敛：followup 后 status 仍可能是 idle，必须给 kick 留时间。
  *
  * `onStall` 是纯轮询回调：本函数不知道「多久没输出」，也不判断该不该提示——
@@ -1619,7 +1636,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         source: { kind: 'user' },
       }))
       const settled = await waitIdle(agent, resolveTurnTimeoutMs(), stallHint())
-      if (!settled) deps.out('[prts] 回合未在时限内收敛，已放弃等待')
+      if (!settled) deps.out(turnAbandonNotice())
       // 日志兜底：某 provider 只发完整 block 不发 text-delta 时全靠它。
       // 会话日志的 assistant/message 可能晚于 status 变 idle 落盘，所以要多试几次；
       // 但已经流式写过终端就不空等（原来无条件等满 3 秒，是纯延迟）。

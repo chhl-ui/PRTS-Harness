@@ -359,6 +359,31 @@
 
 ## H. 已闭环（本会话）
 
+- [x] **真实任务循环第 1 轮：完成声明的独立复核（2026-11-14，本地 Strata）**
+  同一任务（统计 `C:\prts-workspace` 下 `.md` 的文件数与总行数 → `report-lines.md`）跑两遍：
+  - **改造前**：13 次工具调用；报告 `files=24 total=876`；自校只做「条目求和 = 首行 total」
+    ——同一份数据**内部自洽**。ground truth 是 **1251 行**（876 = 非空行：
+    `Measure-Object -Line` 跳过空行；`tasks\S1-local-llm-bench.md` 实测 122 行 / 33 空行 / 89 非空）。
+  - **改造**：`prts_task_claim_done` 的说明加「完成前必须做一次独立于主路径的复核（换工具 /
+    换口径 / 重新读落盘产物），写进 evidence——内部自洽不算复核」。约束落在**工具说明**层，
+    不动账本权限（模型仍不能自裁，终裁仍是 `/accept`）。
+  - **改造后**：21 次工具调用；模型自己写了 `.verify\verify-lines.ps1`（`ReadAllText` 数换行符，
+    与主路径 `Get-Content | Measure-Object -Line` 不同法）并用 `glob` 二次计数；
+    报告给出两种口径——`files=25 total=1277`（含报告自身：26 行 = 1 首行 + 25 条目，
+    构成不动点）与「不含报告自身 **files=24 total=1251**」——**1251 正是 ground truth**。
+    另触发 `prts_skill_propose`（候选 `sk-9af1f787`，自评 needs-work），其中一次
+    `steps 必须是字符串数组` 参数错误后自我纠正重试成功。
+  - 同轮修的两处「故障信息离根因太远」：① 回合超时提示补 `/tasks` + `/task-bind`
+    （原句只写「已放弃等待」，而任务仍在账本里——启动恢复那句早就有接回指引，两个出口不一致）；
+    ② README `/task` 由「提一个 `draft` 任务」更正为「建并**直接激活**、绑定本会话」
+    （`chat.ts:329` 的实现口径；`/task-approve` 对它报「没有待批准的任务」是正确行为）。
+  - 验证：`test/cli/supervision-notices.test.ts`（N1 超时提示含接回入口、N2 完成说明要求独立复核）；
+    定向 15/15（task-tool / turn-timeout / turn-progress-hint / supervision-notices / task-bind）；
+    `tsc -p .` exit=0。
+  - **局限（不掩盖）**：两轮的任务规模都小（单目录 25 个文件），"独立复核" 在更复杂的任务上
+    是否仍会做、是否会把工具调用数推向不可接受的水平，未测；技能候选 `sk-9af1f787` 自评
+    needs-work，未采纳。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

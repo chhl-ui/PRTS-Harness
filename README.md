@@ -88,7 +88,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 | 命令 | 作用 |
 | --- | --- |
-| `/task <目标>` | 提一个 `draft` 任务 |
+| `/task <目标>` | 建任务并**直接激活**、绑定当前会话（owner 通道）；`/task-approve` 只处理 draft，对它无效。完成裁决走 `/accept` |
 | `/task-approve [taskId]` | 批准本会话待批的任务（省略 id 时用本会话最近一个 draft） |
 | `/tasks` | 列账本里的任务 |
 | `/accept [taskId]` · `/reject <理由>` · `/cancel [taskId]` · `/budget [JSON]` | 裁决与预算；省略 taskId 时作用于本会话进行中的任务 |

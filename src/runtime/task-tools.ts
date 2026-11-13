@@ -68,6 +68,24 @@ export const LEDGER_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   'prts_task_resume',
 ])
 
+/**
+ * `prts_task_claim_done` 的工具说明。
+ *
+ * 为什么专门要求「独立复核」：2026-11-14 真实任务循环第 1 轮（本地 Strata，13 次工具
+ * 调用做「统计 .md 总行数」）实测——模型在 `claim_done` 前的自校是「条目求和 = 首行
+ * total」，**同一份数据内部自洽**，而 ground truth 差 375 行：它用 `Measure-Object -Line`
+ * 数出了非空行（876），不是总行数（1251），自己也把口径写进了 note，但没有任何一步
+ * 用另一种方法核对过那个数。自洽不是复核；复核必须独立于主路径（换工具 / 换口径 /
+ * 重新读落盘产物），否则「自校通过」会一直等价于「对」。
+ *
+ * 后半句「你不能自己判定完成」是 verify 语义的锚点，不许删：任务的终裁在博士
+ * （`/accept`），工具只负责把任务送进 verifying。
+ */
+export const CLAIM_DONE_DESCRIPTION =
+  '声明任务已完成。任务进入 verifying，等待博士 /accept 裁决；你不能自己判定完成。'
+  + '完成前必须做一次独立于主路径的复核（换工具 / 换口径 / 重新读落盘产物），'
+  + '并把复核方法与结果写进 evidence——同一份数据内部自洽（如条目求和等于首行合计）不算复核。'
+
 /** 前缀兜底：漏登记的工具也不会自记账，但会打一次 stderr 让名单漂移可见。 */
 const LEDGER_TOOL_PREFIX = 'prts_task_'
 const warnedUnregistered = new Set<string>()
@@ -589,7 +607,7 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   writeTool(
     'prts_task_claim_done',
-    '声明任务已完成。任务进入 verifying，等待博士 /accept 裁决；你不能自己判定完成。',
+    CLAIM_DONE_DESCRIPTION,
     { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
     { task: { type: 'object' } },
     (c) => {
