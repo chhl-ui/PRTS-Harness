@@ -250,7 +250,10 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   在最后一个派生项完成的同事务自动追加；`src/core/startup-check.ts` 用只读连接双链校验。
 - Ledger/AuditLog 均支持 `{ readOnly: true }` 打开：所有写方法抛 `READ_ONLY`。
 - 运行时启动顺序：`startupCheck` → 正常则 `initCoreDb` → 打开 Ledger/AuditLog；
-  `startupCheck` 返回 `read-only`（断链或缺表）时不得调用 `initCoreDb`，只能只读打开。
+  `startupCheck` 返回 `read-only`（断链或缺表）时不得调用 `initCoreDb`——
+  `startRuntime` 经 `assertStartupSafe` 直接拒绝启动（运行时没有只读模式，
+  降级只读会等到第一轮写操作才抛 `READ_ONLY`，故障信息离根因太远）；
+  需要只读查看时走 `prts verify` 的只读连接。
 - K2a 授权（`src/authority/`）：`Authority.guard(call)` 与 DSH `tools.guard` 同签名（同步、
   返回理由串即拒绝）——**守卫是唯一强制点**，pre-execute 瀑布与审批应答可被前置插件伪造；
   decide 每次直查 SQLite（无进程内缓存），跨进程撤销即时生效。

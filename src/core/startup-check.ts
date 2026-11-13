@@ -83,3 +83,25 @@ function checkTable(
   }
   return res
 }
+
+/**
+ * 读写启动前的硬门：断链或缺表时**拒绝**启动，而不是安静地接着写。
+ *
+ * 为什么是抛错、不是"降级为只读打开"：运行时没有只读模式——Ledger 的写方法会在
+ * 第一轮对话就抛 READ_ONLY，故障会以「聊天报错」的形态出现，离根因很远。
+ * 断链意味着「这份账本可能被篡改过」，静默继续 append 正是护栏要防的那件事。
+ *
+ * 调用点必须在 `initCoreDb` **之前**：`CREATE TABLE IF NOT EXISTS` 会把缺表补成
+ * 空表，`verifyChain` 随后得到 events=0 的假阳性；断链的库则会被继续写下去。
+ */
+export function assertStartupSafe(dbPath: string): StartupCheckResult {
+  const result = startupCheck(dbPath)
+  if (result.mode !== 'normal') {
+    const detail = result.problems.length > 0 ? result.problems.join('; ') : 'unknown problem'
+    throw new Error(
+      `core 数据库未通过启动检查，拒绝以读写方式打开：${detail}。`
+      + '先运行 `node src/cli/prts.ts verify` 排查，或从备份恢复后重启。',
+    )
+  }
+  return result
+}

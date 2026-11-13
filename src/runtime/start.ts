@@ -48,6 +48,7 @@ import { openCostStore, priceFromEnv, priceOf, type CostStore } from '../cost/in
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { initCoreDb } from '../core/init.ts'
+import { assertStartupSafe } from '../core/startup-check.ts'
 import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator } from '../memory/index.ts'
 import { SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
@@ -394,6 +395,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // 与守护进程用同一个库（supervisor.ts:62 `join(dataRoot,'core.sqlite')`，:158 以 PRTS_DB 传入），
   // 否则授权事实会落进 K1/K4/K5 都看不见的库。initCoreDb 的建表语句全是
   // CREATE TABLE IF NOT EXISTS（ledger.ts:28、audit.ts:15），重复调用幂等。
+  // K5 前半必须先于建表：断链的库会被基于断尾继续 append；缺表的库会被
+  // CREATE TABLE IF NOT EXISTS 补成空表，verifyChain 随后得 events=0 的假阳性。
+  assertStartupSafe(dbPath)
   initCoreDb(dbPath)
   // W0：账本句柄。与守护进程用同一个 core.sqlite（supervisor.ts:62 `join(dataRoot,'core.sqlite')`，
   // :158 以 PRTS_DB 传下来），否则任务事实会落进 K1/K4/K5 都看不见的库。

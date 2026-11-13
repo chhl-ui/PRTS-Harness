@@ -71,8 +71,8 @@ test('V1-13 soak：7 个模拟日，每天一次冷启动 + 一件真事', { tim
       const app = await bootDay(dataRoot, ws)
       const dayStart = startedAt + (day - 1) * DAY_MS
       try {
-        // D4：本次启动没有降级为只读——能写就证明链与表都完整（startupCheck 失败会
-        // 走 read-only 打开，写操作抛 READ_ONLY）。
+        // D4：本次启动没有被拒绝——能写就证明链与表都完整（startupCheck 失败时
+        // startRuntime 经 assertStartupSafe 直接抛错拒绝启动）。
         assert.ok(app.memory !== undefined, `第 ${day} 天：记忆库必须打得开`)
 
         if (day === 1) {
