@@ -139,6 +139,35 @@ export function parseSilentLimit(raw: string | undefined): number {
   return Number.isInteger(n) && n >= 0 ? n : DEFAULT_SILENT_LIMIT
 }
 
+/**
+ * 解析两次主动开口的最小间隔（`PRTS_CLOCK_MIN_GAP_MS`）。
+ *
+ * `0` 是**有意义的取值**：显式关掉节流。为什么不能复用 `start.ts` 的 `envNum`：
+ * 它要求 `raw > 0`，0 会被静默回落成 30 分钟——博士以为自己关掉了节流，实际还在
+ * 按默认节流（`docs/TODO.md` §L L1）。消费端不需要额外短路：`at - lastFiredAtMs < 0`
+ * 恒 false，0 天然就是「不挡」。负数 / 非数（含 Infinity）回落默认——它们不是
+ * 「关掉」，是配错了。允许小数（毫秒是连续量），但 `0` 仍是唯一的「关闭」取值。
+ */
+export function parseMinGapMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_MIN_GAP_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_MIN_GAP_MS
+  return n
+}
+
+/**
+ * 解析每日开口次数上限（`PRTS_CLOCK_DAILY_CAP`）。
+ *
+ * `0` 的语义是「今天不开口」——消费端 `dayCount >= dailyCap` 对 0 恒 true，
+ * 天然把每一次 tick 都挡下并计入 `skipped`，所以这里如实返回 0 即可（`docs/TODO.md`
+ * §L L2）。与 `parseMinGapMs` 的区别：次数是整数，「1.5 次开口」不成立，小数按非法回落默认。
+ */
+export function parseDailyCap(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_DAILY_CAP
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : DEFAULT_DAILY_CAP
+}
+
 /** 「停滞任务」阈值的默认值：2 小时。 */
 export const DEFAULT_CLOCK_STALE_MS = 2 * 3_600_000
 

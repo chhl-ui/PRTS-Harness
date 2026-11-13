@@ -11,7 +11,7 @@
  *
  * ## 可静态识别的三种形态
  *
- * - **P1 `envNum(...)` 调用点**：正则可扫（`scanEnvNumCalls`）。`start.ts:938` 的
+ * - **P1 `envNum(...)` 调用点**：正则可扫（`scanEnvNumCalls`）。`start.ts:944` 的
  *   `envNum` 语义务必记住——`Number.isFinite(raw) && raw > 0`，**0 与非法值一样
  *   回落默认**，所以走 `envNum` 的 env 天生表达不出「关闭」。
  * - **P2 `MANUAL_NUMERIC_ENV`**：手写解析点，正则无法安全识别（同一个 env 名可能在
@@ -94,18 +94,6 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '调度器空闲多久后跑一轮巩固；0 没有「立即且永远」这种语义，回落默认。',
   },
   {
-    name: 'PRTS_CONSOLIDATE_RULES_MAX',
-    source: 'envNum',
-    zero: 'invalid',
-    reason: '单轮读取的规则条数上限；0 等于关掉规则巩固这一路，但语义是「不配」而非「关闭」，故不宣称 means-off。',
-  },
-  {
-    name: 'PRTS_CONSOLIDATE_FACTS_MAX',
-    source: 'envNum',
-    zero: 'invalid',
-    reason: '单轮巩固的事实条数上限；同上，0 回落默认。',
-  },
-  {
     name: 'PRTS_CLOCK_STALE_HOURS',
     source: 'manual',
     zero: 'means-off',
@@ -136,18 +124,6 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     zero: 'invalid',
     reason: '时钟 tick 周期；0 会让 setInterval 变成忙循环。要停时钟用 PRTS_CLOCK=off。',
   },
-  {
-    name: 'PRTS_CLOCK_MIN_GAP_MS',
-    source: 'envNum',
-    zero: 'invalid',
-    reason: '两次开口之间的最小间隔（节流）。0 语义上是「不节流」，但 envNum 吃掉了它——`wake-clock-live.test.ts:47` 正是传 \'0\' 想表达「不节流」，实际被回落成 30 分钟；该测只手动 tick 一次所以绿。属同一类坑，未改判。',
-  },
-  {
-    name: 'PRTS_CLOCK_DAILY_CAP',
-    source: 'envNum',
-    zero: 'invalid',
-    reason: '每日开口次数上限；0 语义上是「今天不开口」，但 envNum 吃掉了它，回落 8。要静默当天用 PRTS_CLOCK=off。',
-  },
 
   // ——— P2/P3：手写解析点（正则扫不到，人工登记） ———
   {
@@ -171,6 +147,36 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '应答闸门阈值。0 表示显式关掉闸门；走 envNum 会让「关掉」被回落成「按默认开」——博士以为关了其实没关，这就是第二个同类坑。',
     resolver: 'src/runtime/wake-clock.ts:parseSilentLimit',
   },
+
+  // ——— 2026-11 迁移：四条「0 有意义」从 envNum 搬进专用解析函数（docs/TODO.md §L L1—L4） ———
+  {
+    name: 'PRTS_CLOCK_MIN_GAP_MS',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '0 的语义是「不节流」：`parseMinGapMs` 原样返回 0，消费端 `at - lastFiredAtMs < 0` 恒 false，天然不挡。此前走 envNum 时 0 被静默回落成 30 分钟——`wake-clock-live.test.ts:48` 正是传 \'0\' 想表达「不节流」，实际拿到默认，只手动 tick 一次所以绿。start.ts 已改走解析函数，故从 P1 迁到此处。',
+    resolver: 'src/runtime/wake-clock.ts:parseMinGapMs',
+  },
+  {
+    name: 'PRTS_CLOCK_DAILY_CAP',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '0 的语义是「今天不开口」：`parseDailyCap` 原样返回 0，消费端 `dayCount >= dailyCap` 对 0 恒 true，每次 tick 被挡下并计入 skipped。此前走 envNum 时 0 被静默回落成 8——配了「今天闭嘴」实际按默认开口。',
+    resolver: 'src/runtime/wake-clock.ts:parseDailyCap',
+  },
+  {
+    name: 'PRTS_CONSOLIDATE_RULES_MAX',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '0 的语义是「关掉规则巩固这一路」：`parseRulesMaxTurns` 原样返回 0，`runOnce` 在 0 时整段跳过 consolidateRules——不传 0（0 预算会返回 stopped=\'budget\'，末尾排 500ms 下一轮，关掉一路变成每 500ms 空转）。此前走 envNum 时 0 被回落成 500。',
+    resolver: 'src/runtime/memory-scheduler.ts:parseRulesMaxTurns',
+  },
+  {
+    name: 'PRTS_CONSOLIDATE_FACTS_MAX',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '0 的语义是「关掉事实抽取这一路」：`parseFactsLimit` 原样返回 0，`runOnce` 在 0 时连 generator 都不调用（探活也是一次 HTTP），也不记 modelSkips——「关闭」不是「模型缺席」。此前走 envNum 时 0 被回落成 20。',
+    resolver: 'src/runtime/memory-scheduler.ts:parseFactsLimit',
+  },
 ]
 
 /**
@@ -185,6 +191,12 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_TURN_PROGRESS_MS',
   'PRTS_CLOCK_SILENT_LIMIT',
   'PRTS_CLOCK_STALE_HOURS',
+  // 0 被 envNum 静默吃掉的四条（docs/TODO.md §L L1—L4）：解析函数已落地，
+  // 名字不再出现在 envNum 调用点，故与 P1 不再冲突。
+  'PRTS_CLOCK_MIN_GAP_MS',
+  'PRTS_CLOCK_DAILY_CAP',
+  'PRTS_CONSOLIDATE_RULES_MAX',
+  'PRTS_CONSOLIDATE_FACTS_MAX',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */
@@ -199,8 +211,14 @@ export interface EnvNumCall {
  *
  * 纯函数：同一段文本永远得到同一组命中，不碰进程状态、不读文件。
  * 返回**逐个调用点**（同一 env 调两次就是两条）——因为「集合 ⊆ 登记表」看的是
- * 去重后的名字，而「扫描器还活着」看的是调用点总数（当前实测 14）。两种计数语义
- * 混用会让门槛值失去意义，所以这里保留每次命中，由调用方自行 `new Set`。
+ * 去重后的名字，而「扫描器还活着」看的是调用点总数。两种计数语义混用会让门槛值
+ * 失去意义，所以这里保留每次命中，由调用方自行 `new Set`。
+ *
+ * 调用点总数的实测基线（`grep -c "envNum(" src/runtime/start.ts`）：
+ * 13 → **9**（2026-11 四条「0 有意义」的 env 迁进专用解析函数后少了 4 处）。
+ * 门槛是实测基线而不是目标：它随迁移下移，防腐化靠固定的锚点名字
+ * （`PRTS_CLOCK_INTERVAL_MS` / `PRTS_CONSOLIDATE_TIMEOUT_MS` / `PRTS_RERANK_TIMEOUT_MS`
+ * 仍在扫描结果里），而不是靠一个越迁越假的数字。
  *
  * 词法级扫描：注释 / 字符串里写着同样形状也会命中。假红而非假绿，方向安全。
  */
@@ -257,12 +275,19 @@ export function findGhostEntries(
  *
  * 三条：名单里每项必须在表里且 `source === 'manual'`；不得重复；不得把已被
  * P1 扫到的名字塞进手写名单（P2 的理由字段会自相矛盾）。
+ *
+ * 第三条需要扫描结果才能判：传 `scannedNames`（`scanEnvNumCalls(...).map(c => c.name)`）
+ * 时，名单项若仍出现在 `envNum(...)` 调用点就报红——「把某个 env 搬进专用解析函数」
+ * 只改了解析函数、忘了改 `start.ts` 的接线时，它会在测试里当场红，而不是等到
+ * 某次部署发现「配了 0 还是按默认开」。不传则退化为前两条（兼容既有调用）。
  */
 export function findManualListViolations(
   manual: readonly string[],
   registry: readonly EnvNumericRegistration[],
+  scannedNames?: readonly string[],
 ): string[] {
   const byName = new Map(registry.map((e) => [e.name, e]))
+  const scanned = scannedNames === undefined ? undefined : new Set(scannedNames)
   const violations: string[] = []
   const seen = new Set<string>()
   for (const name of manual) {
@@ -279,6 +304,12 @@ export function findManualListViolations(
     if (entry.source !== 'manual') {
       violations.push(
         `名单项分类冲突：${name} 在表里登记为 source='${entry.source}'，不该出现在 MANUAL_NUMERIC_ENV（P1 已扫到的名字再进手写名单会让「为何不走 envNum」的理由自相矛盾）`,
+      )
+      continue
+    }
+    if (scanned?.has(name) === true) {
+      violations.push(
+        `名单项仍在 envNum 调用点：${name} 已登记为手写解析点，但 src/ 里还有 envNum('${name}', ...)——接线没迁完，专用解析函数收不到 0`,
       )
     }
   }

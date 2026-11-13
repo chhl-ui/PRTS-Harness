@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-11（DESIGN-08 落地，耦合边全部接齐）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（§L 四条 env 的 0 语义落地）
 
 ## 0. 初版范围变更
 
@@ -457,13 +457,18 @@
 首版靠一次性人工清点 `src/` 下 80 处 `process.env.PRTS_*`（11 文件）挑名单，
 之后靠 code review。扫描器是词法级的，注释/字符串里同形状也算调用点——假红而非假绿。
 
-**同族仍有未改判的（同类坑，登记为 `zero='invalid'`）**：
-`PRTS_CLOCK_MIN_GAP_MS`（`wake-clock-live.test.ts` 传 `'0'` 想表达「不节流」，
+**同族已改判（2026-11-14）**：`PRTS_CLOCK_MIN_GAP_MS`（0＝不节流）与 `PRTS_CLOCK_DAILY_CAP`
+（0＝今天不开口）已搬进专用解析函数（`parseMinGapMs` / `parseDailyCap`），登记改
+`means-off`，消费端无需新分支——`at - lastFiredAtMs < 0` 恒 false（放行）、`dayCount >= 0`
+恒 true（拦截）天然成立，前提只是解析层别把 0 吃掉。落地与验证见 §L。
+`PRTS_CLOCK_INTERVAL_MS` 仍判 `invalid`——0 会让 `setInterval` 忙循环，要停时钟用
+`PRTS_CLOCK=off`。
+以下为改判前的判断，保留作背景——
+~~`PRTS_CLOCK_MIN_GAP_MS`（`wake-clock-live.test.ts` 传 `'0'` 想表达「不节流」，
 实际被回落成 30 分钟，只因该测只手动 tick 一次才绿）、
-`PRTS_CLOCK_DAILY_CAP`（0 本该是「今天不开口」）、
-`PRTS_CLOCK_INTERVAL_MS`（0 语义上无意义，是 `PRTS_CLOCK=off` 的活）。
-前两者若要支持「用 0 表达」，须各自搬进专用解析函数并由消费端显式处理，
-在那之前它们如实登记为「0 不被接受」，不在表里写假话。
+`PRTS_CLOCK_DAILY_CAP`（0 本该是「今天不开口」）、`PRTS_CLOCK_INTERVAL_MS`（0 语义上无意义，
+是 `PRTS_CLOCK=off` 的活）。前两者若要支持「用 0 表达」，须各自搬进专用解析函数并由消费端
+显式处理，在那之前它们如实登记为「0 不被接受」，不在表里写假话。~~
 
 ## K. env 数值解析登记表审计（2026-11-13，workOrder `team:env-registry-audit`）
 
@@ -606,7 +611,7 @@ turnTimeout(0)= 120000
 
 <!-- env-registry-audit:end -->
 
-## L. 已知缺陷索引：env 登记表审计判不合格项（2026-11-13）
+## L. 已知缺陷索引：env 登记表审计判不合格项（2026-11-13，**2026-11-14 已全部处置**）
 
 §K 审计判出 4 条「应改判 `undetermined`」，本轮均**未改源码**（本条写面只有
 `docs\TODO.md`）。在此建索引，下一轮按条目处置；逐条证据与不改源码理由见 §K
@@ -625,6 +630,27 @@ turnTimeout(0)= 120000
   0 不被接受」——那描述的是当前代码行为，成立；§K 判的是**分类标签与 reason 自述语义**
   不一致。两者不矛盾：行为上 0 确实被吃掉，标签却写 `invalid`、reason 却写「0 有意义」。
   下一轮给它们加专用解析函数后，两条结论同时消解。
-- **处置**：每条需（a）在 `src\runtime\env-registry.ts` 改 `zero` 为 `undetermined`
+- **处置结果（2026-11-14 已全部落地）**：四条统一走 (b) 方案——搬出 `envNum`、
+  各加专用解析函数、消费端显式处理 0；登记分类从 `invalid` 改 `means-off`，
+  `undetermined` 清零（`grep -c "zero: 'undetermined'" src\runtime\env-registry.ts` → 0）。
+
+  | # | 解析函数（file:symbol） | 消费端 0 的兑现 |
+  | --- | --- | --- |
+  | L1 | `src\runtime\wake-clock.ts:parseMinGapMs` | `at - lastFiredAtMs < 0` 恒 false → 不节流（无需新分支） |
+  | L2 | `src\runtime\wake-clock.ts:parseDailyCap` | `dayCount >= 0` 恒 true → 每次 tick 被挡并计 `skipped` |
+  | L3 | `src\runtime\memory-scheduler.ts:parseRulesMaxTurns` | `runOnce` 在 0 时**整段跳过** `consolidateRules`——不传 0（0 预算返回 `stopped:'budget'`，末尾排 500ms 下一轮，关一路变每 500ms 空转） |
+  | L4 | `src\runtime\memory-scheduler.ts:parseFactsLimit` | `runOnce` 在 0 时连 `generator` 都不调用（探活也是一次 HTTP），也不记 `modelSkips` |
+
+  - **接线**：`start.ts` 四处 `envNum(...)` 已换成 `parseX(process.env.PRTS_X)`；四条名字
+    从 P1 迁到 `MANUAL_NUMERIC_ENV`，`findManualListViolations` 新增可选 `scannedNames`
+    参数——「解析函数落地了、接线没迁完」会当场红，不必等部署后才发现配了 0 仍按默认开。
+  - **验证**：`test\runtime\env-zero-clock-scheduler.test.ts`（P1—P4 解析 + C1—C5 消费端，
+    C5 断言两路都关时 800ms 内不出现第二轮 runOnce）、
+    `test\runtime\env-zero-wiring.test.ts`（W1—W3 装配层 / 登记表 / 名单不变式）、
+    `test\runtime\env-zero-registry.test.ts` 的 d 项补钉四条。
+  - **G2 门槛**：`envNum` 调用点实测 13 → 9（四条迁出），测试门槛随实测下移；
+    防「扫描器腐化」改由三个固定锚点名字承担，不再靠一个越迁越假的数字。
+- 以下为处置前的计划，保留作背景——
+  每条需（a）在 `src\runtime\env-registry.ts` 改 `zero` 为 `undetermined`
   并重写 reason，或（b）搬出 `envNum`、加专用解析函数并让消费端显式处理 0。
-  两条都超出本轮写面，未做。
+  ~~两条都超出本轮写面，未做。~~

@@ -36,9 +36,12 @@ import { resolveThresholdRatio } from './compaction-policy.ts'
 import { ToolLoopGuard } from './tool-loop-guard.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
 import { isSandboxDenial } from './tool-denial.ts'
-import { attachMemoryScheduler, createOllamaProbe, type MemoryScheduler } from './memory-scheduler.ts'
 import {
-  attachWakeClock, createDueCollector, parseSilentLimit, resolveClockStaleMs,
+  attachMemoryScheduler, createOllamaProbe, parseFactsLimit, parseRulesMaxTurns,
+  type MemoryScheduler,
+} from './memory-scheduler.ts'
+import {
+  attachWakeClock, createDueCollector, parseDailyCap, parseMinGapMs, parseSilentLimit, resolveClockStaleMs,
   type WakeClock, type WakeReason,
 } from './wake-clock.ts'
 import { applyClockToolPolicy, clockPromptGuidance, clockToolPolicy, createClockToolState } from './clock-tools.ts'
@@ -1338,8 +1341,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     }),
     ...(embedderResolver === undefined ? {} : { embedder: embedderResolver, embedLimit: envNum('PRTS_EMBED_MAX', 200) }),
     idleMs: envNum('PRTS_CONSOLIDATE_IDLE_MS', 3000),
-    rulesMaxTurns: envNum('PRTS_CONSOLIDATE_RULES_MAX', 500),
-    factsLimit: envNum('PRTS_CONSOLIDATE_FACTS_MAX', 20),
+    // 0 在这两条都是合法取值（关掉这一路巩固）：`envNum` 要求 >0，会把 0 静默回落成
+    // 默认（`docs/TODO.md` §L L3/L4 实测缺陷），故改走专用解析函数。
+    rulesMaxTurns: parseRulesMaxTurns(process.env.PRTS_CONSOLIDATE_RULES_MAX),
+    factsLimit: parseFactsLimit(process.env.PRTS_CONSOLIDATE_FACTS_MAX),
     // §G2 ② 第一处接线：写入时的情绪决定事实有多重。
     // 记忆库不 import 情感库（`emotion/store.ts:24` 的隔离约束），所以取值函数在这里接。
     // `get()` 返回的是**已按半衰期衰减**的当前状态——情绪本来就会淡，这正是要的语义。
@@ -1520,8 +1525,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         }),
       }),
       intervalMs: envNum('PRTS_CLOCK_INTERVAL_MS', 60_000),
-      minGapMs: envNum('PRTS_CLOCK_MIN_GAP_MS', 30 * 60_000),
-      dailyCap: envNum('PRTS_CLOCK_DAILY_CAP', 8),
+      // 0 在这两条也是合法取值：minGap=0 不节流、dailyCap=0 今天不开口。走 `envNum`
+      // 会被静默回落成 30 分钟 / 8 次（`docs/TODO.md` §L L1/L2），故用专用解析函数。
+      minGapMs: parseMinGapMs(process.env.PRTS_CLOCK_MIN_GAP_MS),
+      dailyCap: parseDailyCap(process.env.PRTS_CLOCK_DAILY_CAP),
       // 应答闸门（DESIGN-09）：她会看自己说的话有没有被接住。取法与 absence
       // signal 同一口径——`lastOwnerTurnAtMs()` 已排除 prts-clock-* / subtask-*
       // 合成会话，否则系统自己说话就会把 streak 清零。

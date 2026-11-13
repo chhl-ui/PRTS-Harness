@@ -45,9 +45,15 @@ export interface MemorySchedulerDeps {
   currentValence?: () => number | undefined
   /** 回合结束后多少毫秒视为空闲，默认 3000。 */
   idleMs?: number
-  /** 每次运行规则巩固的 turn 预算，默认 500。 */
+  /**
+   * 每次运行规则巩固的 turn 预算，默认 `DEFAULT_RULES_MAX_TURNS`（500）。
+   * `0` = 显式关掉规则巩固这一路（`runOnce` 整段跳过，不把 0 传给 `consolidateRules`）。
+   */
   rulesMaxTurns?: number
-  /** 每次运行事实抽取处理的 turn 数，默认 20。 */
+  /**
+   * 每次运行事实抽取处理的 turn 数，默认 `DEFAULT_FACTS_LIMIT`（20）。
+   * `0` = 显式关掉事实抽取这一路（连 `generator` 都不调用）。
+   */
   factsLimit?: number
   /** 事实抽取每批条数，默认 10。 */
   factsBatch?: number
@@ -82,10 +88,45 @@ export interface MemoryScheduler {
   dispose(): void
 }
 
+/** 规则巩固单轮 turn 预算的默认值。 */
+export const DEFAULT_RULES_MAX_TURNS = 500
+/** 事实抽取单轮 turn 数的默认值。 */
+export const DEFAULT_FACTS_LIMIT = 20
+
+/**
+ * 解析规则巩固的单轮 turn 预算（`PRTS_CONSOLIDATE_RULES_MAX`）。
+ *
+ * `0` 的语义是「关掉规则巩固这一路」。为什么不能复用 `start.ts` 的 `envNum`：
+ * 它要求 `raw > 0`，0 会被静默回落成 500——配了「关」实际得到「按默认开」
+ * （`docs/TODO.md` §L L3）。消费端必须**整段跳过**而不是把 0 传进
+ * `consolidateRules`：传 0 会让它返回 `stopped: 'budget'`，进而排 500ms 的下一轮，
+ * 空转到永远。负数 / 小数 / 非数回落默认——它们不是「关掉」，是配错了。
+ */
+export function parseRulesMaxTurns(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_RULES_MAX_TURNS
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : DEFAULT_RULES_MAX_TURNS
+}
+
+/**
+ * 解析事实抽取单轮处理的 turn 数（`PRTS_CONSOLIDATE_FACTS_MAX`）。
+ *
+ * `0` 的语义是「关掉事实抽取这一路」：`runOnce` 在 `factsLimit === 0` 时连
+ * `generator` 都不调用——探活也是一次 HTTP，关掉的一路不该还有任何动作，
+ * 更不该把「关闭」记成 `modelSkips`（那是模型缺席的计数）。`docs/TODO.md` §L L4。
+ */
+export function parseFactsLimit(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_FACTS_LIMIT
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : DEFAULT_FACTS_LIMIT
+}
+
 export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemoryScheduler {
   const idleMs = deps.idleMs ?? 3000
-  const rulesMaxTurns = deps.rulesMaxTurns ?? 500
-  const factsLimit = deps.factsLimit ?? 20
+  // 默认值只留一处来源：`parseRulesMaxTurns` / `parseFactsLimit` 与调用方的缺省
+  // 都指向同一批导出常量，改默认值不会出现「解析函数返 A、组件缺省用 B」。
+  const rulesMaxTurns = deps.rulesMaxTurns ?? DEFAULT_RULES_MAX_TURNS
+  const factsLimit = deps.factsLimit ?? DEFAULT_FACTS_LIMIT
   const factsBatch = deps.factsBatch ?? 10
   const embedLimit = deps.embedLimit ?? 200
   const log = deps.log ?? ((msg: string) => console.error(msg))
@@ -116,11 +157,20 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
     stats.running = true
     try {
       // 1. 规则巩固：同步、零成本，一次一个预算单位。
-      const rules = deps.store.consolidateRules({ maxTurns: rulesMaxTurns, signal: abort.signal })
-      stats.rulesTurns += rules.turns
+      //    `rulesMaxTurns === 0` = 这一路被显式关掉：整段跳过，**不能**把 0 传进
+      //    `consolidateRules`——0 预算会返回 `stopped: 'budget'`，末尾随即排 500ms
+      //    的下一轮，于是「关掉一路」变成「每 500ms 空转一次」。
+      let rulesBudget = false
+      if (rulesMaxTurns > 0) {
+        const rules = deps.store.consolidateRules({ maxTurns: rulesMaxTurns, signal: abort.signal })
+        stats.rulesTurns += rules.turns
+        rulesBudget = rules.stopped === 'budget'
+      }
 
       // 2. 事实抽取：生成器可用才跑。生成器自身/抽取失败都不影响规则成果。
-      if (deps.generator !== undefined && !abort.signal.aborted) {
+      //    `factsLimit === 0` = 这一路被显式关掉：连 `generator` 都不调用（探活也是一次
+      //    HTTP），也不记 `modelSkips`——「关闭」不是「模型缺席」。
+      if (factsLimit > 0 && deps.generator !== undefined && !abort.signal.aborted) {
         let gen: TextGenerator | undefined
         try { gen = await deps.generator() } catch { gen = undefined }
         if (gen === undefined) {
@@ -137,9 +187,9 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
           stats.factsTurns += r.turns
           stats.factsAdded += r.added
           // 事实层 backlog 还在：马上排下一轮，别等下一次对话空闲。
-          if (r.stop === 'budget' || rules.stopped === 'budget') schedule(500)
+          if (r.stop === 'budget' || rulesBudget) schedule(500)
         }
-      } else if (rules.stopped === 'budget') {
+      } else if (rulesBudget) {
         schedule(500)
       }
 

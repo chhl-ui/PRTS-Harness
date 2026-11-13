@@ -9,10 +9,13 @@
  * `PRTS_CLOCK_SILENT_LIMIT`）。所以先证明守卫能红，再看它是不是绿：
  *
  * - **G1** 合成 fixture：`envNum('PRTS_SYNTHETIC_UNREGISTERED', 1)` 必须被扫出并判违规。
- * - **G2** 真实基线：对 `src/` 整体扫描，调用点数 ≥ 13（实测值）+ 三个锚点名字仍在。
- *   复现命令：`grep -c "envNum(" src/runtime/start.ts` → 13。
- *   （原本是 14；`PRTS_CLOCK_STALE_HOURS` 搬进 `resolveClockStaleMs` 后少一个调用点，
- *   这是迁移的结果而非腐化，门槛随实测下移、另加锚点防「只扫到一两个就绿」。）
+ * - **G2** 真实基线：对 `src/` 整体扫描，调用点数 ≥ 9（实测值）+ 三个锚点名字仍在。
+ *   复现命令：`grep -c "envNum(" src/runtime/start.ts` → 9。
+ *   （原始基数是 14。`PRTS_CLOCK_STALE_HOURS` 迁进 `resolveClockStaleMs` 后 13；
+ *   2026-11 的四条「0 有意义」（`PRTS_CLOCK_MIN_GAP_MS` / `PRTS_CLOCK_DAILY_CAP` /
+ *   `PRTS_CONSOLIDATE_RULES_MAX` / `PRTS_CONSOLIDATE_FACTS_MAX`）迁进各自的专用解析
+ *   函数后降到 9。每一次下降都是迁移的结果而非腐化，门槛随实测下移；防「只扫到
+ *   一两个就绿」靠三个固定锚点，而不是靠一个越迁越假的数字。）
  * - **G3** 去项副本：从登记表副本里删掉一个**真的被扫到**的名字（不写死），判定必须报红。
  */
 import { test } from 'node:test'
@@ -28,7 +31,8 @@ import {
   scanEnvNumCalls,
   type EnvNumericRegistration,
 } from '../../src/runtime/env-registry.ts'
-import { parseSilentLimit, resolveClockStaleMs } from '../../src/runtime/wake-clock.ts'
+import { parseDailyCap, parseMinGapMs, parseSilentLimit, resolveClockStaleMs } from '../../src/runtime/wake-clock.ts'
+import { parseFactsLimit, parseRulesMaxTurns } from '../../src/runtime/memory-scheduler.ts'
 import { resolveProgressHintMs, resolveTurnTimeoutMs } from '../../src/cli/chat.ts'
 
 const SRC = join(import.meta.dirname, '..', '..', 'src')
@@ -58,12 +62,13 @@ test('G1: 合成 fixture 能红——扫描器识别陌生名字，判定函数�
   assert.match(violations[0]!, /PRTS_SYNTHETIC_UNREGISTERED/)
 })
 
-test('G2: 真实基线非空——src/ 下 envNum 调用点数 ≥ 13，且关键名字仍在', () => {
-  // 门槛从 14 降到 13 的原因：`PRTS_CLOCK_STALE_HOURS` 已搬进专用解析函数
-  // （`resolveClockStaleMs`，start.ts 里不再是 envNum 调用点），P1 少一个调用点是
-  // 迁移的结果，不是扫描器腐化。所以门槛按实测基线定，另加固定锚点防「只扫到一两个就绿」。
-  assert.ok(CALL_SITES.length >= 13,
-    `envNum 调用点只扫到 ${CALL_SITES.length} 个（实测基线 13）。`
+test('G2: 真实基线非空——src/ 下 envNum 调用点数 ≥ 9，且关键名字仍在', () => {
+  // 门槛从 13 降到 9 的原因：四条「0 有意义」的 env 已迁进专用解析函数
+  // （`parseMinGapMs` / `parseDailyCap` / `parseRulesMaxTurns` / `parseFactsLimit`，
+  // start.ts 里不再是 envNum 调用点），P1 少四个调用点是迁移的结果，不是扫描器腐化。
+  // 所以门槛按实测基线定，另加固定锚点防「只扫到一两个就绿」。
+  assert.ok(CALL_SITES.length >= 9,
+    `envNum 调用点只扫到 ${CALL_SITES.length} 个（实测基线 9）。`
     + '扫描器可能腐化或写法已变，需人工复核：grep -c "envNum(" src/runtime/start.ts')
   const scanned = new Set(P1_NAMES)
   for (const anchor of ['PRTS_CLOCK_INTERVAL_MS', 'PRTS_CONSOLIDATE_TIMEOUT_MS', 'PRTS_RERANK_TIMEOUT_MS']) {
@@ -139,6 +144,15 @@ test('d) 每个 zero=means-off 的条目都有解析函数，且真接受 0', ()
   assert.equal(parseSilentLimit('0'), 0, 'PRTS_CLOCK_SILENT_LIMIT=0 必须是「关掉闸门」而不是回落 2')
   assert.equal(resolveClockStaleMs('0'), 0,
     'PRTS_CLOCK_STALE_HOURS=0 必须原样返回 0（由消费端显式跳过），不能回落默认 2h')
+  // §L L1—L4：四条 2026-11 迁入专用解析函数，同样必须原样接受 0。
+  assert.equal(parseMinGapMs('0'), 0,
+    'PRTS_CLOCK_MIN_GAP_MS=0 必须是「不节流」而不是回落 30 分钟')
+  assert.equal(parseDailyCap('0'), 0,
+    'PRTS_CLOCK_DAILY_CAP=0 必须是「今天不开口」而不是回落 8')
+  assert.equal(parseRulesMaxTurns('0'), 0,
+    'PRTS_CONSOLIDATE_RULES_MAX=0 必须是「关掉规则巩固这一路」而不是回落 500')
+  assert.equal(parseFactsLimit('0'), 0,
+    'PRTS_CONSOLIDATE_FACTS_MAX=0 必须是「关掉事实抽取这一路」而不是回落 20')
   // 反例对照：zero=invalid 的解析函数必须拒绝 0（回落默认），否则分类撒谎。
   const savedTimeout = process.env.PRTS_TURN_TIMEOUT_MS
   try {
