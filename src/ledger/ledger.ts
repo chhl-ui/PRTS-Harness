@@ -693,7 +693,17 @@ export class Ledger {
     Ledger.positiveInt(stepNo, 'stepNo')
     this.tx(() => {
       const row = this.mustTask(taskId)
-      this.checkStepGate(row)
+      // verifying 也放行（仅 owner）：模型 claim_done 之后账本仍可能带悬空 unknown 步骤，
+      // 而模型对非幂等步骤无权重试——此时 owner 是唯一能补救的人。终态仍由 checkStepGate 拒。
+      // 2026-11-14 真实运行时实测：任务在 verifying 时 /step-retry 报
+      // `steps require 'active'`，unknown 步骤成为无人能动的死角。
+      if (row.phase === 'verifying') {
+        if (actor.kind !== 'owner') {
+          raise('FORBIDDEN', 'verifying: only owner may retry a step')
+        }
+      } else {
+        this.checkStepGate(row)
+      }
       const step = this.stepRow(taskId, stepNo)
       if (!step) raise('NOT_FOUND', `step ${stepNo} not found on task ${taskId}`)
       if (step.status !== 'unknown') {

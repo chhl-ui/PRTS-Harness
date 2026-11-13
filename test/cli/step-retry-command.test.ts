@@ -125,3 +125,50 @@ test('SRC2 /step-retry 用法错误与未知步骤：明确报错、不改账本
     } finally { ledger.close() }
   } finally { t.cleanup() }
 })
+
+/** 造一个 **verifying** 任务 + unknown 步骤（模拟：模型已 claim_done，账本带悬空步骤）。 */
+function seedVerifying(dataRoot: string): { ledger: Ledger; taskId: TaskId } {
+  mkdirSync(dataRoot, { recursive: true })
+  const dbPath = join(dataRoot, 'core.sqlite')
+  initCoreDb(dbPath)
+  const ledger = Ledger.open(dbPath)
+  const created = ledger.create(OWNER, {
+    title: '声称完成但带着悬空步骤', objective: 'x', acceptance: { kind: 'owner-confirm' },
+  })
+  const active = ledger.activate(OWNER, { id: created.id, revision: created.revision })
+  ledger.bindSession(OWNER, { id: active.id, revision: active.revision }, 'sess-1')
+  ledger.beginStep(OWNER, active.id, { stepNo: 1, name: 'step2-verify', idempotent: false })
+  const pre = ledger.get(active.id)
+  ledger.claimDone(OWNER, { id: pre.id, revision: pre.revision })
+  const recovered = ledger.recoverOnStartup()
+  assert.equal(recovered.length, 1, 'seed 构造失败：恢复扫描没命中')
+  return { ledger, taskId: active.id }
+}
+
+test('SRC3 verifying 任务：owner 仍可重开 unknown（步骤门在 verifying 下对 owner 放行）', async () => {
+  const t = makeTmp('prts-step-retry-cmd-')
+  try {
+    const dataRoot = join(t.dir, 'data')
+    const { ledger, taskId } = seedVerifying(dataRoot)
+    try {
+      assert.equal(ledger.get(taskId).phase, 'verifying', '前置：任务应在 verifying')
+      const text = await chat(dataRoot, 'sess-1', ledger, [`/step-retry ${taskId} 1`])
+      assert.match(text, /重开|started/, `应有成功回执，实际：${text}`)
+      assert.equal(ledger.steps(taskId).find((s) => s.stepNo === 1)?.status, 'started')
+    } finally { ledger.close() }
+  } finally { t.cleanup() }
+})
+
+test('SRC4 /step-end：owner 在 verifying 下把 started 步骤闭合', async () => {
+  const t = makeTmp('prts-step-retry-cmd-')
+  try {
+    const dataRoot = join(t.dir, 'data')
+    const { ledger, taskId } = seedVerifying(dataRoot)
+    try {
+      await chat(dataRoot, 'sess-1', ledger, [`/step-retry ${taskId} 1`])
+      const text = await chat(dataRoot, 'sess-1', ledger, [`/step-end ${taskId} 1 succeeded`])
+      assert.match(text, /已结束|succeeded/, `应有闭合回执，实际：${text}`)
+      assert.equal(ledger.steps(taskId).find((s) => s.stepNo === 1)?.status, 'succeeded')
+    } finally { ledger.close() }
+  } finally { t.cleanup() }
+})

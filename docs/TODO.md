@@ -431,6 +431,19 @@
     `tsc -p .` 未报告错误。
   - **仍未做**：`step_begin` 的 `idempotent` 在模型侧是否该有更聪明的默认（例如 read/pwsh 可
     重跑、write 不可）——会改安全边界，需要单独决定，未做。
+  - **真实运行时补验（同日，本地 Strata）**：对演练留下的 `task-08b79bd0`（phase=verifying，
+    `#3 unknown`）执行 `/step-retry … 3`，**首次失败**：
+    `steps require 'active', task … is 'verifying'`——`checkStepGate`（`ledger.ts:335`）要求
+    active，而任务已 claim_done。于是 unknown 步骤落在「模型无权 retry（非幂等）」与
+    「owner 无法 retry（相位门）」之间的死角。
+    修法：`retryUnknownStep` 在 verifying 相位对 **owner** 放行（`checkStepGate` 的通用语义
+    不动，模型侧仍拒 `FORBIDDEN`）；并补 `/step-end <taskId> <stepNo> <succeeded|failed>`
+    （`endStep` 本身无相位门，owner 是能闭合它的角色）。
+    **复跑实测**：`/step-retry` → 「步骤 3 已重开（unknown → started）」；`/step-end … succeeded`
+    → 「步骤 3 已结束（succeeded）」；账本 `#3 = {status:'succeeded', idempotent:0}`，
+    该任务 `unknown_count = 0`——死角闭合。
+  - 验证：`step-retry-command` SRC3（verifying 下 owner 可重开）/ SRC4（`/step-end` 闭合）；
+    `test/ledger/*` + step-retry-command 36 pass / 0 fail；`tsc -p .` 未报告错误。
 
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**

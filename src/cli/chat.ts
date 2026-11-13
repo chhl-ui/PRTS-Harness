@@ -341,6 +341,7 @@ export function describeOpenTasks(ledger: Ledger): string {
   }
   lines.push('  用 /task-approve <id> 批准草案；用 /task-bind <id> 把已有任务接回本会话。')
   lines.push('  用 /step-retry <taskId> <stepNo> 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有你能重试）。')
+  lines.push('  用 /step-end <taskId> <stepNo> <succeeded|failed> 结束一个已 started 的步骤（与 /step-retry 配套收口）。')
   return lines.join('\n') + '\n'
 }
 
@@ -405,6 +406,40 @@ async function runStepRetry(deps: ChatDeps, args: string): Promise<void> {
     deps.out(`[prts] 步骤 ${stepNo} 已重开（unknown → started）；完成后续工作后用 step_end 收口\n`)
   } catch (error) {
     deps.out(`[prts] 重开失败：${error instanceof Error ? error.message : String(error)}\n`)
+  }
+  deps.onIdle?.()
+}
+
+/**
+ * `/step-end <taskId> <stepNo> <succeeded|failed>`：owner 侧结束一个已 started 的步骤。
+ *
+ * 为什么需要：`/step-retry` 把 unknown 打回 started 之后，模型往往已经 claim_done
+ * （任务在 verifying，它不会再开新回合去 end）；而 `endStep` 本身没有相位门
+ * （`ledger.ts:705` 只查步骤状态），所以 owner 是唯一能把它闭合的角色。
+ * 与 `/step-retry` 配套：unknown → started → succeeded/failed，账本不再留悬空步骤。
+ */
+async function runStepEnd(deps: ChatDeps, args: string): Promise<void> {
+  if (deps.ledger === undefined) {
+    deps.out('[prts] 未配置 ledger，/step-end 不可用\n')
+    deps.onIdle?.()
+    return
+  }
+  const parts = args.split(/\s+/).filter((s) => s !== '')
+  const taskId = parts[0]
+  const stepNo = Number(parts[1])
+  const status = parts[2]
+  const ok = taskId !== undefined && parts.length === 3 && Number.isInteger(stepNo) && stepNo > 0
+    && (status === 'succeeded' || status === 'failed')
+  if (!ok) {
+    deps.out('[prts] 用法：/step-end <taskId> <stepNo> <succeeded|failed>\n')
+    deps.onIdle?.()
+    return
+  }
+  try {
+    deps.ledger.endStep({ kind: 'owner' }, taskId as never, stepNo, { status })
+    deps.out(`[prts] 步骤 ${stepNo} 已结束（${status}）\n`)
+  } catch (error) {
+    deps.out(`[prts] 结束失败：${error instanceof Error ? error.message : String(error)}\n`)
   }
   deps.onIdle?.()
 }
@@ -1461,6 +1496,10 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       // 启动恢复把中断步骤标成 unknown；非幂等步骤只有 owner 能重试（模型无权）。
       if (line === '/step-retry' || line.startsWith('/step-retry ')) {
         await runStepRetry(deps, line.slice('/step-retry'.length).trim())
+        continue
+      }
+      if (line === '/step-end' || line.startsWith('/step-end ')) {
+        await runStepEnd(deps, line.slice('/step-end'.length).trim())
         continue
       }
       // ---- P0-2a 所有者记忆命令：不触发模型回合 ----
