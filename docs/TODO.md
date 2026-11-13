@@ -477,6 +477,23 @@
     每轮都被 `skill.offered` 注入——写 README 的任务也拿到了「先列未结任务」这条。
     技能注入目前不筛任务相关性，是否该筛属于产品决策，未动。
 
+- [x] **技能注入的相关度门槛：score=1 是噪声（2026-11-14）**
+  上一轮发现写 README 的任务被塞进两条无关技能（`emotion_events` 里「在场技能：sk-9a4d0782」）。
+  用生产技能库实测评分（`tokenize` + 技能文本交集，脚本直接算）：
+  - 「任务已批准，请执行。」→ `sk-9a4d0782`（先列未结任务）与 `sk-660a94b8`（统计不动点口径）
+    各 **score=1**，唯一共享 token 是「任务」；
+  - 「统计报告落在被统计的目录里，怎么保证自洽？」→ 9 / 5 / 1 / 1；
+  - 「博士说继续」→ 2（真命中）。
+  即 `score > 0` 在中文二元切词下形同虚设：一个常见词就过门，噪声占掉 `limit=3` 的名额，
+  技能库再长一点就会把真正相关的挤出去。
+  - **改造**：`SkillInjectionDeps.minScore`（默认 2，非法值回落 2；传 1 恢复旧行为），
+    active 与 candidate 两处过滤同改。判据写进 deps 注释，不靠口头约定。
+  - 验证：`test/runtime/skill-inject-threshold.test.ts` SI-T1（真实 SkillStore：score=1 噪声
+    不注入、score=2 真命中注入）、SI-T2（`minScore:1` 恢复旧行为）；`test/runtime/skill-*` +
+    skill-command 42 pass / 0 fail；`tsc -p .` 未报告错误。
+  - **未做**：停用词表与 IDF 加权——当前库只有 5 条技能，`score>=2` 已能分开噪声与信号；
+    等技能上量（几十条）再谈，那时才需要区分「任务」「报告」这类高频词。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

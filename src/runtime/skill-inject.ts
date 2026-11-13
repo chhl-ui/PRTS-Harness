@@ -29,6 +29,16 @@ export interface SkillInjectionDeps {
   store: SkillStore
   /** 一轮最多注入几条技能，默认 3。 */
   limit?: number
+  /**
+   * 相关度下限（共享 token 数），默认 2。
+   *
+   * 为什么不是 `> 0`：中文按二元切词，一个常见词就能过门。2026-11-14 用生产技能库
+   * 实测：「任务已批准，请执行。」与两条技能各只共享「任务」一个 token（score=1），
+   * 却被注入，占掉 `limit=3` 里的两个名额；而真相关时分数是 9/5/2 的量级
+   * （「统计报告落在被统计的目录里…」→ 9；「博士说继续」→ 2）。所以 1 是噪声、2 是信号。
+   * 传 1 可恢复旧行为（只共享一个词也注入）。
+   */
+  minScore?: number
   /** 短于这么多字符的查询不匹配：两个字的问题谈不上「相关任务」。 */
   minQueryChars?: number
   /**
@@ -127,6 +137,9 @@ function renderCandidate(s: SkillSnapshot): string {
 export function attachSkillInjection(hookCtx: HookContext, deps: SkillInjectionDeps): SkillInjection {
   const rawLimit = deps.limit ?? 3
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 3
+  const rawMinScore = deps.minScore ?? 2
+  // 非法值（0/负数/NaN）回落默认 2：0 会让所有技能都过门，等于关掉相关性筛选。
+  const minScore = Number.isFinite(rawMinScore) && rawMinScore >= 1 ? Math.floor(rawMinScore) : 2
   const minQueryChars = deps.minQueryChars ?? 4
   /**
    * 同一 (会话, 任务) 里已经注入过的技能：重复注入只占上下文，没有新信息。
@@ -168,7 +181,7 @@ export function attachSkillInjection(hookCtx: HookContext, deps: SkillInjectionD
       const ranked = deps.store
         .list({ phase: 'active' })
         .map((s) => ({ s, score: score(queryTokens, s) }))
-        .filter((x) => x.score > 0 && !seen.has(x.s.id))
+        .filter((x) => x.score >= minScore && !seen.has(x.s.id))
         .sort((a, b) => b.score - a.score)
         .slice(0, limit)
         .map((x) => x.s)
@@ -176,7 +189,7 @@ export function attachSkillInjection(hookCtx: HookContext, deps: SkillInjectionD
       const candidate = deps.store
         .list({ phase: 'candidate' })
         .map((s) => ({ s, score: score(queryTokens, s) }))
-        .filter((x) => x.score > 0 && !candidateSeen.has(x.s.id))
+        .filter((x) => x.score >= minScore && !candidateSeen.has(x.s.id))
         .sort((a, b) => b.score - a.score)
         .map((x) => x.s)[0]
       if (ranked.length === 0 && candidate === undefined) return decision
