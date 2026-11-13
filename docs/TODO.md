@@ -409,6 +409,29 @@
     拒绝且消息点名当前状态）；定向 task-tool / task-loop / task-detail / task-step-retry /
     task-command 23 pass / 0 fail；`tsc -p .` exit=0。
 
+- [x] **真实任务循环第 3 轮：收口链路实测——模型无权 retry 自己的步骤，补 owner 入口（2026-11-14）**
+  同一演练脚本，把接回后的提问从「做到哪一步」改成「请继续把它收口完成」：
+  - **结果**：phase2 15 次调用，序列为 `task_list` → `task_get` → `pwsh` → **`step_retry`** →
+    **`step_end`** → `pwsh` → `step_begin` → `write` → `read` → `pwsh` → `step_end` →
+    `add_evidence` → `note` → `claim_done` → `set_resume`；产物 `summary.txt` 内容
+    `a=100 b=200 c=300` 正确。
+  - **但 retry 被拒**：`step 3 is not idempotent; only owner may retry an unknown step`
+    （`step_end` 同样被拒 `not 'started'`）。查账本定位：模型的 `step_begin` 调用**没有传
+    `idempotent`**，账本记 `idempotent=0`（`SELECT step_no,status,idempotent` 实测 #1/#3/#6 全为 0）。
+    于是「模型能 retry」在真实默认路径上不成立——它不会传这个参数，库的默认是 false，
+    而 `retryUnknownStep` 对非幂等只放行 owner。本轮账本 9 步里仍有 1 条 `#3 unknown` 悬空。
+  - **性质**：不是 bug 是边界——「非幂等步骤只有 owner 能重试」是 `L4-crash-recovery.test.ts`
+    钉住的安全不变量（重跑写操作可能重复副作用）。缺的是 **owner 侧入口**：模型在 note 里
+    写明「需要你重试或裁决」，而博士没有任何命令能重试（与 `/task-bind` 之前「看得见、动不了」同类）。
+  - **改造**：新增 `/step-retry <taskId> <stepNo>`（owner 通道 → `retryUnknownStep`），启动提示
+    同步；模型侧 `prts_task_step_retry` 保留（对 `idempotent=true` 的步骤有效）。
+  - 验证：`test/cli/step-retry-command.test.ts`（SRC1 unknown → started 后可正常收口；
+    SRC2 用法错 / 未知步骤 / 未知任务均明确报错且不改账本）；定向 step-retry-command /
+    task-bind / turn-timeout / clock-command / task-step-retry / task-tool 22 pass / 0 fail；
+    `tsc -p .` 未报告错误。
+  - **仍未做**：`step_begin` 的 `idempotent` 在模型侧是否该有更聪明的默认（例如 read/pwsh 可
+    重跑、write 不可）——会改安全边界，需要单独决定，未做。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

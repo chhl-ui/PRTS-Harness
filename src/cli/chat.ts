@@ -340,6 +340,7 @@ export function describeOpenTasks(ledger: Ledger): string {
     lines.push(`  ${t.phase.padEnd(8)} ${t.id}  ${t.title}`)
   }
   lines.push('  用 /task-approve <id> 批准草案；用 /task-bind <id> 把已有任务接回本会话。')
+  lines.push('  用 /step-retry <taskId> <stepNo> 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有你能重试）。')
   return lines.join('\n') + '\n'
 }
 
@@ -370,6 +371,40 @@ async function runTaskBind(deps: ChatDeps, id: string, sessionId: string): Promi
     deps.out(`[prts] 已把 ${bound.id}（${bound.phase}）接回本会话\n`)
   } catch (error) {
     deps.out(`[prts] 接回失败：${error instanceof Error ? error.message : String(error)}\n`)
+  }
+  deps.onIdle?.()
+}
+
+/**
+ * `/step-retry <taskId> <stepNo>`：把启动恢复标成 unknown 的步骤重开（owner 通道）。
+ *
+ * 为什么必须有 owner 入口：`retryUnknownStep` 对**非幂等**步骤只放行 owner
+ * （`ledger.ts:691`，`L4-crash-recovery.test.ts` 钉住该不变量），而模型显式
+ * `prts_task_step_begin` 不会传 `idempotent`（默认 false，它也不该猜「重跑是否安全」）。
+ * 2026-11-14 中断-接回演练第 3 轮实测：模型接回后 `prts_task_step_retry` 被拒
+ * `step 3 is not idempotent; only owner may retry`、`step_end` 被拒 `not 'started'`，
+ * 只能另发新号——unknown 步骤永久悬空。模型在 note 里报得清楚（「需要你重试或裁决」），
+ * 但博士此前没有任何命令能闭合它，与 `/task-bind` 之前的「看得见、动不了」同类。
+ */
+async function runStepRetry(deps: ChatDeps, args: string): Promise<void> {
+  if (deps.ledger === undefined) {
+    deps.out('[prts] 未配置 ledger，/step-retry 不可用\n')
+    deps.onIdle?.()
+    return
+  }
+  const parts = args.split(/\s+/).filter((s) => s !== '')
+  const taskId = parts[0]
+  const stepNo = Number(parts[1])
+  if (taskId === undefined || parts.length !== 2 || !Number.isInteger(stepNo) || stepNo <= 0) {
+    deps.out('[prts] 用法：/step-retry <taskId> <stepNo>（/tasks 看任务 id；步骤号在任务快照里）\n')
+    deps.onIdle?.()
+    return
+  }
+  try {
+    deps.ledger.retryUnknownStep({ kind: 'owner' }, taskId as never, stepNo)
+    deps.out(`[prts] 步骤 ${stepNo} 已重开（unknown → started）；完成后续工作后用 step_end 收口\n`)
+  } catch (error) {
+    deps.out(`[prts] 重开失败：${error instanceof Error ? error.message : String(error)}\n`)
   }
   deps.onIdle?.()
 }
@@ -1421,6 +1456,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       // 崩溃/关机后把已有任务接回本会话——`/task-approve` 只处理 draft，接不回 active。
       if (line === '/task-bind' || line.startsWith('/task-bind ')) {
         await runTaskBind(deps, line.slice('/task-bind'.length).trim(), sessionId)
+        continue
+      }
+      // 启动恢复把中断步骤标成 unknown；非幂等步骤只有 owner 能重试（模型无权）。
+      if (line === '/step-retry' || line.startsWith('/step-retry ')) {
+        await runStepRetry(deps, line.slice('/step-retry'.length).trim())
         continue
       }
       // ---- P0-2a 所有者记忆命令：不触发模型回合 ----
