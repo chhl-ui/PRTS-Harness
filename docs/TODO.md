@@ -464,3 +464,167 @@
 `PRTS_CLOCK_INTERVAL_MS`（0 语义上无意义，是 `PRTS_CLOCK=off` 的活）。
 前两者若要支持「用 0 表达」，须各自搬进专用解析函数并由消费端显式处理，
 在那之前它们如实登记为「0 不被接受」，不在表里写假话。
+
+## K. env 数值解析登记表审计（2026-11-13，workOrder `team:env-registry-audit`）
+
+<!-- env-registry-audit:begin -->
+### env-registry-audit
+
+**审计对象**：`src\runtime\env-registry.ts` 的 `ENV_NUMERIC_REGISTRY`，共 **16 条**
+（复现：`grep -c "name: 'PRTS_" src\runtime\env-registry.ts` → 16）。其中 12 条
+`source='envNum'`，解析点是 `src\runtime\start.ts:941-944` 的闭包
+`Number.isFinite(raw) && raw > 0 ? raw : fallback`——**0 与非法值同样回落默认**；
+4 条 `source='manual'`（`MANUAL_NUMERIC_ENV`），各有专用解析函数。3 条 `means-off`
+全部落在这 4 条手写名单里，`grep envNum` 一条也触不到。
+
+**判据（先写定再代回，只判「分类与代码实际行为是否一致」，不判实现形态）**：
+
+- `means-off` 合格：存在可执行路径，使该 env 为 0 时它控制的功能**不生效**。三种形态
+  等价——① early-return；② 比较短路（`if (x > 0)`）；③ 返回 sentinel 让下游跳过。
+- `invalid` 合格：两条同时成立——(a) 值为 0 时解析结果**不是 0**（回落默认）；
+  (b) reason 写明了**为什么 0 在这个参数上非法**。
+- `undetermined` 合格：reason 写清「为何现在判不了」+「需要什么证据才能定」。
+  只复述「还没定」→ 不合格。
+
+**结论取值域（三档，固定；处置议事会指出的「invalid 不合判据、undetermined 才符合定义」那条缝）**：
+
+1. `合格` — 分类与行为一致，判据两条都有证据。
+2. `应改判 undetermined` — 行为上 0 确实被吃掉（回落默认、功能照旧开），但 reason 自己
+   写的是「0 有确定语义，只是当前表达不出来」——这正是 `undetermined` 的类型定义
+   （`env-registry.ts:44-45`），与 `invalid`（「0 非法」）矛盾。属**分类漂移**，
+   不是行为描述错；处置是改标 + 等专用解析函数落地。
+3. `误标` — 判据任一条拿不出证据，且不属于第 2 档；处置是改分类或改行为。
+
+为什么必须有第 2 档：只有「合格/误标」两档时，同一条缝隙里的条目会被两头写成两种
+说法，下一轮无法对账。第 2 档与第 3 档的处置不同，不能混写。
+
+| env 名 | zero | 归属 | 消费端 file:line（解析点 → 消费模块） | 结论 |
+| --- | --- | --- | --- | --- |
+| PRTS_RERANK_TIMEOUT_MS | invalid | envNum | start.ts:982（reranker 构造的 timeoutMs，调用点即消费点） | 合格 |
+| PRTS_CONSOLIDATE_TIMEOUT_MS | invalid | envNum | start.ts:1329 / :1335（openai / ollama 两分支） → 生成器 timeoutMs | 合格 |
+| PRTS_EMBED_MAX | invalid | envNum | start.ts:1339 → memory-scheduler.ts:90 embedLimit → :153 store.embedPending({limit}) | 合格 |
+| PRTS_CONSOLIDATE_IDLE_MS | invalid | envNum | start.ts:1340 → memory-scheduler.ts:86 idleMs（空闲后多久跑一轮） | 合格 |
+| PRTS_CONSOLIDATE_RULES_MAX | invalid | envNum | start.ts:1341 → memory-scheduler.ts:87 rulesMaxTurns → :119 consolidateRules({maxTurns}) | 应改判 undetermined |
+| PRTS_CONSOLIDATE_FACTS_MAX | invalid | envNum | start.ts:1342 → memory-scheduler.ts:88 factsLimit → :130 consolidateFacts({limit}) | 应改判 undetermined |
+| PRTS_CLOCK_STALE_HOURS | means-off | manual | wake-clock.ts:157 resolveClockStaleMs → :228 `if (clockStaleMs === 0) return []` | 合格 |
+| PRTS_CLOCK_FACT_IDLE_DAYS | invalid | envNum | start.ts:1437 → wake-clock.ts:287 → :291 lonelyFacts({minIdleMs}) → memory\store.ts:1891 | 合格 |
+| PRTS_CLOCK_FACT_MIN_IMPORTANCE | invalid | envNum | start.ts:1438 → wake-clock.ts:288 → :291 lonelyFacts({minImportance}) → memory\store.ts:1879 | 合格 |
+| PRTS_MISS_AFTER_HOURS | invalid | envNum | start.ts:1519 → emotion-absence.ts:38 `nowMs - lastOwnerTurnAtMs <= afterMs` | 合格 |
+| PRTS_CLOCK_INTERVAL_MS | invalid | envNum | start.ts:1522 → wake-clock.ts:310 intervalMs → setInterval 周期 | 合格 |
+| PRTS_CLOCK_MIN_GAP_MS | invalid | envNum | start.ts:1523 → wake-clock.ts:311 minGapMs → :372 节流比较 | 应改判 undetermined |
+| PRTS_CLOCK_DAILY_CAP | invalid | envNum | start.ts:1524 → wake-clock.ts:312 dailyCap → :376 日计数比较 | 应改判 undetermined |
+| PRTS_TURN_TIMEOUT_MS | invalid | manual | cli\chat.ts:155 resolveTurnTimeoutMs → :1621 waitIdle(agent, …) | 合格 |
+| PRTS_TURN_PROGRESS_MS | means-off | manual | cli\chat.ts:173 resolveProgressHintMs → :1601-1604 `if (progressHintMs <= 0) return undefined` | 合格 |
+| PRTS_CLOCK_SILENT_LIMIT | means-off | manual | wake-clock.ts:136 parseSilentLimit → :396 / :412 `silentLimit > 0` 短路 | 合格 |
+
+**汇总：合格 12 条 / 应改判 undetermined 4 条 / 误标 0 条。本轮「不合格」共 4 条。**
+
+议事会预期候选是 3 条（`PRTS_CLOCK_MIN_GAP_MS`、`PRTS_CLOCK_DAILY_CAP`、
+`PRTS_CONSOLIDATE_RULES_MAX`）；实审多出 1 条 `PRTS_CONSOLIDATE_FACTS_MAX`
+（reason 写作「同上，0 回落默认」，继承的正是同一条缝隙），说明结论没被稀释。
+
+**本轮误标条数：0**（单独记一个数字，不并入「合格」）。为什么是 0：`误标` 的定义是
+判据任一条拿不出证据、且不属于第 2 档分类漂移。16 条每条都给了 file:line 与可执行证据
+（3 条 means-off 有运行时调用结果，其余有解析点 + 消费点的源码路径），4 条不合格的问题
+全部出在「reason 自述 0 有确定语义，登记却是 `invalid`」同一条缝上——是**分类漂移**，
+不是**证据缺失**，所以按第 2 档记而非 `误标`。反向自检：若为让审计表全绿把这 4 条写成
+`合格`，就必须主张它们的 reason 已满足 `invalid` 的 (b)「为什么 0 非法」，而原文写的恰是
+「0 等于关掉这一路 / 不节流 / 今天不开口」——那是伪造证据，本条目不接受。
+
+**4 条不合格各自的证据与处置**（不写成「合格」换门槛全绿；每行同时给 file:line 与
+「为什么不改源码」）：
+
+- `PRTS_CONSOLIDATE_RULES_MAX`：reason「0 等于关掉规则巩固这一路，但语义是「不配」而非
+  「关闭」，故不宣称 means-off」——它自己承认 0 有确定语义（关掉那一路），与 `invalid`
+  要求 (b)「为什么 0 非法」相反。→ 改判 `undetermined`。
+  file:line：`src\runtime\start.ts:1341`（envNum 解析点）→ `src\runtime\memory-scheduler.ts:87`
+  `rulesMaxTurns` → `:119` `consolidateRules({maxTurns})`。
+  不改源码：本条目写面只有 `docs\TODO.md`（工单 files 仅此一个），改分类属
+  `env-registry.ts`、补专用解析函数属 `start.ts`/`memory-scheduler.ts`，均超出写面，
+  留给下一轮计划项，避免「审计顺便重构」把证据链搅浑。
+- `PRTS_CONSOLIDATE_FACTS_MAX`：reason「同上，0 回落默认」——理由靠前一条继承，前一条
+  本身不成立，这条拿不出独立证据。→ 同族同一改判。
+  file:line：`src\runtime\start.ts:1342` → `src\runtime\memory-scheduler.ts:88` `factsLimit`
+  → `:130` `consolidateFacts({limit})`。
+  不改源码：同属 `env-registry.ts` 分类与 `start.ts` 解析侧，超出本条目写面。
+- `PRTS_CLOCK_MIN_GAP_MS`：reason 自述「0 语义上是「不节流」，但 envNum 吃掉了它」，并点名
+  `test\runtime\wake-clock-live.test.ts:47` 传 `'0'` 被回落成 30 分钟（该测只手动 tick 一次
+  所以绿）。语义已定、表达不出 → `undetermined`。
+  file:line：`src\runtime\start.ts:1523` → `src\runtime\wake-clock.ts:311` `minGapMs`
+  → `:372` 节流比较。
+  不改源码：要让它成立得把该 env 搬出 `envNum`、加专用解析函数并改消费端，均在
+  `wake-clock.ts`/`start.ts`，超出本条目写面。
+- `PRTS_CLOCK_DAILY_CAP`：reason 自述「0 语义上是「今天不开口」，但 envNum 吃掉了它」。同上。
+  file:line：`src\runtime\start.ts:1524` → `src\runtime\wake-clock.ts:312` `dailyCap`
+  → `:376` 日计数比较。
+  不改源码：同上，消费端与解析侧都在写面之外。
+
+**本条目不改源码与测试**（边界只允许写 `docs\TODO.md`）：4 条的改标与专用解析函数是下一轮
+的计划项，不在本次审计里顺手改，避免「审计顺便重构」把证据链和政治账一起搅浑。
+
+**运行时证据**（不只读码；Node 原生类型剥离，均在 `C:\prts-system` 下实跑）：
+
+```
+$ node --disable-warning=ExperimentalWarning -e "import('./src/runtime/wake-clock.ts').then(m=>{console.log('stale(0)=',m.resolveClockStaleMs('0'),'stale(1)=',m.resolveClockStaleMs('1'));console.log('silent(0)=',m.parseSilentLimit('0'));console.log('staleReasons(0)=',JSON.stringify(m.collectStaleTaskReasons([{id:'t',phase:'blocked',updatedAt:0}],1e12,0)))})"
+stale(0)= 0 stale(1)= 3600000
+silent(0)= 0
+staleReasons(0)= []
+
+$ PRTS_TURN_PROGRESS_MS=0 node --disable-warning=ExperimentalWarning -e "import('./src/cli/chat.ts').then(m=>console.log('progressHint(0)=',m.resolveProgressHintMs()))"
+progressHint(0)= 0
+
+$ PRTS_TURN_TIMEOUT_MS=0 node --disable-warning=ExperimentalWarning -e "import('./src/cli/chat.ts').then(m=>console.log('turnTimeout(0)=',m.resolveTurnTimeoutMs()))"
+turnTimeout(0)= 120000
+```
+
+12 条 `envNum` 条目的「0 → 默认值」证据只能是源码行（`start.ts:941-944`）：
+`envNum` 是 `start.ts` 内的局部闭包，不外露，无法从外部 import 直接断言。
+
+**星流复跑记录（starflow-rerun-trace）**
+
+- **council 评审结论**（工单载明）：天权 + 天府已过评，提出 3 项暂缓挑战。本 worker 处置：
+  ① 「判据只有合格/误标两档，`PRTS_CONSOLIDATE_RULES_MAX` 落在缝里」→ **采纳**，本表固定
+  三档取值域（见上）；② 「星流复跑产出与验收门解耦，short-circuit 复现也会 passed」→
+  **采纳**，`short_circuit` / `stages` 两行必须取值明确，且条目结论如实标；③ 「消费端只抄
+  `start.ts` 调用点等于没定位行为」→ **采纳**，每行写「解析点 → 消费模块」两段。
+- **team 波次派发**：workOrderId `team:env-registry-audit` → 天梁 worker，**派发成功**
+  （本 worker 执行并交付即证据；本记录即该波次的产物）。
+- **policy_short_circuit**：`unknown（worker 侧不可观测）`。本 worker 全程未见短路信号，
+  但上游星流的短路发生在 worker 视野之外，**不写成 yes 也不写成 no**。按缓解承诺，
+  本条目结论为**「星流复跑未确认通过；审计结论成立」**——审计表与复跑记录分开记账。
+- **四阶段走到哪**：council（上游已完成，结论见上）→ plan（工单已下发，本 worker 收到）
+  → **execute（本 worker 完成：读表 16 条 / 定位消费端 / 代回判据 / 运行时取证 / 写本表）**
+  → verify（本 worker 跑了验收门，见下；**星流级 verify 不在视野内，未确认**）。
+
+**验收门实跑结果（本 worker 执行）**：
+
+- `npx tsc -p .` → `TSC_EXIT=0`，输出 0 行。
+- `node --disable-warning=ExperimentalWarning --test test/runtime/env-zero-registry.test.ts`
+  → `TEST_EXIT=0`（8 tests / 8 pass / 0 fail）。
+- `grep -c "env-registry-audit" docs\TODO.md` → 6（≥1 即过；含标记段 begin/end 与正文引用）。
+- `grep -cE '^| *PRTS_[A-Z0-9_]+ *|' docs\TODO.md` → 16（= 登记表条目数）。
+
+<!-- env-registry-audit:end -->
+
+## L. 已知缺陷索引：env 登记表审计判不合格项（2026-11-13）
+
+§K 审计判出 4 条「应改判 `undetermined`」，本轮均**未改源码**（本条写面只有
+`docs\TODO.md`）。在此建索引，下一轮按条目处置；逐条证据与不改源码理由见 §K
+「4 条不合格各自的证据与处置」。
+
+| # | env 名 | 现分类 → 应改判 | 一句话问题 | 证据锚点（解析点 → 消费端） |
+| --- | --- | --- | --- | --- |
+| L1 | `PRTS_CLOCK_MIN_GAP_MS` | `invalid` → `undetermined` | reason 自述 0＝「不节流」，`envNum` 却把 0 回落成 30 分钟；`wake-clock-live.test.ts:47` 传 `'0'` 只因只 tick 一次才绿 | `start.ts:1523` → `wake-clock.ts:311` / `:372` |
+| L2 | `PRTS_CLOCK_DAILY_CAP` | `invalid` → `undetermined` | reason 自述 0＝「今天不开口」，同样被 `envNum` 吃掉 | `start.ts:1524` → `wake-clock.ts:312` / `:376` |
+| L3 | `PRTS_CONSOLIDATE_RULES_MAX` | `invalid` → `undetermined` | reason 自述 0＝「关掉规则巩固这一路」，与 `invalid` 要求的「0 非法」相反 | `start.ts:1341` → `memory-scheduler.ts:87` / `:119` |
+| L4 | `PRTS_CONSOLIDATE_FACTS_MAX` | `invalid` → `undetermined` | reason 靠 L3 继承（「同上」），L3 不成立它也拿不出独立证据 | `start.ts:1342` → `memory-scheduler.ts:88` / `:130` |
+
+- **命中情况**：议事会预期候选 3 条（L1 / L2 / L3）全部命中；L4 是实审多出的第 4 条。
+  误标条数 **0**，理由见 §K「本轮误标条数：0」。
+- **与 §J 的关系**：§J 写这三条（L1 / L2 加 `PRTS_CLOCK_INTERVAL_MS`）「如实登记为
+  0 不被接受」——那描述的是当前代码行为，成立；§K 判的是**分类标签与 reason 自述语义**
+  不一致。两者不矛盾：行为上 0 确实被吃掉，标签却写 `invalid`、reason 却写「0 有意义」。
+  下一轮给它们加专用解析函数后，两条结论同时消解。
+- **处置**：每条需（a）在 `src\runtime\env-registry.ts` 改 `zero` 为 `undetermined`
+  并重写 reason，或（b）搬出 `envNum`、加专用解析函数并让消费端显式处理 0。
+  两条都超出本轮写面，未做。
