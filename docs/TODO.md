@@ -96,6 +96,13 @@
   262144 窗口的 pressureBudget 是 **−59392**，切本地后端压缩永不触发；不变量由
   `test/runtime/compact-budget.test.ts` C1—C3 守住（漏写或取值挤爆任一侧都红）
 - [ ] **V1-08 ② 跨天新会话说出未完成事项**：脚本无此判据，需跨天两段会话 + 任务账本未完成项
+- [ ] **模型后端不可达时 serve 静默返回空回合**（2026-11-14 实测）：`C:\prts-data\model-profile.json`
+      选 `strata` 而 Strata 进程未运行时，`chat:serve` **正常启动**并打印
+      「模型：本地 Strata（256K 上下文）（窗口 262144）」；客户端连上、发 prompt →
+      收到 `phase:'idle'` + **空 `turn-end`**，全程无 `error` 事件、`serve.log` 也无一行报错。
+      用户看到的是「已连接但发消息没反应」，无任何线索指向后端不在。
+      待查：`90dff61`（回合超时可配 + 空回复不静默）为何没覆盖这条路径；
+      模型不可达至少应在 turn 结束前探一次端点并报 `error{code:'internal'}`
 - [x] **V1-06 的提炼质量（2026-11-13，Strata 真机）**：`scripts/verify-v1-06-extract.mjs` 全判据走完——
   12 turn（10 事实 + 2 噪声）→ `OpenAIGenerator`→Strata `consolidateFacts` → 命中 10/10（判据 ≥9）、
   多余抽取 0 条、重启后 10/10 可检；3 条带更正标记的对话 turn 经**真实抽取**触发 `supersedeSameSlot`
