@@ -108,10 +108,15 @@
 
 ## E. 可选决策
 
-- [ ] **K2b 默认后端是否切 `appcontainer`**：代码默认仍是 `local`，但 `prts-chat.cmd` 已设 `PRTS_SANDBOX_BACKEND=appcontainer`（2026-11-06：部署层已切、代码默认未改）。待评估：性能（`live-wiring` 实测 895ms / 995ms）、icacls 非管理员环境的失败回退
-- [ ] **`PRTS_STRICT_PLUGINS` 是否默认开**：现在默认只警告，设 1 才阻断启动
-- [ ] **`.rivet/` 是否入库**：`knowledge/` `plans/` `meridian.db` 等工具产物目前 untracked
-  （`.rivet/artifacts|cache|checkpoints|scratch` 已忽略）
+- [x] **K2b 默认后端：维持 `local`**（2026-11-14 定）——`prts-chat.cmd:9` 已在部署层设
+      `appcontainer`，博士实际启动路径已走沙箱；改代码默认只影响「绕过 .cmd 直接 `prts chat`」，
+      收益是两条路径一致，代价是非管理员环境多一条 icacls 失败面。要一致就先让 .cmd 成为唯一入口
+- [x] **`PRTS_STRICT_PLUGINS` 维持默认关**（2026-11-14 定）——`start.ts:175` 的理由仍成立：
+      插件名解析的是外部包，误报会让整个 PRTS 起不来，比少一个功能更糟；warn 已带缺失包名。
+      等 V1-01 有真实插件装卸流程再重议
+- [x] **`.rivet/` 不入库**（2026-11-14 定）——62M 里 32M 是运行时产物、23M+5M 是 `meridian.db`
+      二进制；入库让 clone 与 diff 都背着它，且二进制冲突不可合并。`knowledge/` 363K 若真要留，
+      拷进 `docs/`，不要靠取消整目录忽略
 
 ## F. 需外部条件
 
