@@ -134,8 +134,16 @@
      显式放开（`env-registry` 登记为 `means-off`，0 是合法值）。理由：bge-m3 在 CPU 上约 20ms/条，而 Ollama 会在报
      `free="14.4 GiB"` 之后把 25/25 层放上卡（`C:\local-llm\ollama-serve.log:230,691`）——WDDM 下它看不到 Strata 已占的约 15 GiB。
      运行时与 `prts memory embed` 共用这条默认。回归 OE1—OE4。
-  **仍未做**：工作窗口取值（32K/64K/128K 需分级实测，等博士确认再动 Strata）、profile 的 `maxContextWindow`/`workingContextWindow` 拆分、
+  **仍未做**：profile 的 `maxContextWindow`/`workingContextWindow` 拆分、冷启动 120k 一次性预填、
   桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、页面文件 3.9 GB → 32 GB（需重启）、0x116 的 WinDbg 根因。
+  **2026-11-14 晚追加（工作窗口定为 128K）**：博士决定「取 128K，仅试一次，失败就停下」。按此做了唯一一次真机试用：
+  `strata-iq3_xxs-128k.json`（safe 副本只改 `--max-context 131072`）经 `start-strata.cmd`（新增两个可选参数：配置/日志）启动，
+  短请求 + 44,856 token 冷预填 + 多轮从 44k 涨到 127,188 token，**10 次请求全过**、每轮答对开头 `Line 00001`、引擎无重启、
+  日志无 WARNING、GPU 余量 960–1013 MiB、commit 0.7–1.07 GiB，系统无新增 1001/41/153 与 dump。
+  PRTS 侧冒烟（临时数据根 + profile 选 strata）一问一答成功，启动行显示「本地 Strata（128K 工作窗口）（窗口 131072）」。
+  `src/runtime/model-profile.ts` 的 Strata 预设随之改为 `contextWindow: 131072`。证据：`C:\local-llm\logs\strata-serve-128k.log`、
+  `C:\prts-ops\strata-128k-trial-1705.log`。**边界**：多轮阶段主要命中前缀缓存，冷启动 120k 一次性预填未测；
+  这不是 27 轮长跑的证据；commit 余量全程 <1.1 GiB，页面文件仍是下次长跑前该先解决的环境项。
 
 - [x] **挂账收口（2026-11-14 session P：先起 Strata 再按序解决）**：本会话按顺序逐条处理，证据逐条附下。
   1. **费用配额闸门 + owner 查看入口（已做，V1-16 闭环）**：新增 `src/cost/gate.ts`（`checkCostGate` / `resolveCostCap` / `renderCostReport`）。
@@ -670,6 +678,8 @@
   上下文窗口也在启动期定（`config\prts.yml:20` + `start.ts:1027`）。
   端到端实测三种：strata → 「本地 Strata（256K）（窗口 262144）」、
   deepseek → 「官方（1M）（窗口 1000000）」、**没有 profile 文件 → 不接管**（保留手动 env）。
+  **2026-11-14 更新**：窗口已按实测改为 `131072`（标签「本地 Strata（128K 工作窗口）」），
+  依据是本节「接本地 Strata」条目与 `docs/strata-local-integration-2026-11-14.md`。
   ⚠️ Strata 的 256K 来自口述，`docs\v1-02-second-provider-strata-2026-11-05.md` 实测是 `32768`——
   以实测为准，profile 文件支持 `contextWindow` 覆盖，别把默认值当已知事实。
 
