@@ -33,7 +33,7 @@ import { attachTaskReminder } from './task-reminder.ts'
 import { createSubtaskTool } from './subtask.ts'
 import { resolveTokenBudget } from './token-budget.ts'
 import {
-  resolveCompactionBudget, compactionBudgetWarning,
+  resolveCompactionBudget, compactionBudgetWarning, headroomForWindow,
 } from './compaction-budget.ts'
 import { attachCompactionPolicy } from './compaction-policy-attach.ts'
 import { resolveThresholdRatio } from './compaction-policy.ts'
@@ -1341,8 +1341,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   const compactionBudget = resolveCompactionBudget()
   for (const problem of compactionBudget.problems) console.error(`[prts] ${problem}`)
   console.error(`[prts] 压缩预算 maxTokens=${compactionBudget.maxTokens}`
-    + ` headroom=${compactionBudget.headroomTokens}（与 dsh-compaction-basic 同源：`
-    + '压力预算 = 窗口 − 输出预留 − 余量）')
+    + ` headroom=窗口×${compactionBudget.headroomRatio.toFixed(4)}`
+    + `${compactionBudget.headroomTokens === undefined ? '' : `（显式固定 ${compactionBudget.headroomTokens}）`}`
+    + '（与 dsh-compaction-basic 同源：压力预算 = 窗口 − 输出预留 − 余量）')
   /** 每会话最近一次决策（`action/reason`）：skip 只在变化时打，避免每轮刷屏又不静默。 */
   const lastCompactionDecision = new Map<string, string>()
   let budgetWarned = false
@@ -1354,7 +1355,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       config: {
         thresholdRatio: compactionRatio.ratio ?? Number.NaN,
         outputReserve: compactionBudget.maxTokens,
-        safetyMargin: compactionBudget.headroomTokens,
+        // 余量按窗口比例算（1/16）：固定 65536 是按 1M 窗口订的，原样带到 131072
+        // 会把压力预算压到 37.5%，压缩每 1–2 轮就触发一次。
+        headroomForWindow: (window: number) => headroomForWindow(window, compactionBudget),
+        ...(compactionBudget.headroomTokens === undefined ? {} : { safetyMargin: compactionBudget.headroomTokens }),
         enabled: process.env.PRTS_COMPACT_POLICY !== 'off',
       },
       measure: (agent) => {

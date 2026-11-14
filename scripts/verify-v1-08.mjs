@@ -30,22 +30,26 @@ import { runChat } from 'file:///C:/prts-system/src/cli/chat.ts'
 
 const WINDOW = Number(process.env.V108_WINDOW ?? '8000')
 /**
- * 预算参数按窗口分档（2026-11-14 审计后加）。
+ * 预算参数按窗口分档（2026-11-14 审计后加；同日第二次改为比例余量）。
  *
  * 原实现无条件把 `maxTokens` 压到 4096、`headroomTokens` 压到 1024——那是为了在
- * 8000 窗口下让 `contextWindow − maxTokens − headroom` 为正（否则压缩永不触发，
- * 见下方 patches 的注释）。但**大窗口上继续用这套小预算就测的不是产品路径**：
- *   产品：262144 − 16384（config/prts.yml）− 65536（dsh 默认 headroom）= 180224
- *   小预算：262144 − 4096 − 1024 = 257024
- * 也就是说「验收通过」只说明把上下文逼到 257k 时压缩还能工作，不说明部署配置
- * 在 180k 那条路径上工作。所以 ≥65536 的窗口默认改用产品参数；
- * 小窗口仍用小预算（那是脚手架，结果里必须标明）。
+ * 8000 窗口下让 `contextWindow − maxTokens − headroom` 为正（否则压缩永不触发）。
+ * 但**大窗口上继续用固定 65536 余量就测的不是产品路径**：产品的余量已改成
+ * `窗口 × 1/16`（1M → 65,536 与上游默认一致；262K → 16,384；131K → 8,192）。
+ * 所以大窗口这里算同一个比例，小窗口仍用小预算（脚手架，结果里必须标明）。
+ *
+ * 另：`PRTS_COMPACT_MAX_TOKENS` / `PRTS_COMPACT_HEADROOM_TOKENS` 也一并写进 env——
+ * PRTS 的策略层读的是 env，不读这份 patch；不写就会「策略按 16384/比例、DSH 按
+ * patch 值」再次分叉，而那正是要被验收的东西。
  */
 const PRODUCT_MAX_TOKENS = 16_384
-const PRODUCT_HEADROOM = 65_536
+const PRODUCT_HEADROOM_RATIO = 1 / 16
 const SMALL_BUDGETS = WINDOW < 65_536 || process.env.V108_SMALL_BUDGETS === '1'
 const MAX_OUT = Number(process.env.V108_MAX_OUTPUT ?? (SMALL_BUDGETS ? '4096' : String(PRODUCT_MAX_TOKENS)))
-const HEADROOM = Number(process.env.V108_HEADROOM ?? (SMALL_BUDGETS ? '1024' : String(PRODUCT_HEADROOM)))
+const HEADROOM = Number(process.env.V108_HEADROOM
+  ?? (SMALL_BUDGETS ? '1024' : String(Math.max(1, Math.floor(WINDOW * PRODUCT_HEADROOM_RATIO)))))
+process.env.PRTS_COMPACT_MAX_TOKENS = String(MAX_OUT)
+process.env.PRTS_COMPACT_HEADROOM_TOKENS = String(HEADROOM)
 const MAX_FILL_ROUNDS = Number(process.env.V108_MAX_ROUNDS ?? '60')
 const FILL_CHARS = Number(process.env.V108_FILL_CHARS ?? '2000')
 const SID = `v108-${Date.now()}`
@@ -81,7 +85,7 @@ process.env.DSH_CONTEXT_WINDOW = String(WINDOW)
 const dataRoot = mkdtempSync(join(tmpdir(), 'v108-'))
 const roundsNeeded = Math.ceil((3 * WINDOW) / Math.max(1, Math.floor(FILL_CHARS / 2)))
 console.log(`窗口 ${WINDOW}，目标 ≥ ${3 * WINDOW} token；dataRoot=${dataRoot}`)
-console.log(`预算档：${SMALL_BUDGETS ? '小窗口脚手架' : '产品参数'}` 
+console.log(`预算档：${SMALL_BUDGETS ? '小窗口脚手架' : '产品参数（余量 = 窗口/16）'}`
   + `（maxTokens=${MAX_OUT}、headroom=${HEADROOM}、压缩压力预算=${WINDOW - MAX_OUT - HEADROOM}）`)
 console.log(`按 FILL_CHARS=${FILL_CHARS}（约 ${Math.floor(FILL_CHARS / 2)} token/轮）需 ≥ ${roundsNeeded} 轮填充；MAX_FILL_ROUNDS=${MAX_FILL_ROUNDS}`
   + (roundsNeeded > MAX_FILL_ROUNDS ? ' —— 轮数不够，本次必然 FAIL，请调大 V108_MAX_ROUNDS 或 V108_FILL_CHARS' : ''))

@@ -25,14 +25,26 @@ export interface HookContext {
   on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
 }
 
-/** 决策所需的四项配置，由装配层给出——本模块不持有默认值。 */
+/** 决策所需的配置，由装配层给出——本模块不持有默认值。 */
 export interface CompactionPolicyConfig {
   /** 窗口的多少比例算超限。 */
   thresholdRatio: number
   /** 给模型生成回答留的空间。 */
   outputReserve: number
-  /** token 估算偏差的缓冲。 */
-  safetyMargin: number
+  /**
+   * 压缩余量的固定值；`headroomForWindow` 缺席时使用。
+   *
+   * 2026-11-14 起生产路径用 `headroomForWindow`（按窗口比例算），固定值只留给
+   * 不需要按窗口缩放的调用方与测试。
+   */
+  safetyMargin?: number
+  /**
+   * 按窗口算压缩余量（比例触发）。给了它就忽略 `safetyMargin`。
+   *
+   * 为什么分层：余量应当是「窗口的多少」，不是「某个固定 token 数」——65536 是按
+   * 1M 窗口订的默认值，原样带到 131072 会把压力预算压到 37.5%，压缩每 1–2 轮触发。
+   */
+  headroomForWindow?: (window: number) => number
   /** 总开关；`false` 时决策恒为 `skip` / `disabled`。 */
   enabled: boolean
 }
@@ -107,7 +119,11 @@ export function attachCompactionPolicy(hookCtx: HookContext, deps: CompactionPol
         contextWindow: contextWindow ?? null,
         thresholdRatio: deps.config.thresholdRatio,
         outputReserve: deps.config.outputReserve,
-        safetyMargin: deps.config.safetyMargin,
+        // 余量按窗口算（比例触发）：窗口未知时先给固定值，反正决定会是
+        // `capacity-unknown`，不会拿它去算阈值。
+        safetyMargin: contextWindow === undefined
+          ? deps.config.safetyMargin ?? 0
+          : deps.config.headroomForWindow?.(contextWindow) ?? deps.config.safetyMargin ?? Number.NaN,
         enabled: deps.config.enabled,
       })
 

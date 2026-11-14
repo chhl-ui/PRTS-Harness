@@ -191,7 +191,14 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     name: 'PRTS_COMPACT_HEADROOM_TOKENS',
     source: 'manual',
     zero: 'invalid',
-    reason: '压缩余量（对应 DSH 的 headroomTokens）。0 等于「不留缓冲」，token 估算偏差会让请求贴到窗口边缘；默认 65536 是按 1M 窗口设计的，小窗口下会把压力预算吃到 37%（131072 档实测压缩每 1–2 轮一次、前缀缓存命中率掉到 9%），需要时用本变量调小。',
+    reason: '压缩余量的**显式固定值**（覆盖按比例算的结果）。0 等于「不留缓冲」，token 估算偏差会让请求贴到窗口边缘，故不接受 0。默认不用它——默认是 `窗口 × 1/16`（1M 窗口下正好 65,536，与上游默认一致；131072 档 8,192，把压力预算从 37.5% 拉回 81%）。',
+    resolver: 'src/runtime/compaction-budget.ts:resolveCompactionBudget',
+  },
+  {
+    name: 'PRTS_COMPACT_HEADROOM_RATIO',
+    source: 'manual',
+    zero: 'invalid',
+    reason: '压缩余量占窗口的比例（默认 1/16 = 6.25%）。0 会让余量归零、生成阶段贴着窗口边缘，故不接受；≥1 会把窗口全吃掉，也不接受。与 config/prts.yml 的 `headroomTokens: DSH_CONTEXT_WINDOW / 16` 同源，改这里必须同步改配置。',
     resolver: 'src/runtime/compaction-budget.ts:resolveCompactionBudget',
   },
 ]
@@ -219,6 +226,7 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   // 2026-11-14：压缩预算与 dsh-compaction-basic 同源（`resolveCompactionBudget`）。
   'PRTS_COMPACT_MAX_TOKENS',
   'PRTS_COMPACT_HEADROOM_TOKENS',
+  'PRTS_COMPACT_HEADROOM_RATIO',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */

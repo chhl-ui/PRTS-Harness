@@ -62,6 +62,14 @@
 
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
+  config:
+    # 压缩余量按窗口比例（1/16 = 6.25%），不是固定常数（2026-11-14 修）。
+    # 上游默认 headroomTokens=65536 是按 1M 窗口订的：1M 下只占 6.25%，但原样带到
+    # 131072 会把压力预算压到 49,152（37.5%），压缩每 1–2 轮触发一次、会话前缀被
+    # 摘要反复重写，前缀缓存命中率实测从 77% 掉到 9%。
+    # 比例与 src/runtime/compaction-budget.ts 的 DEFAULT_COMPACT_HEADROOM_RATIO 同源：
+    # 1M → 65,536（与上游默认值完全一致，大窗口行为不变）；262K → 16,384；131K → 8,192。
+    headroomTokens: !!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)
 
 - id: image-offload
   name: '@deepseek-ai/dsh-compaction-image-offload'
