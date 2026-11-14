@@ -100,8 +100,12 @@ export interface MemoryInjectionDeps {
    * 打开后仍保留「本轮原话」那条兜底过滤，不会把刚说的重复带回来。
    *
    * 求值处已包 try/catch：开关抛错按 `false` 处理，不让它成为装配的新失败面。
+   *
+   * **按会话判定**（2026-11-14 修正）：参数是当前会话 id，不是全局布尔。此前
+   * 任一会话压缩后所有会话都放开——时钟离屏会话与子任务会话也会被顺带打开，
+   * 那既不是它们需要的，也改变了注入口径。
    */
-  includeOwnSession?: () => boolean
+  includeOwnSession?: (sessionId: string) => boolean
 }
 
 export interface MemoryInjection {
@@ -243,7 +247,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
       // 它不能成为装配的新失败面。
       let includeOwnSession = false
       if (deps.includeOwnSession !== undefined) {
-        try { includeOwnSession = deps.includeOwnSession() === true } catch { includeOwnSession = false }
+        try { includeOwnSession = deps.includeOwnSession(sessionId) === true } catch { includeOwnSession = false }
       }
       // 三层过滤：1) 本会话自己的 turn（已在上下文里；代价：会话被 DSH 压缩后，
       //   早期同会话内容只能靠 prts_memory_recall 工具找回，注入不再带回——工具侧

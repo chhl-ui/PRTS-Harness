@@ -178,6 +178,22 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '0 的语义是「关掉事实抽取这一路」：`parseFactsLimit` 原样返回 0，`runOnce` 在 0 时连 generator 都不调用（探活也是一次 HTTP），也不记 modelSkips——「关闭」不是「模型缺席」。此前走 envNum 时 0 被回落成 20。',
     resolver: 'src/runtime/memory-scheduler.ts:parseFactsLimit',
   },
+
+  // ——— 2026-11-14：压缩预算与 dsh-compaction-basic 同源（compaction-budget.ts） ———
+  {
+    name: 'PRTS_COMPACT_MAX_TOKENS',
+    source: 'manual',
+    zero: 'invalid',
+    reason: '压缩预算里的单次输出预留（对应 DSH 的 reservedCompletionTokens）。0 会让窗口全部让给消息、生成阶段贴着窗口边缘溢出，与压缩的目的相反，故不接受 0。必须与 config/prts.yml 的 llm-deepseek.maxTokens 同值，由 test/runtime/compaction-budget.test.ts 的源文件守卫钉住。',
+    resolver: 'src/runtime/compaction-budget.ts:resolveCompactionBudget',
+  },
+  {
+    name: 'PRTS_COMPACT_HEADROOM_TOKENS',
+    source: 'manual',
+    zero: 'invalid',
+    reason: '压缩余量（对应 DSH 的 headroomTokens）。0 等于「不留缓冲」，token 估算偏差会让请求贴到窗口边缘；默认 65536 是按 1M 窗口设计的，小窗口下会把压力预算吃到 37%（131072 档实测压缩每 1–2 轮一次、前缀缓存命中率掉到 9%），需要时用本变量调小。',
+    resolver: 'src/runtime/compaction-budget.ts:resolveCompactionBudget',
+  },
 ]
 
 /**
@@ -200,6 +216,9 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_CONSOLIDATE_FACTS_MAX',
   // 2026-11-14：/clock 与时钟判定共用同一个阈值解析（`resolveFactMinImportance`）。
   'PRTS_CLOCK_FACT_MIN_IMPORTANCE',
+  // 2026-11-14：压缩预算与 dsh-compaction-basic 同源（`resolveCompactionBudget`）。
+  'PRTS_COMPACT_MAX_TOKENS',
+  'PRTS_COMPACT_HEADROOM_TOKENS',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */

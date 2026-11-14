@@ -110,3 +110,28 @@ test('MI-OS4 includeOwnSession 抛错 → 按关闭处理，不阻断注入', as
     cleanup()
   }
 })
+
+/**
+ * 2026-11-14 修正：开关从全局布尔改成按会话判定。
+ *
+ * 旧实现（`() => boolean`）下，任一会话压缩后所有会话都开始注入自己的 turn——
+ * 时钟离屏会话与子任务会话会被顺带放开，口径被悄悄改变。新签名把当前 sessionId
+ * 交给调用方，才能做到「只放开真正被压缩过的那一个」。
+ */
+test('MI-OS5 开关按会话生效：别的会话压缩过，不得放开本会话', async () => {
+  const { store, cleanup } = seeded('prts-own-per-session-')
+  try {
+    const compacted = new Set<string>(['sess-other'])
+    const text = await runOnce(store, {
+      includeOwnSession: (id: string) => compacted.has(id),
+    }, '光学镜头设计偏好是什么？')
+    assert.equal(text.includes('定焦'), false, '本会话没被压缩过，回填必须仍然关闭')
+
+    const same = await runOnce(store, {
+      includeOwnSession: (id: string) => id === SID,
+    }, '光学镜头设计偏好是什么？')
+    assert.equal(same.includes('定焦'), true, '只有本会话被登记时才放开')
+  } finally {
+    cleanup()
+  }
+})

@@ -31,7 +31,10 @@ import { attachSessionRecall } from './session-recall.ts'
 import { attachProactiveRecall } from './proactive-recall.ts'
 import { attachTaskReminder } from './task-reminder.ts'
 import { createSubtaskTool } from './subtask.ts'
-import { resolveTokenBudget, DEFAULT_OUTPUT_RESERVE, DEFAULT_SAFETY_MARGIN } from './token-budget.ts'
+import { resolveTokenBudget } from './token-budget.ts'
+import {
+  resolveCompactionBudget, compactionBudgetWarning,
+} from './compaction-budget.ts'
 import { attachCompactionPolicy } from './compaction-policy-attach.ts'
 import { resolveThresholdRatio } from './compaction-policy.ts'
 import { ToolLoopGuard } from './tool-loop-guard.ts'
@@ -1260,11 +1263,14 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     { emotion, ledger },
   )
 
-  // 压缩后回填（§5.3 ④ 的落地端）：上下文到压缩线时，允许记忆注入带回本会话
+  // 压缩后回填（§5.3 ④ 的落地端）：上下文到压缩线时，允许记忆注入带回**该会话**
   // 自己的 turn。默认关闭——正常情况下它们已在上下文里，重复注入口径会变。
-  // 由下面的 `compactionPolicy` 在决策为 `compact` 时置位（只升不降：压缩过的
-  // 会话不会因为后续测量变小就又能看见早期内容了）。
-  let compactPressure = false
+  // 由下面的 `compactionPolicy` 在决策为 `compact` 时登记会话 id（只增不减：压缩过的
+  // 会话不会因为后续测量变小就又能看见早期内容）。
+  //
+  // 为什么按会话而不是全局布尔（2026-11-14 修）：全局开关会让「任一会话压过」之后
+  // 所有会话——含时钟离屏会话与子任务会话——都开始注入自己的 turn，改变了它们的口径。
+  const compactedSessions = new Set<string>()
   const memoryInjection = memory === undefined ? undefined : attachMemoryInjection(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -1272,7 +1278,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     {
       store: memory, limit: injectLimit,
       budget: { maxTokens: injectBudgetTokens },
-      includeOwnSession: () => compactPressure,
+      includeOwnSession: (sessionId: string) => compactedSessions.has(sessionId),
       ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
       ...(reranker === undefined ? {} : { reranker }),
       // M→E「想起」（DESIGN-07）：注入成功 → 旧事实进上下文 → 轻微暖意。
@@ -1323,6 +1329,23 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         : compactionRatio.source === 'dsh-default' ? 'DSH 默认（未做 PRTS 决定）' : '非法配置'
     }`,
   )
+  /**
+   * 压缩预算必须与 dsh-compaction-basic 同源（2026-11-14 只读核验后修）。
+   *
+   * 此前这里传的是装配层的 8192/2048，而 DSH 用 maxTokens 16384 + headroom 65536：
+   * 1M 窗口下两者恰好一致（都 800k），窗口一小就分叉到 2 倍以上（131072 档：
+   * 104,857 vs 49,152）。分叉的后果不只是日志报错——策略永远判 skip，
+   * 而 `compactPressure`（压缩后记忆回填开关）只在策略判 compact 时置位，
+   * 于是回填通道永不启用。预算统一后，策略与 DSH 在同一时刻给出同一结论。
+   */
+  const compactionBudget = resolveCompactionBudget()
+  for (const problem of compactionBudget.problems) console.error(`[prts] ${problem}`)
+  console.error(`[prts] 压缩预算 maxTokens=${compactionBudget.maxTokens}`
+    + ` headroom=${compactionBudget.headroomTokens}（与 dsh-compaction-basic 同源：`
+    + '压力预算 = 窗口 − 输出预留 − 余量）')
+  /** 每会话最近一次决策（`action/reason`）：skip 只在变化时打，避免每轮刷屏又不静默。 */
+  const lastCompactionDecision = new Map<string, string>()
+  let budgetWarned = false
   const compactionPolicy = attachCompactionPolicy(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -1330,8 +1353,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     {
       config: {
         thresholdRatio: compactionRatio.ratio ?? Number.NaN,
-        outputReserve: DEFAULT_OUTPUT_RESERVE,
-        safetyMargin: DEFAULT_SAFETY_MARGIN,
+        outputReserve: compactionBudget.maxTokens,
+        safetyMargin: compactionBudget.headroomTokens,
         enabled: process.env.PRTS_COMPACT_POLICY !== 'off',
       },
       measure: (agent) => {
@@ -1357,11 +1380,21 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         } catch { return undefined }
       },
       record: (row) => {
-        // 决策为 `compact` = 上下文已过阈值 → 打开记忆注入的本会话通道。
-        // 只升不降：压缩过的会话不会因为后续测量变小就又能看见早期内容。
-        if (row.action === 'compact') compactPressure = true
-        // 正常态不刷屏：`below-threshold` 每轮都会出现，`disabled` 是明确关掉。
-        if (row.action === 'skip') return
+        // 决策为 `compact` = 该会话上下文已过阈值 → 打开它的记忆回填通道（按会话）。
+        // 只增不减：压缩过的会话不会因为后续测量变小就又能看见早期内容。
+        if (row.action === 'compact') compactedSessions.add(row.sessionId)
+        // 预算告警：第一次拿到窗口时打一次（窗口按会话取，可能各会话不同模型）。
+        if (!budgetWarned && row.contextWindow !== undefined) {
+          budgetWarned = true
+          const warning = compactionBudgetWarning(row.contextWindow, compactionBudget)
+          if (warning !== null) console.error(warning)
+        }
+        // 正常态不刷屏，但**不能静默**：每会话只在决策变化时打一次，于是
+        // 「一直 skip」会留下一条定位线，「skip → compact」也不漏。
+        const key = `${row.action}${row.reason === undefined ? '' : `/${row.reason}`}`
+        const previous = lastCompactionDecision.get(row.sessionId)
+        if (previous === key) return
+        lastCompactionDecision.set(row.sessionId, key)
         console.error(
           `[prts] 压缩决策 ${row.action}${row.reason === undefined ? '' : `/${row.reason}`}`
           + `${row.usedTokens === undefined ? '' : ` 已用 ${row.usedTokens}`}`
