@@ -50,7 +50,13 @@
   - **Strata 上下文已核实 = 262144**：`AppData\Local\Strata\launch\iq3_xxs-256k.json` 传 `--max-context 262144`
     （KV int8、resident 32768、expert-cache auto 占 8.11GB VRAM），health 端点同值——
     profile 的 `contextWindow: 262144` 不再是「来自口述」，是实测值。
-  - **纪律**：本地只许「Strata + bge-m3」共存；任何 ≥10GB 的第二个模型（q38、NInfer）与 Strata 互斥。
+  - **启动与日志（2026-11-14 固化）**：用 `C:\local-llm\start-strata.cmd` 起服务，
+  日志追加到 `C:\local-llm\logs\strata-serve.log`（带起止时间戳与退出码）。
+  背景：此前用临时命令起 serve、stdout 重定向到 `.rivet\scratch\...`——那个目录按项目规矩
+  要清理，日志一删 Strata 就再无输出（它自己的 `runtime\*.log` 只在 launcher 托管时更新，
+  手动起 serve 不写），服务照跑但出问题没有现场可查。
+  不要让 Strata 的日志落进仓库或 `.rivet/` 这类会被清理的目录。
+- **纪律**：本地只许「Strata + bge-m3」共存；任何 ≥10GB 的第二个模型（q38、NInfer）与 Strata 互斥。
 
 ## A. 实现 vs 验收（初版 18 项）
 
