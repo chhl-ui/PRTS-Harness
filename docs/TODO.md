@@ -137,7 +137,8 @@
   **仍未做**：profile 的 `maxContextWindow`/`workingContextWindow` 拆分、冷启动 120k 一次性预填、
   桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、0x116 的 WinDbg 根因。
   **页面文件（2026-11-14 晚）**：博士已把虚拟内存改为「自动管理所有驱动器的分页文件大小」（`AutomaticManagedPagefile=True`），
-  但重启前实测仍是 3968 MB / commit 上限 65.5 GiB——**生效需重启**；重启后先量 commit 上限再谈长跑。
+  **17:15 重启后复测**：`AllocatedBaseSize` 仍是 3968 MB、commit 上限仍是 65.5 GiB——系统管理是「按需增长」，重启不会预分配大文件。
+  要给 Strata 长跑确定性的 commit 余量，需改自定义大小（如初始 32768 / 最大 65536 MB，上限立刻到 ~93.5 GiB），未做，需管理员 + 二次重启。
   **2026-11-14 晚追加（工作窗口定为 128K）**：博士决定「取 128K，仅试一次，失败就停下」。按此做了唯一一次真机试用：
   `strata-iq3_xxs-128k.json`（safe 副本只改 `--max-context 131072`）经 `start-strata.cmd`（新增两个可选参数：配置/日志）启动，
   短请求 + 44,856 token 冷预填 + 多轮从 44k 涨到 127,188 token，**10 次请求全过**、每轮答对开头 `Line 00001`、引擎无重启、
