@@ -21,6 +21,7 @@
 | 情景记忆 | `mem_turns`（turn_id / session_id / turn_index / speaker / occurred_at_ms / origin / is_evidence / deleted_at_ms） | `src/memory/schema.ts` |
 | 语义记忆 | `mem_facts`（subject/predicate/identity_key/valid_from/valid_to/provenance/confirmation_basis/confidence/revision） | 同上 |
 | 实体与共现 | `mem_entities`（mention_count / first_seen_ms / last_seen_ms）+ 无向边 | 同上 |
+| 情景摘要 | `mem_summaries` + `mem_fts_summaries`；`putSummary` / `summarizeSession` 生产者；检索有摘要路但 `summaryQuota` 默认 0（关闭） | `src/memory/schema.ts:91`、`store.ts:1241`、`summarize.ts:56` |
 | 检索 | FTS5 trigram + 向量 + RRF，`MemoryStore.search` | `src/memory/store.ts` |
 | 注入 | `memory-inject` 每轮注入检索结果 | `src/runtime/memory-inject.ts` |
 | 模型面工具 | `prts_memory_recall` / `prts_memory_summarize` | `src/runtime/memory-tools.ts` |
@@ -48,16 +49,17 @@
 
 沿用 `mem_turns` / `mem_facts` / `mem_entities` / `mem_mentions` / `mem_vectors`；**不引入 MemGPT 式的分页状态机**——PRTS 已有账本与审计，第二套状态机会与它们打架。
 
-### 4.2 新增（全部是加列/加表，不改既有行）
+### 4.2 缺口与新增（全部是加列，不重建）
+
+**复核纠正**：`mem_summaries` 不是新表——schema、`mem_fts_summaries`、`putSummary`、`summarizeSession` 生产者都已存在（`src/memory/schema.ts:91`、`store.ts:1241`、`summarize.ts:56`），检索里也有摘要路，但 `summaryQuota` 默认 0 = 关闭。P2 的缺口是「默认不开 + 压缩时不写」，不是建表。
 
 | 变更 | 定义 | 用途 |
 |---|---|---|
 | `mem_facts.pinned` | `INTEGER NOT NULL DEFAULT 0` | pinned 事实不参与衰减/压缩/淘汰 |
-| `mem_facts.last_used_at_ms` | `INTEGER` | 检索命中时更新，喂 recency |
+| `mem_facts.last_used_at_ms` | `INTEGER` | 检索命中时更新，喂 recency（`reinforceFacts` 已有强化信号，但不落时间） |
 | `mem_facts.use_count` | `INTEGER NOT NULL DEFAULT 0` | 使用信号，喂 importance 与「惦记」 |
-| `mem_summaries` | `summary_id PK, scope, level('session'\|'topic'), source_turn_ids TEXT, body_ref TEXT, created_at_ms, superseded_by` | 层级摘要，**只作索引入口，事实来源仍是原文** |
 
-迁移：SQLite `ALTER TABLE ... ADD COLUMN` 带默认值，不需要重建；`mem_summaries` 新建，旧库启动时 `CREATE TABLE IF NOT EXISTS`。
+迁移：SQLite `ALTER TABLE ... ADD COLUMN` 带默认值，不需要重建。
 
 ### 4.3 写入规则
 
@@ -79,8 +81,8 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 ### 5.2 滚动规则
 
 1. **回合结束**：本回合事实抽取（巩固调度器已有；是否改为每回合触发待评估，成本见 §九）。
-2. **压缩前后**：对将被遮蔽的 turn 范围做一次事实抽取，成功后才允许摘要落库；抽取失败则记事件并保留原文（不阻塞压缩，但要可观测）。
-3. **摘要入纸带**：DSH 压缩生成的摘要写 `mem_summaries`，附 `source_turn_ids`；检索命中摘要时回表取原文，摘要本身不作为答案来源。
+2. **压缩后**：对将被遮蔽的 turn 范围做一次事实抽取；抽取失败只记事件，不阻塞压缩（DSH 的压缩是上游行为，PRTS 不能 gate 它）。原文在纸带上，丢失的只是窗口内的措辞。
+3. **摘要入纸带**：DSH 压缩生成的摘要不自动进 `mem_summaries`；P2 加一条宿主侧桥：压缩事件/会话日志 → `putSummary(subjectKind='compaction', sourceTurnIds=…)`。检索命中摘要时回表取原文，摘要本身不作为答案来源。
 4. **pinned 永不滚出**：pinned 事实与 pinned 摘要每轮注入；其余事实按检索注入。
 5. **窗口内不重复抽取**：同一 turn 范围只抽一次，按 `(session_id, turn_index)` 去重。
 
@@ -98,7 +100,7 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 |---|---|---|
 | `temporal?: { fromMs?, toMs?, order? }` | 时间窗/先后 | temporal-reasoning |
 | `groupBy?: 'session' \| 'entity'` | 先聚合再排序 | multi-session |
-| `includeSummaries?: boolean` | 摘要作为入口参与召回 | 长跨度问题 |
+| `summaryQuota?: number`（已有，默认 0） | 摘要名额；P2 调默认或按需打开 | 长跨度问题 |
 
 模型面保持 `prts_memory_recall`，不新增工具；默认注入 = pinned + 最近 N 条事实，其余按需。
 
@@ -109,13 +111,15 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 | `assertFact` | 巩固调度器 / 模型工具（已有） | 现状不变 |
 | `pinFact` / `unpinFact` | **owner-only**（设计建议） | 模型可提议（写 `fact.asserted` + `proposed_pin`），不能自钉 |
 | `recordFactUse` | 检索层内部 | 命中即更新 `last_used_at_ms` / `use_count` |
-| `summarizeTurns` | 仅宿主调度器 | 模型不直接写摘要 |
+| `summarizeSession`（已有） | 模型工具 `prts_memory_summarize` / CLI / P2 宿主桥 | 现有行为允许模型写情景摘要；压缩摘要由宿主桥写，二者用 `subjectKind` 区分 |
+
+**pinned 的权限（设计建议：owner-only）**：pinned 事实每轮注入、绕过检索，是最高信任输入。模型自钉的三个风险：把错误推断钉成永久事实、把工具输出里的注入内容钉进系统提示、无限增长挤占窗口。因此：模型只能提议（事件里带 `proposed_pin`），owner 用 `/memory pin <id>` 批准；设上限（建议 32 条）与 `/memory pinned` 列表；pin/unpin 进哈希链审计。
 
 ## 七、门禁（每一步都必须过）
 
 | 门 | 判据 | 命令/来源 |
 |---|---|---|
-| G1 检索 | any@8 ≥ 45.1%、all@8 ≥ 27.1%、MRR ≥ 0.2806（逐位比较） | `node --disable-warning=ExperimentalWarning scripts/eval-longmemeval-retrieval.mjs`；`npm run verify:memory` |
+| G1 检索 | 零容差：`verify-memory-regression` 对基线 JSON 按字段比较，`delta < 0` 即失败；样本数变化必须显式 `--update` | `node --disable-warning=ExperimentalWarning scripts/verify-memory-regression.mjs` |
 | G2 QA | 50 题分层（6 型），首次建基线，之后不得下降 | 脚本待建（DeepSeek 判分） |
 | G3 延迟 | 装配含检索 p95 ≤ 1s | `docs/design-memory-v1.md` V1-16 |
 | G4 跨会话 | 新会话说出未完成任务 | V1-08② |
@@ -127,9 +131,9 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 
 | 阶段 | 内容 | 依赖 | 状态 |
 |---|---|---|---|
-| P0 | 本设计稿 | — | 进行中 |
-| P1 | temporal + multi-session 检索（时间归一化、session/entity 聚合、时间窗） | P0 | 冻结，待 P0 定稿 |
-| P2 | 纸带扩展：`pinned` / `last_used` / `mem_summaries` + 压缩后摘要索引 | P0、P1 | 冻结 |
+| P0 | 本设计稿 | — | 定稿（2026-11-14 复核） |
+| P1 | temporal + multi-session 检索（时间线索解析、session/entity 聚合、时间窗） | P0 | 进行中（P1a 时间线索 → P1b 多会话聚合） |
+| P2 | 纸带扩展：`pinned` / `last_used` + `summaryQuota` 接入 + 压缩摘要宿主桥 | P0、P1 | 冻结 |
 | P3 | 50 题 QA 基线 | P2 | 冻结 |
 | P4 | 情绪 → 记忆调制（importance/检索权重） | P2、P3 | 冻结 |
 | P5 | 遗忘/重组（衰减接进日常，owner 删除权） | P2、P3 | 冻结 |
