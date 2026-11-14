@@ -14,6 +14,9 @@
  * 谁都没评估过的做法。**采用本身自 2026-11-09 起不再是博士专属**（见
  * `src/skills/store.ts` 头注释），所以正文必须逐条标出采用者——「博士采用」
  * 还是「模型自采」由最后一条 `skill.adopted` 事件的 actor 决定，回退时靠它分辨。
+ *
+ * 匹配 query 不只看最后一条用户消息：会话绑定了账本任务时，任务的 title / objective
+ * 一并参与（见 `withTaskContext` 的理由）。没有任务时 query 逐字等于用户消息。
  */
 import { randomUUID } from 'node:crypto'
 import { tokenize } from '../memory/tokenize.ts'
@@ -23,6 +26,18 @@ type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
 
 export interface HookContext {
   on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
+}
+
+/**
+ * 匹配 query 要用的任务上下文：账本 `TaskSnapshot` 的结构子集。
+ *
+ * 账本的 `taskForSession` 返回 `TaskSnapshot`（含 id / title / objective 及更多字段），
+ * 结构上直接兼容这里——调用方不需要任何适配层，多出来的字段被结构化类型忽略。
+ */
+export interface SkillTaskContext {
+  id: string
+  title?: string
+  objective?: string
 }
 
 export interface SkillInjectionDeps {
@@ -39,14 +54,19 @@ export interface SkillInjectionDeps {
    * 传 1 可恢复旧行为（只共享一个词也注入）。
    */
   minScore?: number
-  /** 短于这么多字符的查询不匹配：两个字的问题谈不上「相关任务」。 */
+  /**
+   * 短于这么多字符的查询不匹配：两个字的问题谈不上「相关任务」。
+   * 长度按**实际参与匹配的 query** 算——绑定了任务时含任务上下文（见 `withTaskContext`）。
+   */
   minQueryChars?: number
   /**
    * 查会话当前绑定的未结任务（DESIGN-04）。只读，接 `ledger.taskForSession`。
-   * 提供时把 taskId 落进 offer 载荷——它是效果归因的连接键。缺省或读失败
-   * 一律按「没绑任务」处理：offer 照记（计入提供次数），只是不参与归因。
+   * 提供时做两件事：把 taskId 落进 offer 载荷（效果归因的连接键），并把任务的
+   * `title` / `objective` 拼进匹配 query（真实任务里用户只发「任务已批准，请执行。」
+   * 这类短句，只拿它匹配等于丢掉唯一可用的上下文）。缺省或读失败一律按「没绑任务」
+   * 处理：offer 照记（计入提供次数），只是不参与归因，匹配也只用用户消息。
    */
-  taskForSession?: (sessionId: string) => { id: string } | undefined
+  taskForSession?: (sessionId: string) => SkillTaskContext | undefined
 }
 
 export interface SkillInjection {
@@ -73,6 +93,32 @@ function textOf(message: unknown): string {
     ))
     .join(' ')
     .trim()
+}
+
+/**
+ * 匹配 query = 用户消息 + 绑定任务的 title / objective（换行拼接、逐段 trim）。
+ *
+ * ## 为什么必须带上任务上下文（2026-11-14 实测）
+ *
+ * 加 `minScore=2` 之后，真实任务的注入是**失效**的：核对 README 的任务
+ * （objective 明写「文档与代码一致性核对」）执行期间 **0 条 offer**——因为模型
+ * 收到的 query 只有博士放行时那句「任务已批准，请执行。」，它与技能文本共享的词
+ * 不足 2 个，真相关的技能全被门槛挡在门外。`/skill show` 的任务归因于是永远是
+ * 「成功 0 · 失败 0」，DESIGN-04 的两条耦合边（任务结局 → 归因 / 结局 → 情绪）
+ * 在真实任务上无从成立。
+ *
+ * 而「这一轮到底在做什么」本来就写在账本里：任务标题与 objective 现成可取。
+ * 把它们并进 query，`minScore` / `minQueryChars` 的语义一个字都不用改——门槛仍按
+ * 共享 token 数算，只是 query 终于有了足够的信息量。
+ *
+ * 边界：只在**确实绑定了任务**时拼接。没有任务时 query 逐字等于用户消息，
+ * 短句不注入的旧行为完全不变（SI-T1 / SI-CT2 钉住这一条）。
+ */
+function withTaskContext(userText: string, task: SkillTaskContext): string {
+  return [userText, task.title ?? '', task.objective ?? '']
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .join('\n')
 }
 
 /** 技能能被查询命中的文本面：标题 + 触发条件 + 步骤 + 反例。 */
@@ -166,16 +212,24 @@ export function attachSkillInjection(hookCtx: HookContext, deps: SkillInjectionD
 
       const messages = p.messages ?? []
       if (messages.length === 0) return decision
-      const query = textOf(messages[messages.length - 1])
+      const userText = textOf(messages[messages.length - 1])
+      // 绑定任务只读取一次：taskId 进 offer 载荷（效果归因），title / objective 进
+      // 匹配 query。读失败按无任务处理，不阻断注入（技能是增强不是闸门）；形状不对
+      // 也当没绑任务——注入不能因为一次类型漂移整段挂掉。
+      let task: SkillTaskContext | undefined
+      if (deps.taskForSession !== undefined && sessionId !== '') {
+        try {
+          const bound = deps.taskForSession(sessionId)
+          if (bound !== undefined && typeof bound.id === 'string') task = bound
+        } catch { /* 按无任务处理 */ }
+      }
+      const taskId = task?.id
+      // 无任务时 query 逐字等于用户消息——「短句不注入」的旧口径一个字不变。
+      const query = task === undefined ? userText : withTaskContext(userText, task)
       if (query.length < minQueryChars) return decision
 
       const queryTokens = new Set(tokenize(query))
       if (queryTokens.size === 0) return decision
-      // 绑定任务只读取一次；读失败按无任务处理，不阻断注入（技能是增强不是闸门）。
-      let taskId: string | undefined
-      if (deps.taskForSession !== undefined && sessionId !== '') {
-        try { taskId = deps.taskForSession(sessionId)?.id } catch { /* 按无任务处理 */ }
-      }
       const dedupKey = `${sessionId}\u0000${taskId ?? ''}`
       const seen = injected.get(dedupKey) ?? new Set<string>()
       const ranked = deps.store
