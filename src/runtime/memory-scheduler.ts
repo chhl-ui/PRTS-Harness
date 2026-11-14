@@ -85,8 +85,18 @@ export interface MemoryScheduler {
   /** 立刻跑一轮（不等 idle）。已在跑时排队——返回的 Promise 代表「已排上」。 */
   runOnce(): Promise<void>
   stats(): MemorySchedulerStats
-  dispose(): void
+  /**
+   * 停表并**等在飞的一轮收口**（有上限，见 `DISPOSE_WAIT_MS`）。
+   *
+   * 为什么必须返回 Promise：装配层是「先 dispose 再关库」。若这里只停定时器就返回，
+   * 在飞的那一轮会在库关闭之后继续访问 store——真机 `/exit` 后的
+   * `memory scheduler run failed: database is not open` 就是这个竞态。
+   */
+  dispose(): Promise<void>
 }
+
+/** `dispose()` 等在飞一轮的上限：模型调用可能很长，退出不能被它拖死。 */
+export const DISPOSE_WAIT_MS = 5_000
 
 /** 规则巩固单轮 turn 预算的默认值。 */
 export const DEFAULT_RULES_MAX_TURNS = 500
@@ -141,6 +151,8 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
   let running = false
   let queued = false
   let disposed = false
+  /** 在飞的一轮：`dispose()` 要等它收口，否则关库顺序会竞态。 */
+  let current: Promise<void> | undefined
 
   const schedule = (delayMs: number): void => {
     if (disposed || timer !== undefined) return
@@ -150,9 +162,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
     }, delayMs)
   }
 
-  const runOnce = async (): Promise<void> => {
-    if (disposed) return
-    if (running) { queued = true; return }
+  const runOnceInner = async (): Promise<void> => {
     running = true
     stats.running = true
     try {
@@ -217,7 +227,9 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
     } catch (error) {
       // 巩固失败只记账——绝不往事件 handler 里抛（会污染 agent 的错误通道）。
       stats.lastError = error instanceof Error ? error.message : String(error)
-      log(`[prts] memory scheduler run failed: ${stats.lastError}`)
+      // dispose 之后（超时仍在飞的那一轮）失败是预期的：库已按顺序关掉。
+      // 这时再打日志，等于把「正常退出」写成故障（真机 `/exit` 的两行噪声）。
+      if (!disposed) log(`[prts] memory scheduler run failed: ${stats.lastError}`)
     } finally {
       running = false
       stats.running = false
@@ -237,14 +249,36 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
   // 启动 kick：清上次关机留下的积压。
   schedule(idleMs)
 
+  /** 公开入口：准入判定在这里，真正的这一轮在 `runOnceInner`。 */
+  const runOnce = (): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    if (running) { queued = true; return Promise.resolve() }
+    const p = runOnceInner()
+    current = p
+    // 只清自己这一条：排队触发的下一轮会覆盖 current，不能被上一轮的 finally 抹掉。
+    // `.catch` 兜底：inner 自己吞了所有异常，但 finally 派生出的 promise 若 reject
+    // 会变成未处理拒绝——那会把「退出」写成另一种噪声。
+    void p.finally(() => { if (current === p) current = undefined }).catch(() => {})
+    return p
+  }
+
   return {
     runOnce,
     stats: () => ({ ...stats }),
-    dispose() {
+    async dispose() {
       disposed = true
       if (timer !== undefined) { clearTimeout(timer); timer = undefined }
       abort.abort()
       off?.()
+      const inflight = current
+      if (inflight !== undefined) {
+        // 有上限：abort 只在批边界生效，长模型调用不能被无限等；超时后那一轮的
+        // 残余失败按 disposed 静默（见 catch 分支）。
+        await Promise.race([
+          inflight.catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, DISPOSE_WAIT_MS)),
+        ])
+      }
     },
   }
 }

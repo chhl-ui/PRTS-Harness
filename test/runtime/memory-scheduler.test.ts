@@ -151,3 +151,48 @@ test('SCH7 embedder 抛错：嵌入阶段记失败但不拖垮规则巩固', asy
     } finally { sch.dispose() }
   } finally { t.cleanup(store) }
 })
+
+/**
+ * SCH9：`dispose()` 必须等**在飞的那一轮**收口，否则装配层「先 dispose 再关库」的
+ * 顺序仍然会撞上 close 之后的库访问——真机 `/exit` 后那两行
+ * `memory scheduler run failed: database is not open` 就是这个竞态。
+ */
+test('SCH9 dispose 等在飞的一轮：不提前返回、关库后不再报 run failed', async () => {
+  const t = makeTmp('prts-sch9-'); const real = MemoryStore.open(t.db())
+  let release!: () => void
+  const gate = new Promise<void>((r) => { release = r })
+  let blocked = false
+  // 代理只拦一次 consolidateFacts：把在飞的一轮卡在 gate 上，模拟慢巩固。
+  const store = new Proxy(real, {
+    get(target, prop, receiver) {
+      if (prop === 'consolidateFacts' && !blocked) {
+        blocked = true
+        return async () => { await gate; return { turns: 0, added: 0, stop: 'idle' as const } }
+      }
+      const v = Reflect.get(target, prop, receiver) as unknown
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
+    },
+  }) as MemoryStore
+  const logs: string[] = []
+  const sch = attachMemoryScheduler({
+    store, rulesMaxTurns: 0, factsLimit: 1, idleMs: 60_000,
+    generator: async () => factGen(),
+    log: (m) => logs.push(m),
+  })
+  try {
+    const run = sch.runOnce()
+    // 让 run 进入 consolidateFacts（等 gate）。
+    while (!blocked) await sleep(1)
+    const disposing = Promise.resolve(sch.dispose())
+    const first = await Promise.race([
+      disposing.then(() => 'settled' as const),
+      sleep(50).then(() => 'running' as const),
+    ])
+    assert.equal(first, 'running', 'dispose 在在飞的一轮结束前就返回了——关库顺序仍会竞态')
+    release()
+    await disposing
+    await run
+    assert.equal(sch.stats().running, false)
+    assert.deepEqual(logs.filter((l) => l.includes('run failed')), [], 'dispose 之后不得再打 run failed')
+  } finally { real.close() }
+})

@@ -1796,7 +1796,6 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       offCostUsage?.()
       offTurnClaim?.()
       offUsageCharge?.()
-      cost?.close()
       assembly?.dispose()
       memoryInjection?.dispose()
       failureMention?.dispose()
@@ -1806,7 +1805,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       proactiveMentions?.close()
       taskReminder?.dispose()
       reminders?.close()
-      memoryScheduler?.dispose()
+      // 等在飞的一轮收口再关库（dispose 自己有 5s 上限）：
+      // 否则「库已关、巩固还在跑」会把正常退出写成 run failed。
+      await memoryScheduler?.dispose()
       // 先停时钟再关库：tick 里要读 dueIntents / ledger.list，库关了还在跑会抛错。
       clock?.stop()
       memoryTools?.dispose()
@@ -1825,6 +1826,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       // 精排器是常驻 Python 子进程，必须显式收掉，否则退出后残留。
       reranker?.close()
       memory?.close()
+      // 费用库最后关：巩固/事实抽取的计量包装在整轮结束时才写 cost，
+      // 早关会得到 `statement has been finalized`（真机 `/exit` 的另一行噪声）。
+      cost?.close()
       spillWiring.dispose()
       taskTools.dispose()
       // Ledger 与 Authority 各自持有 sqlite 连接，都不由 ctx 生命周期管理；
