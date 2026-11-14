@@ -895,8 +895,18 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // V1-16 费用计量：模型调用的 usage 来自 `agent/assistant-stream` 的 usage chunk
   // （`dsh-llm` 的 StreamChunk 变体，带 input/output/cache 四路 token）。
   // 独立订阅而不是并进上面的 text-delta 处理：记账失败不该拖累记忆落盘，反之亦然。
+  //
+  // D5 起同一个订阅还给**任务预算**供数（见下面的 `turnUsage`）：cost.sqlite 记全局账，
+  // 账本 usage 记「这个回合花了多少」。两处用同一个 priceOf，避免两套计价口径。
   const costPrice = priceFromEnv()
-  const offCostUsage = cost === undefined ? undefined : events?.on('agent/assistant-stream', ((payload: unknown) => {
+  /** 会话 → 本回合累计（usd 由 usage chunk 累加；起点取 inbox/claimed）。 */
+  const turnUsage = new Map<string, { usd: number; startedAtMs: number }>()
+  /** `agent/assistant-stream` / `inbox/claimed` / `turn-stopping` 的会话字段（payload.agent）。 */
+  const sessionOf = (payload: unknown): string | undefined => {
+    const id = (payload as { agent?: { session?: { id?: unknown } } })?.agent?.session?.id
+    return typeof id === 'string' && id !== '' ? id : undefined
+  }
+  const offCostUsage = events?.on('agent/assistant-stream', ((payload: unknown) => {
     try {
       const p = payload as {
         frame?: {
@@ -921,9 +931,52 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
         ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
       }
-      cost?.record({ kind: 'model', ...usage, usd: priceOf(usage, costPrice) })
+      const usd = priceOf(usage, costPrice)
+      cost?.record({ kind: 'model', ...usage, usd })
+      // 任务维度累计：只有拿到会话才累加；会话→任务在回合边界才解析。
+      const sessionId = sessionOf(payload)
+      if (sessionId !== undefined) {
+        const acc = turnUsage.get(sessionId) ?? { usd: 0, startedAtMs: Date.now() }
+        acc.usd += usd
+        turnUsage.set(sessionId, acc)
+      }
     } catch (error) {
       console.error(`[prts] cost usage record failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }) as never)
+
+  // D5 任务用量计费：把模型用量从「只进 cost.sqlite」接到账本的 usage（此前零调用）。
+  //
+  // 口径（2026-11-14 定；`ledger.chargeUsage` 只收 costUsd / rounds / ms）：
+  // - **回合边界**才写：`rounds` = 1 次回合，不是一次模型调用——工具循环里一个回合
+  //   可能调用模型多次，按调用计会把 maxRounds 提前耗尽。
+  // - `ms` = 回合墙钟：起点取 `agent/inbox/claimed`（DSH 没有 turn-started 事件）。
+  // - `costUsd` = 本回合每个 usage chunk 按 priceOf 折算后累加；单价未配置时为 0，
+  //   与 cost.sqlite 的口径一致（只记 token、不编造金额）。
+  // - 只有会话在账本里绑定任务才计：时钟（prts-clock-*）与子任务会话不绑定，
+  //   `taskForSession` 返回 undefined。
+  // - 计费失败只打日志：账本写失败不能改变回合结果（与 cost.record 同一纪律）。
+  const offTurnClaim = events?.on('agent/inbox/claimed', ((payload: unknown) => {
+    const sessionId = sessionOf(payload)
+    if (sessionId === undefined) return
+    turnUsage.set(sessionId, { usd: 0, startedAtMs: Date.now() })
+  }) as never)
+  const offUsageCharge = events?.on('agent/turn-stopping', ((payload: unknown) => {
+    try {
+      const sessionId = sessionOf(payload)
+      if (sessionId === undefined) return
+      const acc = turnUsage.get(sessionId)
+      turnUsage.delete(sessionId)
+      const task = ledger.taskForSession(sessionId)
+      if (task === undefined) return
+      ledger.chargeUsage(task.id, {
+        rounds: 1,
+        ms: acc === undefined ? 0 : Math.max(0, Date.now() - acc.startedAtMs),
+        costUsd: acc?.usd ?? 0,
+      })
+    } catch (error) {
+      // 任务已终态、库打不开等都不该影响回合收尾——记一行，丢一次计量。
+      console.error(`[prts] task usage charge failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }) as never)
 
@@ -1632,6 +1685,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       offMemoryAssistantStream?.()
       offMemoryTurnStop?.()
       offCostUsage?.()
+      offTurnClaim?.()
+      offUsageCharge?.()
       cost?.close()
       assembly?.dispose()
       memoryInjection?.dispose()

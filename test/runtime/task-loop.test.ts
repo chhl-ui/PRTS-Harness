@@ -175,9 +175,15 @@ test('负向⑥：模型传不属于本会话的 taskId 被拒；同一工具的
 
     assert.equal(app.ledger.get(other.id).revision, otherBefore,
       `越权 note 改动了别人的任务（revision ${otherBefore} → ${app.ledger.get(other.id).revision}），归属校验缺失`)
-    assert.equal(app.ledger.get(mine.id).revision, mineBound.revision + 1,
-      `同工具的合法调用没有生效（期望 revision ${mineBound.revision + 1}，实际 ${app.ledger.get(mine.id).revision}）——`
-      + '多半是 prts_task_note 没注册，属 D2 未落地，不是归属校验生效')
+    // 不钉 revision 差值：D5 起回合结束还会追加 `usage.charged`（绑定任务每回合一条），
+    // 精确差值会随计量/记账事件增减而假红。这里直接查事件表里的 note 正文。
+    const mineEvents = app.ledger.exportDoc().events.filter((e) => e.task_id === mine.id)
+    assert.ok(
+      mineEvents.some((e) => e.kind === 'task.noted' && (e.payload as { text?: string })?.text === '本会话任务'),
+      `同工具的合法调用没有生效（mine 的事件：${mineEvents.map((e) => e.kind).join(', ')}）——`
+      + '多半是 prts_task_note 没注册，属 D2 未落地，不是归属校验生效',
+    )
+    assert.ok(app.ledger.get(mine.id).revision > mineBound.revision, '合法 note 应推进 revision')
     assert.ok(mineBefore > 0, '前置：本会话任务应处于已绑定状态')
   } finally {
     await app.dispose()
