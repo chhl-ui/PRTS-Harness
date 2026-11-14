@@ -99,11 +99,13 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
 | `/model <预设名>` | 模型后端；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
-| `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话 |
+| `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话。`/sessions` 末尾额外打一行保留策略汇总（磁盘占用 / 超过 `PRTS_SESSION_RETENTION_DAYS` 的条数） |
+| `/sessions prune [天数] [--yes]` | 按保留期清理**空闲**会话日志（整目录删除，没有归档可回滚）：不带 `--yes` 只列计划；`live` 会话与写锁未释放的目录一律不删。天数缺省用 `PRTS_SESSION_RETENTION_DAYS`（默认 30；`0` 表示不判定过期） |
+| `/cost` | 费用观察位（V1-16）：模型与巩固两个账户的 token 与金额、额度与剩余、今日花费。**金额为 0 有两个原因**：单价没配（`PRTS_PRICE_*`）或真的没花钱——输出会说清是哪一个；有缓存 token 却没配缓存单价时单独告警 |
 | `/task-bind <taskId>` | 把**未结且未完成**的任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft）。`verifying`（已声明完成待裁决）**不接回**——用 `/accept` 或 `/reject` 处理（`ledger.ts:474` 只放行 draft/active/paused/blocked） |
 | `/step-retry <taskId> <stepNo>` | 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有 owner 能重试，模型侧会被拒） |
 | `/step-end <taskId> <stepNo> <succeeded\|failed>` | 结束一个已 started 的步骤（与 `/step-retry` 配套收口） |
-| `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次 |
+| `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次。视图里含「惦记候选 N 条（阈值 / 有效事实数 / 最高重要性）」——**候选 0 有两种原因**（没事可惦记 / 阈值够不着），这行把两个数摆出来 |
 | `/dispatch <任务>` | 分派给 worker，只回摘要。**前置**：启动组合里必须注入 dispatch 与 authority，否则报「未配置分派器」不可用 |
 | `/exit` · `/quit` | 退出 |
 

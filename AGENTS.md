@@ -147,7 +147,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   `costUsd` = 该回合每个 `agent/assistant-stream` usage chunk 经 `priceOf` 折算后累加（单价未配时为 0，与 cost.sqlite 同口径）。
   只为 `ledger.taskForSession(sessionId)` 有绑定的会话计费（时钟 `prts-clock-*` 与子任务会话不绑定）；写失败只打日志，不改回合结果。
   回归 `test/runtime/task-usage-charging.test.ts`：U1 rounds/ms/costUsd、U2 未绑定不计、U3 `maxRounds=0` → blocked（by=system）。
-  **仍未做**：费用配额（`cost.summary({capUsd})` 无生产消费方）；单价未配时 usd 恒 0。
+  **仍未做**：单价未配时 usd 恒 0（`rounds`/`ms` 与 `costUsd` 的计量路径都已通，见下条闸门）。
 - **费用两个账户（V1-16，2026-11-14 补齐巩固侧）**：`cost.sqlite` 分 `model` / `consolidation` 两本账。
   - `model`：运行时订阅 `agent/assistant-stream` 的 usage chunk 记（`PRTS_PRICE_*` 计价）。
   - `consolidation`：`withGenerationCost`（`src/cost/meter-generation.ts`）包住**摘要工具**与
@@ -158,9 +158,48 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
     测试替身/旧适配器自动跳过）；记账抛错只打日志，不改变生成结果。
   - 回归：`test/memory/generate-usage.test.ts`（GU1—GU4 响应字段映射）、
     `test/cost/meter-generation.test.ts`（CG1—CG5 记账/失败隔离/单价隔离/源码守卫）。
-  - **仍未做**：费用配额闸门（`cost.summary({capUsd})` 的消费方）、owner 侧查看入口，
-    以及 CLI 维护命令（`prts memory extract-facts/summarize`）的计量——它们不经
+  - **仍未做**：CLI 维护命令（`prts memory extract-facts/summarize`）的计量——它们不经
     `startRuntime`、直接构造生成器，目前不计费。
+- **费用闸门与观察位（2026-11-14 挂账收口）**：`src/cost/gate.ts` 是唯一判定点，
+  `checkCostGate(cost, cfg)` 同步读 `cost.summary({capUsd, sinceMs})`。
+  - **只有显式配 `PRTS_COST_CAP_USD` 才启用**；`PRTS_COST_SINCE`（ISO 或毫秒）圈试用窗口；
+    `0` 是合法额度；写错的值进 `problems` 并在启动时打出来，**不静默当没配**。
+  - 两个消费点：`chat.ts` 每回合 `followup` 之前（含 `/dispatch`）、时钟 `attachWakeClock` 的
+    `canSpend`。超限时**不发**（不是发完再截断）；费用库读不出来时**放行 + 告警**——
+    观测账的故障不能变成「不许说话」，这条与 K2a 的 fail-closed 不是一回事。
+  - `/cost`（owner 通道）打两个账户的 token/金额、额度剩余、今日花费；**金额为 0 时说清原因**
+    （单价没配 vs 真没花钱）。
+  - **缓存 token 必须单列**：本机 Strata 的 Anthropic 端点实测返回
+    `usage:{input_tokens:1, cache_creation_input_tokens:5682}`，DSH 已映射成
+    `cacheWriteTokens`；`CostBucket` 因此有 `cacheReadTokens` / `cacheWriteTokens` 两列，
+    `summary()` 会累加。缓存单价 `PRTS_PRICE_CACHE_READ_PER_M` / `..._WRITE_PER_M` 未配时
+    usd 会低估 prompt 的绝大部分——`/cost` 在有缓存 token 而缓存单价为 0 时单独告警。
+  - 回归：`test/cost/gate.test.ts` CG-G1—CG-G6（解析 / 判定 / 渲染 / runChat 不发 / 时钟不发 /
+    源码守卫）；真机实测：临时数据根 + Strata，首轮花掉 $0.000806 后第二轮被拒。
+- **模型后端探活（2026-11-14 挂账收口，「不可达 = 120 秒静默」）**：`src/runtime/model-probe.ts`。
+  - 只探显式配置的 `DEEPSEEK_BASE_URL`（本地/自定义端点），官方端点跳过——启动路径上不值得一次外部请求。
+  - 启动时探一次，不可达就打一行含 URL / 原因 / 修复方式的警告，**不阻断启动**；
+    失败原因沿 `cause` 链取（Node 的 fetch 只给 `TypeError: fetch failed`，`ECONNREFUSED` 在
+    `cause` 或 `AggregateError.errors` 里；只读一层会打出无用的 `TypeError`）。
+  - 回合停滞（`PRTS_TURN_PROGRESS_MS`，默认 20s）时再探一次，把「后端没起来」与
+    「模型在生成」分开；探活结果晚于回合收敛则丢弃（避免事后炮）。
+  - 回归：`test/runtime/model-probe.test.ts` MP1—MP7（含不理会 AbortSignal 的硬截止、
+    AggregateError 形状、chat 停滞分支与迟到的探活结果）。
+- **会话日志保留（2026-11-14 挂账收口）**：`src/runtime/session-retention.ts` + `/sessions` / `/sessions prune`。
+  - 策略是「**只提示、不自动删**」：会话日志同时是 DSH 持久状态与记忆巩固的原文来源，
+    删掉没有归档格式可回滚；自动删等于替博士决定「这段历史可以不要」。
+  - `PRTS_SESSION_RETENTION_DAYS` 默认 30；`0` = 不判定过期。过期判定用 `session.v4.jsonl`
+    的 mtime（不是目录创建时间），**live 会话永不参与**；`prune` 再经 `purgeSessions` 的写锁判一次。
+  - `/sessions prune [天数] [--yes]`：不带 `--yes` 只列计划；`0` 被拒（会把历史一次删光）。
+  - 回归：`test/runtime/session-retention.test.ts` RE1—RE8（含「不带 --yes 一个文件都不删」）。
+- **「惦记着的事」阈值的判定（2026-11-14 核查，**保持 0.6 不变**）**：生产 59 条事实最高 importance
+  **0.542**、无一条 ≥0.6，所以 `MemoryStore.lonelyFacts` 在生产上当前不触发。这是策略不是 bug：
+  `importance = 0.5 + valence × 0.35`，0.6 需要 valence ≥ ~0.29，而 0.542 只是弱正向噪声——
+  降到 0.5 会让她念叨「读取 secrets 密钥」这类操作细节。改为**可观测**：`/clock` 打
+  「惦记候选 N 条（阈值 / 有效事实数 / 最高重要性）」（`MemoryStore.factImportanceStats`），
+  让「没事可惦记」与「阈值够不着」分得开。阈值解析统一在 `resolveFactMinImportance()`
+  （`start.ts` 与 `/clock` 共用，避免显示与判定分叉）。回归：`test/memory/lonely-facts.test.ts` L7/L8、
+  `test/cli/clock-fact-stats.test.ts` CLK21—CLK24。
 
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
@@ -332,7 +371,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 实现本项目没有的能力、或做技术选型前，先检索 GitHub（repo 看有没有、code 看怎么实现、issue 看坑）与论文（arXiv / Papers with Code，优先选有开源实现的），评估许可证、活性、真实度、契合度、代价，结论必须是「复用 / 适配 / 借鉴设计 / 自建」四选一并写理由。
 
-归档到 `C:\Users\Administrator\Desktop\参考库\<项目名>`，记录来源 URL 与**固定 commit**（不是分支名）；归档目录只读，不当依赖 import。已有 11 个条目，新增前先看有没有重复（清单见文档）。
+归档到 `C:\Users\Administrator\Desktop\参考库\<项目名>`，记录来源 URL 与**固定 commit**（不是分支名）；归档目录只读，不当依赖 import。已有 **30 个条目**（2026-11-14 以磁盘枚举为准修正：此前记 11/13 都已失真；其中 14 条只归档未评估，见 `docs/external-reference-research.md` 的补录表），新增前先看有没有重复。
 
 引用外部结论前，必须在本仓用 grep / read_file 核实该断言成立——「README 说支持」不等于「已实现」，「文档没提」不等于「没做」。归档 ≠ 采纳。
 

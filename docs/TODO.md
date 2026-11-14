@@ -116,15 +116,37 @@
 
 - [x] **巩固费用计量（V1-16 的另一半，2026-11-14）**：`cost.record` 此前只由对话 usage chunk 调用，`cost.summary().consolidation` 恒 0。**修法**：`TextGenerator` 加可选 `generateWithUsage`——Ollama 读 `prompt_eval_count`/`eval_count`，OpenAI 兼容读 `usage.prompt_tokens`/`completion_tokens`；后端不给就不记，**不估算**。新增 `withGenerationCost`（`src/cost/meter-generation.ts`），`start.ts` 的两处生成器（摘要工具、巩固调度器）都经 `meterGeneration` 包一层，记 `kind:'consolidation'`，单价用独立的 `PRTS_PRICE_CONSOLIDATION_INPUT_PER_M` / `..._OUTPUT_PER_M`（未配为 0，不拿模型价冒充）；记账失败只打日志，不改变生成结果。回归 `test/memory/generate-usage.test.ts` GU1—GU4、`test/cost/meter-generation.test.ts` CG1—CG5（含源码守卫两处都包）。全量 **1244 pass / 0 fail**（101.3s，232 个测试文件）、`tsc -p .` exit 0。**仍未做**：费用配额闸门（`cost.summary({capUsd})` 无消费方）与 owner 侧查看入口。
 
-- [ ] **挂账（session O 收口，未做）**：以下都不在本会话做，写明归属避免被当成新发现——
-  - §B 盲评（V1-03/04/05）：博士 2026-11-14 决定暂缓，解冻由博士重提；
-  - §F 四项外部条件：V1-07 7 天试用、V1-13 连续 7 日、V1-12 停机权误报率、V1-16 费用分账；
-  - **费用闭环剩一半**：`cost.record` 只记 `kind:'model'`、consolidation 从未记；`PRTS_PRICE_*` 未配时生产 698 条 cost 记录 usd 全 0（预算的 `costUsd` 也随之恒 0；`rounds`/`ms` 已生效）；
-  - **K5/K3 未进生产入口**：无 manifest、`integrity.*` 事件 0；`Supervisor.start` 只被测试调用，`StopController` 只挂在 `src/runtime/main.ts`——`prts chat` 没有完整停机权链路（V1-12 的根因）；
-  - V1-08② 跨天说出未完成事项（脚本无判据）；V1-08① 只在 8000 窗口压测（262144 真实窗口未测）；
-  - §C 本条的「模型后端不可达」后半段：启动时对 `baseUrl` 探 `/models` 仍未做（只有 20s `PRTS_TURN_PROGRESS_MS` 提示与 `probeConsolidateBackend` 的巩固后端自检）；「中途挂掉」的独立检测同样未做；
-  - 记忆质量与运行面：LongMemEval any8 45.09%、bge-m3 不在线时 `mem_vectors` 301/310、lonely-facts 阈值 0.6 高于生产事实最高 importance 0.542；技能 candidate 3 条无评估；会话日志无保留策略；
-  - §D V1-18 扩样 100+（NInfer 崩溃，冻结）。
+- [x] **挂账收口（2026-11-14 session P：先起 Strata 再按序解决）**：本会话按顺序逐条处理，证据逐条附下。
+  1. **费用配额闸门 + owner 查看入口（已做，V1-16 闭环）**：新增 `src/cost/gate.ts`（`checkCostGate` / `resolveCostCap` / `renderCostReport`）。
+     只有显式配 `PRTS_COST_CAP_USD` 才启用，`PRTS_COST_SINCE` 圈试用窗口，`0` 是合法额度，写错进 `problems` 并在启动时打出来。
+     两个消费点：`chat.ts` 每回合 followup 之前（含 `/dispatch`）、时钟 `attachWakeClock` 的 `canSpend`；超限**不发**、费用库读不出来**放行 + 告警**。
+     `/cost`（owner）打两个账户 + 额度剩余 + 今日；金额为 0 时说清是「没配单价」还是「没花钱」。
+     同轮修一个计量缺陷：`CostBucket` 新增缓存读/写两列——本机 Strata 的 Anthropic 端点实测返回
+     `usage:{input_tokens:1, cache_creation_input_tokens:5682}`，此前 summary 只累加 `input_tokens`，
+     看起来像「199,410 输入 token」而实际 prompt 全在缓存列。真机实测（临时数据根 + Strata）：首轮花掉 `$0.000806`，第二轮被拒并给出 `/cost` 出口。
+     回归 `test/cost/gate.test.ts` CG-G1—CG-G6。
+  2. **模型后端不可达可见化（已做）**：`src/runtime/model-probe.ts`。启动时只探显式配的 `DEEPSEEK_BASE_URL`（官方端点跳过），
+     不可达打一行含 URL / 原因 / 修复方式的警告且**不阻断启动**；回合停滞（`PRTS_TURN_PROGRESS_MS`）时再探一次，
+     把「后端没起来」与「模型在生成」分开，结果晚于收敛则丢弃。真机：`DEEPSEEK_BASE_URL=http://127.0.0.1:18080` →
+     `模型后端不可达（… 探测 …/models 失败：ECONNREFUSED）`。回归 `test/runtime/model-probe.test.ts` MP1—MP7。
+  3. **会话日志保留策略（已做）**：`src/runtime/session-retention.ts` + `/sessions`（末尾汇总体量/过期数）+
+     `/sessions prune [天数] [--yes]`。策略是「只提示、不自动删」——会话日志同时是 DSH 持久状态与记忆原文来源，删掉没有归档可回滚；
+     过期用 `session.v4.jsonl` mtime 判、live 永不参与，`prune` 再经 `purgeSessions` 写锁复核。
+     回归 `test/runtime/session-retention.test.ts` RE1—RE8。
+  4. **技能 candidate 3 条评估（已做）**：`sk-d71553da`（归档对账，本轮实跑验证后采用）、`sk-660a94b8`（报告不动点口径，task-819ec056 实测后采用）、
+     `sk-9af1f787`（磁盘占用快照口径，触发条件从未出现且与前者重叠，否决并写明理由）。库内 `verifyChain` ok（62 事件）。
+     为取证顺带修正参考库清单失真：磁盘 30 个目录 vs 文档记 13 个 → 补录 14 条（commit + LICENSE 实测，「未评估」如实标注）。
+  5. **lonely-facts 阈值（已核查，保持 0.6 不变）**：生产 59 条事实最高 importance 0.542、无一条 ≥0.6 → 该路径当前不触发。
+     判定为策略不是 bug（importance = 0.5 + valence×0.35，0.6 要 valence ≥ 0.29，而 0.542 是弱正向噪声，降到 0.5 会念叨操作细节）。
+     改为可观测：`/clock` 打「惦记候选 N 条（阈值 / 有效事实数 / 最高重要性）」，阈值解析统一在 `resolveFactMinImportance()`。
+     回归 `test/memory/lonely-facts.test.ts` L7/L8 + `test/cli/clock-fact-stats.test.ts` CLK21—CLK24。
+  6. **bge-m3 向量缺口回填（已做）**：`fact 45→59`、`turn 256→312`（缺口 14/56 全补，failed 0），
+     `mem_vectors` 现与有效事实/回合一一对应；真机语义检索复测「相机镜头 / 咖啡口味 / 工作区路径」三问均有命中。
+  7. **V1-08① 262144 真实窗口**：见下条实测记录。
+  **仍未做（不在本会话）**：§B 盲评（博士决定暂缓）；§F 四项外部条件（V1-07 / V1-13 / V1-12 停机权误报率 / V1-16 费用分账）；
+  **K5/K3 未进生产入口**（无 manifest、`integrity.*` 事件 0；`Supervisor.start` 只被测试调用，`StopController` 只挂在 `src/runtime/main.ts`）；
+  V1-08② 跨天说出未完成事项；LongMemEval any8 45.09% 与 P2b 中止回合；`PRTS_PRICE_*` 仍未配 → 生产 usd 与预算 `costUsd` 恒 0（token 与 rounds/ms 已真）；
+  §D V1-18 扩样 100+（NInfer 崩溃，冻结）。
 
 - [x] **appcontainer 三档端到端 —— 全段已验（2026-11-09）**：**confine 层已有真机证据**——`mode: 'read-only'` 下 pwsh 写工作区被 OS 拒（`test\sandbox\live-wiring.test.ts` 新增 pwsh 用例；pwsh 7.6.9 实测：版本可读、workspace-write 能写、越界写与读密钥 denied）。
   新增 `test\runtime\sandbox-mode-live.test.ts`（live）：SM1 部署默认档位可 resolve 出（不是 undefined）；SM2 写 `sandbox/mode` 事件后 `sandboxModeFor` 立即跟上、**第二次切换覆盖第一次**；SM3 档位 per-session 不串。

@@ -47,14 +47,36 @@ GitHub 三条路分工不同：
 - 归档目录只读，不在里面改代码、不把归档目录当依赖 import
 - 新增前先看已有条目，避免重复下载
 
-已有条目（截至 2026-11-01，13 个；`MRAgent` 与 `AMB-agent-memory-benchmark` 为当日新增）：
+已有条目（截至 2026-11-14，**30 个**；此前一版写「13 个」已失真——2026-11-14 以磁盘枚举为准补录 14 条，见文末补录表）：
 
 | 类别 | 目录 |
 |---|---|
 | agent 运行时与框架 | `Tianshu-harness` `agent-code` `deer-flow` `ruflo` `dsh-superagent-prototype` |
-| 记忆与检索 | `hindsight` `mempalace` `codebase-memory-mcp` **`MRAgent`**（论文，arXiv:2606.06036v1，ICML 2026）**`AMB-agent-memory-benchmark`**（评测框架；**license=None**，仅记录来源、未克隆代码） |
+| 记忆与检索 | `hindsight` `mempalace` `codebase-memory-mcp` **`MRAgent`**（论文，arXiv:2606.06036v1，ICML 2026）**`AMB-agent-memory-benchmark`**（评测框架；**license=None**，仅记录来源、未克隆代码）`graphiti` `HippoRAG`（后两条 2026-11-14 补录，未评估） |
 | 其他 | `ECC` `hallmark` `Understand-Anything` |
 | UI 设计（2026-11-06 新增，服务 `C:\prts-desktop` 改版） | `dsh-skin-prts` `prts-suite` `ArknightsUI-React-Template` |
+
+**2026-11-14 补录（此前文档漏记，只录事实：commit / LICENSE / 未评估）**：
+
+| 目录 | commit | LICENSE | 状态 |
+|---|---|---|---|
+| `HippoRAG` | `d5c8329`（2026-10-06） | 有（1088B） | 未评估 |
+| `graphiti` | `16bf514`（2026-11-01） | 有（11325B） | 未评估 |
+| `anthropic-skills` | `ca45fc4`（2026-10-28） | 无 | 未评估（无 LICENSE：只能看设计） |
+| `ark-ui-skill` | `0b22e94`（2026-07-20） | 无 | 未评估（无 LICENSE） |
+| `arknights-clone-fbwe425` | `905b5d9`（2026-09-06） | 无 | 未评估（无 LICENSE） |
+| `arknights-ui-mashirozx` | `8fb68d3`（2020-05-06） | 有（1063B） | 未评估 |
+| `ReEnd-Components` | `959fc10`（2026-07-08） | 有（1066B） | 未评估 |
+| `RhineLabUI` | `12cc5e4`（2026-10-08） | 有（1063B） | 未评估 |
+| `dsh-rhine-splash` | `9808714`（2026-11-04） | 有（1100B） | 未评估 |
+| `dsh-theme-endfield` | `903f5fb`（2026-11-07） | 有（1067B） | 未评估 |
+| `endfield-sayuriu` | `c576b7c`（2022-09-13） | 无 | 未评估（无 LICENSE） |
+| `endfield-ui-skill` | `96702a3`（2026-10-18） | 无 | 未评估（无 LICENSE） |
+| `rhine-lab-motion` | `6f89bf8`（2026-10-22） | 有（2007B） | 未评估 |
+| `Tianshu-update` | 快照（无 `.git`） | 无 | 未评估 |
+
+「未评估」是状态，不是结论：按本文纪律，没读实现就不能落「复用 / 适配 / 借鉴设计 / 自建」。
+补录只做了一件事——以磁盘为基准把文档数字改对（30 条、commit 与 LICENSE 文件实测）。
 
 UI 三仓判定（均为 PRTS/明日方舟同人皮肤仓，蒸馏产物在 `C:\prts-desktop\docs\prts-ui-tokens.md`）：
 
