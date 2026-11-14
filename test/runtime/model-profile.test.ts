@@ -67,9 +67,9 @@ test('MP5 contextWindow 可在 profile 文件里覆盖（以实测为准）', ()
 
     // 非法的窗口值被忽略，回落预设默认——不能变成 0（0 会让装配预算归零）
     writeFileSync(join(t.dir, MODEL_PROFILE_FILE), JSON.stringify({ profile: 'strata', contextWindow: 0 }), 'utf8')
-    assert.equal(readProfile(t.dir).contextWindow, 262_144)
+    assert.equal(readProfile(t.dir).contextWindow, 131_072)
     writeFileSync(join(t.dir, MODEL_PROFILE_FILE), JSON.stringify({ profile: 'strata', contextWindow: -5 }), 'utf8')
-    assert.equal(readProfile(t.dir).contextWindow, 262_144)
+    assert.equal(readProfile(t.dir).contextWindow, 131_072)
   } finally { t.cleanup() }
 })
 
@@ -98,7 +98,7 @@ test('MP7 profileEnv：官方清空本地专属变量，本地设齐四个', () 
     assert.equal(local.DEEPSEEK_BASE_URL, 'http://127.0.0.1:8080')
     assert.equal(local.DEEPSEEK_API_KEY, 'strata-local')
     assert.equal(local.PRTS_LLM_MODEL, 'qwen3.8-flash-next-iq3_xxs')
-    assert.equal(local.DSH_CONTEXT_WINDOW, '262144')
+    assert.equal(local.DSH_CONTEXT_WINDOW, '131072')
   } finally { t.cleanup() }
 })
 

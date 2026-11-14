@@ -1,5 +1,5 @@
 /**
- * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」与「本地 Strata（256K）」之间选。
+ * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」与「本地 Strata（128K 工作窗口）」之间选。
  *
  * 为什么是「切 profile + 重启」而不是热切：`dsh-llm-deepseek-api-key` 把 provider id
  * 硬编码为 `deepseek-official`（`lib/index.js:47`），同一进程注册两个会互相覆盖；
@@ -28,11 +28,13 @@ export interface ModelProfile {
 /**
  * 两个预设。
  *
- * **Strata 的 262144 来自博士口述（「256 上下文」按 256K 理解）**，而
- * `docs/v1-02-second-provider-strata-2026-11-05.md` 的实测用的是 `DSH_CONTEXT_WINDOW=32768`。
- * 两者不一致：若本地模型真实窗口小于 262144，装配会按 256K 算预算、再被上游静默截断
- * （`HANDOFF-202605-session-g` 记过这个坑）。所以 profile 文件可覆盖该值——
- * 以实测为准，不要把这个默认值当成已知事实。
+ * **Strata 的 131072 是 2026-11-14 实测决定的「工作窗口」**：引擎容量是 262144
+ * （`--max-context` 与 `/health` 的 `max_context` 同值），但本机多轮在 66K 级 prompt 上
+ * 停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
+ * 44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
+ *
+ * 它不是引擎上限：引擎上限由启动探针从 `/models` 的 `meta.n_ctx` 读取并 clamp
+ * （`docs/strata-local-integration-2026-11-14.md`）；profile 文件仍可覆盖，以实测为准。
  */
 export const MODEL_PROFILES: readonly ModelProfile[] = [
   {
@@ -46,10 +48,10 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
   },
   {
     id: 'strata',
-    label: '本地 Strata（256K 上下文）',
+    label: '本地 Strata（128K 工作窗口）',
     baseUrl: 'http://127.0.0.1:8080',
     model: 'qwen3.8-flash-next-iq3_xxs',
-    contextWindow: 262_144,
+    contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'strata-local',
   },

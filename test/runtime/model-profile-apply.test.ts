@@ -23,7 +23,7 @@ test('MP1 有 profile 文件：strata 的四个 env 全部落下，返回预设'
     assert.equal(p?.id, 'strata')
     assert.equal(env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:8080')
     assert.equal(env.PRTS_LLM_MODEL, 'qwen3.8-flash-next-iq3_xxs')
-    assert.equal(env.DSH_CONTEXT_WINDOW, '262144')
+    assert.equal(env.DSH_CONTEXT_WINDOW, '131072')
     assert.equal(env.DEEPSEEK_API_KEY, 'strata-local', '本地后端要占位 key，否则适配器报缺凭据')
   } finally {
     t.cleanup()
