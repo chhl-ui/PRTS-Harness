@@ -73,9 +73,11 @@ for (const q of data) {
   const hintAnchorMs = process.env.HINT_ANCHOR === 'question_date' && typeof q.question_date === 'string'
     ? (parseTime(q.question_date) ?? undefined)
     : undefined
+  const diversityCap = Number(process.env.DIVERSITY_CAP ?? '0')
   const hits = store.search({
     text: q.question, includeOrigin: ['benchmark'], limit: K2,
     ...(hintAnchorMs === undefined ? {} : { hintAnchorMs }),
+    ...(diversityCap > 0 ? { diversityCap } : {}),
     ...(queryVector === undefined ? {} : { queryVector, semanticTopK: K2, semanticMinSim: 0.25 }),
   })
     .filter((h) => h.kind === 'turn')

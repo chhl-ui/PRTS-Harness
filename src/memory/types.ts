@@ -137,6 +137,14 @@ export interface MemoryQuery {
   /** 第一版恒为 `'prts'`；暴露出来是为了让多 scope 守卫测试能查到它。 */
   scope?: string
   /**
+   * 排序后的多样性约束（P1b）：每个 session 最多返回 N 条 turn，0 = 关闭。
+   *
+   * 与 `sessionLimit`（两阶段粗筛）不同：那个是先筛会话、已证伪（38.8% → 34.0%）；
+   * 这个只影响最终入选，不改变候选池。multi-session 的漏检怀疑来自 top-8 被
+   * 单一会话挤占，先做诊断跑，有提升才改默认。
+   */
+  diversityCap?: number
+  /**
    * fact 的名额上限（v2.9）。**上限不是固定值**：fact 不够时缺口由 turn 补足，
    * fact 为空时全部名额给 turn。默认 `ceil(limit/2)`。
    *

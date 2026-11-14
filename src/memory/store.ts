@@ -1652,8 +1652,24 @@ export class MemoryStore {
     const reserved = profiles.length + summaries.length
     const factQuota = q.factQuota ?? Math.ceil((limit - reserved) / 2)
     const facts = scored.filter((h) => h.kind === 'fact').slice(0, factQuota)
-    const rest = scored.filter((h) => h.kind !== 'fact' && h.kind !== 'profile' && h.kind !== 'summary')
-      .slice(0, Math.max(0, limit - reserved - facts.length))
+    const turnQuota = Math.max(0, limit - reserved - facts.length)
+    const rest: MemoryHit[] = []
+    const diversityCap = q.diversityCap ?? 0
+    if (diversityCap > 0) {
+      const perSession = new Map<string, number>()
+      for (const h of scored) {
+        if (h.kind === 'fact' || h.kind === 'profile' || h.kind === 'summary') continue
+        if (rest.length >= turnQuota) break
+        const sid = h.kind === 'turn' ? (h.sessionId ?? '') : ''
+        const used = perSession.get(sid) ?? 0
+        if (sid !== '' && used >= diversityCap) continue
+        perSession.set(sid, used + 1)
+        rest.push(h)
+      }
+    } else {
+      rest.push(...scored.filter((h) => h.kind !== 'fact' && h.kind !== 'profile' && h.kind !== 'summary')
+        .slice(0, turnQuota))
+    }
     // 分组配额决定「谁入选」，组内已按 score 排好；合并后总量已 <= limit，
     // 不能再全局重排后截断——那会把配额保证的小组整体挤掉（实测 profile 被 fact 挤出）。
     return [...profiles, ...summaries, ...facts, ...rest].slice(0, limit)
