@@ -207,9 +207,12 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   - **1M 窗口下两者恰好一致**（都是 `min(0.8×窗口, …)` = 800k），所以生产从未暴露；
   - 131072 档：PRTS 阈值 104,857 vs DSH 49,152（**2.1 倍**）；262144 档差 16%。
 - **后果不是日志难看，是功能死连接**：策略永不判 `compact`，而压缩后记忆回填开关只在判 compact 时置位 → `includeOwnSession` 永不打开 → 早期同会话 turn 在压缩后仍被 `memory-inject` 丢弃（`memory-inject.ts` 的 `h.sessionId !== sessionId || includeOwnSession` 过滤）。两轮验收日志里 `压缩决策` 各只有一行 `undetermined`，此后全是静默 skip。
-- **修法（已落地）**：`src/runtime/compaction-budget.ts` 是唯一预算源（`maxTokens` 16384、`headroomTokens` 65536，与 DSH 同源；`PRTS_COMPACT_MAX_TOKENS` / `PRTS_COMPACT_HEADROOM_TOKENS` 可覆盖，非法值回落并报出）；`start.ts` 用它算策略参数。**改这里的两条纪律**：
-  1. 改 `maxTokens` 必须同步 `config/prts.yml`——`test/runtime/compaction-budget.test.ts` CB1 用源文件守卫双向钉住（config 的 maxTokens、DSH 的 headroom 默认值）；
-  2. 动 headroom 前先看压力预算占比：`compactionBudgetWarning` 在压力预算 < 窗口一半时告警，131072 档实测只有 37.5%，压缩每 1–2 轮一次，API 前缀缓存命中率从 77% 掉到 9%。
+- **修法（已落地）**：`src/runtime/compaction-budget.ts` 是唯一预算源；`start.ts` 用它算策略参数。**压缩余量按窗口比例，不是固定常数**（2026-11-14 同日第二次修）：
+  - `headroom = 窗口 × 1/16`（`DEFAULT_COMPACT_HEADROOM_RATIO`）。1M 窗口 → 65,536，与 DSH 上游默认**完全一致**（大窗口行为不变）；262,144 → 16,384；131,072 → 8,192。
+  - `config/prts.yml` 的 `compaction-basic.headroomTokens` 写成 `!!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)`，与常量同源；CB1 用源文件守卫钉住这两处。
+  - 覆盖入口：`PRTS_COMPACT_MAX_TOKENS`、`PRTS_COMPACT_HEADROOM_RATIO`、`PRTS_COMPACT_HEADROOM_TOKENS`（显式固定值优先于比例，留给「我知道这个窗口该留多少」的场景），非法值回落并报出。
+  - **效果（算术，未重跑验收）**：131072 档压力预算从 49,152（37.5%）变成 106,496（81.3%），压缩阈值从 49,152 抬到 104,857.6 —— 同一份 27 轮填充里压缩次数应从 19 次降到 4–6 次量级，前缀缓存与成本随之改善。**这是推算，不是实测**；要实测得重跑一轮（本轮按博士要求只改不跑）。
+  - **改这里的两条纪律**：改 `maxTokens` 必须同步 `config/prts.yml`（CB1 双向守卫）；改 `headroomRatio` 必须同步 config 的 `/ 16` 并重跑 CB1。
 - **观测不再全静默**：`record` 按会话记住上一次决策，只在**变化时**打印（`skip` 的首次出现与「skip → compact」都会留痕）。`compactPressure` 已由全局布尔改为按会话 `Set`，`includeOwnSession(sessionId)` 按会话生效——否则任一会话压过之后，时钟离屏会话与子任务会话也会被顺带放开。
 - **口径提醒**：`attachCompactionPolicy` 仍是**只观测不动作**，真正压缩由 DSH 执行。所以 `V1-08` 验的是 DSH 的压缩与摘要保真，不是 PRTS 的策略；要验后者得先把策略接成实际决策。核验全文：`docs/context-compaction-audit-2026-11-14.md`。
 
@@ -312,6 +315,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 ## 工作方式
 
 - 先写失败测试，再实现。测试用 `os.tmpdir()` 下独立临时目录，结束删除。
+- **全量套件在默认并发下偶发挂起**（2026-11-14 两次：`workspace-acl`、`spill/live-wiring`，都是 live 测试；单独跑分别 13/13 与 3/3 通过，第二次全量也全绿）。用 `node --test --test-concurrency=4 "test/**/*.test.ts"` 可稳定跑完（1286 项 / 133s）；默认并发按逻辑核数起 16 个文件、每个可能再起 runtime 与 pwsh，属于资源争用而非用例错误。
 - 数据规则：`ledger_events` / `audit_events` 各自是事实来源（只追加、sha256 链）；
   `tasks`/`task_steps`/`evidence` 只能由 `fold.ts` 的 `applyEvent` 更新，
   `audit_deletions` 只能由 `audit/fold.ts` 的 `applyAuditEvent` 更新；
