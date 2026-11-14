@@ -8,11 +8,12 @@
 六次蓝屏是同一条链：**GPU 在执行 prefill 时停止推进 → 显示驱动看门狗判定超时（LiveKernelEvent 117 / 141）→ TDR 恢复失败（`0xc000009a` STATUS_INSUFFICIENT_RESOURCES）→ bugcheck `0x116`**。
 
 - 引擎日志里的 `reading the prompt` 停滞是**症状**，不是原因；GPU 卡住之后引擎自然读不动。
-- 进程级干预无效：第六次在停滞 5.1s 时 kill 掉 `strata.exe`，42 秒后仍蓝屏。TDR 一旦发起，杀进程不能撤销。
+- 进程级干预无效：第六次在停滞 5.1s 时 kill 掉 `strata.exe`，但 **TDR 在约 2.4s 时就已由 dxgkrnl 判定**（WATCHDOG dump 19:43:03.4），kill（19:43:06.755）落在 TDR 之后；0x116 于 19:43:23.8 发生（kill 后约 17 秒），19:43:49 重启。TDR 一旦发起，杀进程不能撤销。
+- **0x116 的直接原因是复位失败**：栈为 `dxgkrnl!TdrBugcheckOnTimeout` ← `dxgkrnl!ADAPTER_RENDER::Reset` ← `dxgkrnl!DXGADAPTER::Reset` ← `dxgkrnl!TdrResetFromTimeout`，复位入口在 nvlddmkm（+0x1992de0）——不是「引擎慢」本身，而是「驱动复位没把 GPU 救回来」。
 - 资源不足不是充分条件：后三次崩前可观测的 commit 最低 14.31 GiB、显存最低 1,248 MiB、RSS 40.6–47.5 GB，无单调恶化；第六次崩前 47 秒还有 20.85 GiB commit、1,354 MiB 显存。
 - 本机 GPU 有**长期**看门狗历史：2026-08-21 起至少 49 个 `WATCHDOG-*.dmp`（绝大多数 P1=141 VIDEO_ENGINE_TIMEOUT_DETECTED），2026-08-25 还有一次 `0x119`（VIDEO_SCHEDULER_INTERNAL_ERROR，dump `082526-8515-01`）。这说明 GPU/驱动栈本身不稳定，Strata 的重 prefill 只是把它推到不可恢复。
 
-原因层面的最终定位仍缺一份东西：`C:\WINDOWS\LiveKernelReports\WATCHDOG\*.dmp` 的栈（当前会话无权限读取，见 §五）。
+原因层面的定位已推进到栈：WATCHDOG dump 已提权复制并用 cdb 分析（2026-11-14 20:2x），117 的负责模块是 **nvlddmkm**，栈是 dxgmms2 的硬件进度检查 → 报告硬件挂起 → TDR 恢复；0x116 的 Arg2 也在 nvlddmkm。NVIDIA 无公开符号，驱动内具体函数（+0x1992a30 / +0x1992de0）解析不了；dxgkrnl 符号未下载，挂住的引擎类型与所属进程仍未知。
 
 ## 二、已核实（附来源）
 
@@ -24,22 +25,26 @@
 | 4 | 2026-08-25 有一次 0x119 蓝屏（VIDEO_SCHEDULER_INTERNAL_ERROR） | WER：`Minidump\082526-8515-01.dmp`，`P1: 119 P2: 2 P3: c000000d` |
 | 5 | 崩点都在 prefill：`reading the prompt` 同一值重复 10–40 秒后蓝屏 | 第三次 46,616/66,838；第四次 151,462/156,969；第五次 153,112/217,151；第六次 90,611/96,118 |
 | 6 | 第六次崩前可观测资源正常 | `samples.jsonl` 19:43:02：commit 20.85 GiB、显存 1,354 MiB、RSS 44.9 GB |
-| 7 | kill 不能阻止蓝屏 | `kill.json` 19:43:06.755（停滞 5.1s）→ kill `strata.exe` → 19:43:49 蓝屏；`postmortem.json`、`verdict.json` 均未写出 |
+| 7 | kill 落在 TDR 之后，不能阻止 bugcheck | `kill.json` 19:43:06.755（停滞 5.1s）→ kill `strata.exe`；TDR 的 WATCHDOG dump 早在 19:43:03.4 已生成；0x116 于 19:43:23.8 发生（kill 后约 17s），19:43:49 重启 |
 | 8 | 系统在 TDR 发起后失去响应能力 | 19:43:05 的采样 WMI 调用失败（`psError`），比 kill 早 1.7s；killer 的收尾快照也没返回 |
 | 9 | 已排除的单一原因 | 换驱动 621.14→621.24、`--vram-reserve-mib 1344`、窗口 8000/131072/262144、32 GB 页文件——都仍崩 |
 | 10 | 崩溃与压缩/轮数无关 | 第六次第 3 次请求、96k、无压缩；第五次 1 次压缩、217k；第四次 3 次压缩、157k |
+| 11 | 117/116 的栈（cdb 分析，2026-11-14 20:2x） | 117（`WATCHDOG-20261114-1943.dmp`）：`dxgmms2!VidSchiCheckHwProgress` → `VidSchiReportHwHang` → `dxgkrnl!TdrIsRecoveryRequired` → `TdrCollectDbgInfoStage1`，`FAILURE_BUCKET_ID=LKD_0x117_IMAGE_nvlddmkm.sys`，Arg2 在 nvlddmkm（+0x1992a30）；116（`111426-11390-01.dmp`）：`dxgkrnl!TdrBugcheckOnTimeout+0x101` ← `ADAPTER_RENDER::Reset+0x12d` ← `DXGADAPTER::Reset+0x58a` ← `TdrResetFromTimeout`，SYMBOL_NAME nvlddmkm+1992de0，`FAILURE_BUCKET_ID=0x116_IMAGE_nvlddmkm.sys`。NVIDIA 无公开符号，驱动内函数未解析 |
 
 ## 三、因果链（推算，证据最一致的解释）
 
 ```
 prefill 大段读入（GPU 执行）
-  → GPU 引擎停止推进（10s 级无进度）
-  → 显示驱动看门狗判定超时：LiveKernelEvent 117（WATCHDOG dump）
-  → TDR 恢复：驱动尝试重置 GPU 引擎
+  → GPU 引擎停止推进（约 2.4s 后 dxgkrnl 判定超时）
+  → dxgmms2!VidSchiCheckHwProgress → VidSchiReportHwHang → dxgkrnl!TdrIsRecoveryRequired
+  → 生成 WATCHDOG dump（LiveKernelEvent 117，负责模块 nvlddmkm）
+  → TDR 恢复：dxgkrnl!ADAPTER_RENDER::Reset → nvlddmkm 复位处理（+0x1992de0）失败（约 20s）
   → 恢复失败：0xc000009a（STATUS_INSUFFICIENT_RESOURCES）
-  → bugcheck 0x116 VIDEO_TDR_FAILURE（20–42s 后）
+  → bugcheck 0x116 VIDEO_TDR_FAILURE（19:43:23.8）
   → 引擎进程在此期间被挂住，reading the prompt 停在同一值
 ```
+
+**dump 时间线**：117 dump 19:43:03.4 → killer kill 19:43:06.755 → 116 dump 19:43:23.8 → 重启 19:43:49。kill 比 117 晚 3.4 秒、比 116 早 17 秒——任何 5s 级的日志看门狗都必然落在 TDR 之后。
 
 **为什么 kill 无效**：0x116 是驱动恢复路径的失败，不是引擎进程继续犯错。TDR 发起后，即便进程被杀，GPU 引擎的复位/资源回收已在驱动内部进行，失败即 bugcheck。
 
@@ -47,16 +52,16 @@ prefill 大段读入（GPU 执行）
 
 ## 四、剩余假设（按支持度排序，均未证实）
 
-### H1 驱动/内核在 prefill 路径上挂死（最像）
-- 支持：全部崩在 prefill；117 是 GPU 引擎超时；`logits became non-finite` 说明同一批 kernel 出现过数值异常（r2 中它自愈）；本机 141 历史从 8 月起。
-- 反对：无 dump 栈，无法指到具体 kernel；成功的 259k 冷预填说明同样的 kernel 多数时候没事。
+### H1 驱动/内核在 prefill 路径上挂死（已被 dump 栈支持）
+- 支持：全部崩在 prefill；117 的栈就是 dxgmms2 判硬件挂起、负责模块 nvlddmkm；0x116 的栈显示 `ADAPTER_RENDER::Reset` 进 nvlddmkm 后失败；本机 141 历史从 8 月起。
+- 反对/未知：NVIDIA 无公开符号，指不到 nvlddmkm 内具体函数；无法区分「驱动 bug」与「内核执行超时/死锁」；成功的 259k 冷预填说明同样的 kernel 多数时候没事。
 
 ### H2 prefill 峰值显存不足，连带恢复失败
 - 支持：`0xc000009a` 是资源状态；崩前显存 1.25–1.38 GiB，贴着引擎自定的 1024 MiB 下限；expert cache 8.24 GiB + KV 流式本身吃满 16 GB。
-- 反对：259k 冷预填在 1,302 MiB 下通过；96k 崩点不是显存最低点；`--vram-reserve-mib 1344` 已抬高余量仍崩。
+- 反对：259k 冷预填在 1,302 MiB 下通过；96k 崩点不是显存最低点；`--vram-reserve-mib 1344` 已抬高余量仍崩；**dump 栈显示的是「引擎没进展」的判定，不是分配失败路径，0xc000009a 出现在恢复阶段**。
 
 ### H3 显卡/供电/硬件层面的不稳定
-- 支持：141 事件从 8 月起、跨多个驱动版本；8 月还有一次 0x119；两次 621.x 都崩。
+- 支持：141 事件从 8 月起、跨多个驱动版本；8 月还有一次 0x119；两次 621.x 都崩；**复位失败本身更像 GPU 固件/硬件或驱动复位路径的问题**，不是显存分配。
 - 反对：短探测（8 轮、128K 试用）全过；没有直接硬件证据（温度/功耗/PCIe 错误未采）。
 
 ### H4 多显示适配器/虚拟显示干扰
@@ -65,7 +70,7 @@ prefill 大段读入（GPU 执行）
 
 ## 五、判别实验（按信息量/代价排序）
 
-1. **读 WATCHDOG dump 的栈（最高信息量，需管理员）**：`C:\WINDOWS\LiveKernelReports\WATCHDOG\WATCHDOG-20261114-1943.dmp` 等当前会话读不到（Access denied）。在有提权的会话里复制出来，用 WinDbg `!analyze -v` + `lmvm nvlddmkm` + `!devstack` 看挂住的是哪个引擎、哪个调用栈。**这一步能把 H1/H2/H3 分开。**
+1. ~~**读 WATCHDOG dump 的栈**~~ **已做（2026-11-14 20:2x）**：提权复制 4 个 WATCHDOG dump + 5 个 minidump 到 `C:\prts-ops\dumps\`，用 Windows SDK 的 cdb `!analyze -v` 分析；结果见 §二 第 11 行。**剩余**：给 WinHTTP 配代理后下载 dxgkrnl 符号，可解出 TDR 上下文里的引擎类型与进程；nvlddmkm 内函数没有公开符号，只能靠厂商。
 2. ~~**禁用 ToDesk 虚拟显示适配器**（可逆、零成本）~~ **已做（2026-11-14 20:12）**：ToDesk 5.2.3.0 全量卸载（进程/服务/驱动包/虚拟显示适配器/注册表/开机项/计划任务全清，ProgramData 残留提权删除）。后续观察日常使用中 141/117 是否再现。
 3. **功耗上限压到 80–85%** 再跑同一形态；若不再崩，指向 H3（供电/瞬态）。
 4. **驱动回退到 5xx 分支**（621.14/621.24 都崩）；需先确认回退后可复现原问题，否则只是换环境。
@@ -76,11 +81,12 @@ prefill 大段读入（GPU 执行）
 - **本机停止 262144 长跑实验**；V1-08 长档走 DeepSeek 官方 API；262144 档记「未验收」。
 - 128K 工作窗口保留，但本机 GPU 有同签名风险（历史崩过 8000/131072，本次 96k 无压缩也崩）——长会话不在本机跑。
 - 不再做「进程级看门狗救机器」的实验：第六次已证伪；看门狗只用于「尽早停实验」，不用于「避免蓝屏」。
-- 归因的下一步不是再跑，而是 §五 第 1 条（dump 栈）；那是唯一能把「驱动/内核挂死」与「显存不足」分开的证据。
+- 归因已到驱动栈（§二 第 11 行）；下一步是 dxgkrnl 符号解 TDR 上下文，或 §五 的功耗/换机测试，不是再跑长跑。
 
 ## 七、未知（不放进结论）
 
-- WATCHDOG dump 里挂住的具体引擎与调用栈（未读，需提权）。
+- 复位失败是驱动 bug 还是 GPU 固件/硬件问题：没有 NVIDIA 符号与厂商数据，无法判定。
+- 挂住的具体 GPU 引擎（3D/Compute/拷贝）与所属进程：117/116 的栈已读，但缺 dxgkrnl 符号解 TDR 上下文；nvlddmkm 内函数（+0x1992a30 / +0x1992de0）无公开符号。
 - 49 个 141 dump 分别属于哪个适配器（NVIDIA / AMD），未逐个核对。
 - `logits became non-finite` 与 TDR 是否同源（r2 自愈后仍崩，不能划等号）。
 - GPU 温度/功耗/PCIe 错误在崩前的曲线（未采集）。
