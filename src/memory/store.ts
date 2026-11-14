@@ -1133,8 +1133,14 @@ export class MemoryStore {
     // 默认关闭（0）：两阶段的**阶段一算法**还没选对。实测把它打开后 any@8 从
     // 38.8% 掉到 34.0%——因为阶段一用 FTS5 bm25 做长文档粗筛，any@3 只有 14.7%，
     // 而离线用「token 重叠 / sqrt(词数)」能到 85.6%（差 5.8 倍）。bm25 的打分被
-    // session 聚合文本的长度稀释了。修法是阶段一改成显式长度归一化（FTS5 只做召回、
-    // JS 里重排），在修好之前不开启，避免用变差的配置冒充改进。
+    // session 聚合文本的长度稀释了。
+    // 2026-11-14 实测证伪了「修好阶段一打分就能开」这条路（design-unbounded-context
+    // §11.5，探针 scripts/probe-session-stage1.mjs）：那个 85.6% 的口径是「每题中位 48 个
+    // 候选里选 3 个」，即题目自带 haystack 内部检索；换算到全库 23,854 个 session 竞争，
+    // 同一条打分器的 session any@3 只有 1.0%（gold 首个位次中位 256），比 bm25 直接排序
+    // （16.0%）还差一个数量级。bm25 的 top-200 已覆盖 84% 的 gold session——召回不是
+    // 短板，**这层尺度下没有可用信号才是**。所以别再改阶段一权重：要动就动候选生成
+    // （事实/摘要/向量表示）。
     const sessionLimit = q.sessionLimit ?? 0
     let allowedSessions: string[] | null = null
     if (sessionLimit > 0 && ftsMatch !== null) {
