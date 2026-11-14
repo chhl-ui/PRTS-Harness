@@ -158,7 +158,9 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
     测试替身/旧适配器自动跳过）；记账抛错只打日志，不改变生成结果。
   - 回归：`test/memory/generate-usage.test.ts`（GU1—GU4 响应字段映射）、
     `test/cost/meter-generation.test.ts`（CG1—CG5 记账/失败隔离/单价隔离/源码守卫）。
-  - **仍未做**：费用配额闸门（`cost.summary({capUsd})` 的消费方）与 owner 侧查看入口。
+  - **仍未做**：费用配额闸门（`cost.summary({capUsd})` 的消费方）、owner 侧查看入口，
+    以及 CLI 维护命令（`prts memory extract-facts/summarize`）的计量——它们不经
+    `startRuntime`、直接构造生成器，目前不计费。
 
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
