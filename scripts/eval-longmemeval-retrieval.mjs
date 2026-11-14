@@ -74,10 +74,12 @@ for (const q of data) {
     ? (parseTime(q.question_date) ?? undefined)
     : undefined
   const diversityCap = Number(process.env.DIVERSITY_CAP ?? '0')
+  const spreadHops = process.env.SPREAD_HOPS === '1' ? 1 : 0
   const hits = store.search({
     text: q.question, includeOrigin: ['benchmark'], limit: K2,
     ...(hintAnchorMs === undefined ? {} : { hintAnchorMs }),
     ...(diversityCap > 0 ? { diversityCap } : {}),
+    ...(spreadHops === 1 ? { spreadHops } : {}),
     ...(queryVector === undefined ? {} : { queryVector, semanticTopK: K2, semanticMinSim: 0.25 }),
   })
     .filter((h) => h.kind === 'turn')
