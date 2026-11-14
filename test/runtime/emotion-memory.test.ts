@@ -112,7 +112,7 @@ interface RecallRig {
   cleanup: () => void
 }
 
-function recallRig(prefix: string, cooldownMs?: number): RecallRig {
+function recallRig(prefix: string, cooldownMs?: number, now?: () => number): RecallRig {
   const t = makeTmp(prefix)
   const memory = MemoryStore.open(t.db('memory.sqlite'))
   const emotionDbPath = t.db('emotion.sqlite')
@@ -120,6 +120,7 @@ function recallRig(prefix: string, cooldownMs?: number): RecallRig {
   const hook = fakeHook()
   const injection = attachMemoryInjection(hook.ctx, {
     store: memory,
+    ...(now === undefined ? {} : { now }),
     onHits: createMemoryRecallSignal({
       emotion,
       ...(cooldownMs === undefined ? {} : { cooldownMs }),
@@ -182,15 +183,20 @@ test('ME6 turn-only 命中 → 注入但不写情绪（原始对话不是旧事�
 })
 
 test('ME7 同 fact 冷却内再命中不写；冷却外再写（跨会话）', async () => {
-  const r = recallRig('prts-me-cooldown-', 50)
+  // 冷却必须用注入时钟测：真实时钟下 50ms 窗口在并发负载里会被跑穿
+  // （2026-11-14 全量实测：两次 fire 间隔 >50ms → 冷却内也写了第二条 → 假红）。
+  // 注入后逐毫秒推进，40ms 与 60ms 两侧都精确可断言。
+  let clock = T0
+  const r = recallRig('prts-me-cooldown-', 50, () => clock)
   try {
     seedFact(r.memory, '冬天去看极光')
     await r.fire(preStep('sess-a', '冬天去看极光'))
     assert.equal(emotionChain(r.emotionDbPath).length, 1)
     // 同会话同 fact 会被注入层去重（不再注入），所以用新会话证明冷却在情绪层
+    clock += 40
     await r.fire(preStep('sess-b', '冬天去看极光'))
     assert.equal(emotionChain(r.emotionDbPath).length, 1, '冷却内不重复写')
-    await new Promise((res) => setTimeout(res, 60))
+    clock += 20
     await r.fire(preStep('sess-c', '冬天去看极光'))
     assert.equal(emotionChain(r.emotionDbPath).length, 2, '冷却外再写')
   } finally {

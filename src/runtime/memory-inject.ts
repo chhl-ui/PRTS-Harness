@@ -81,6 +81,14 @@ export interface MemoryInjectionDeps {
    */
   onHits?(hits: readonly MemoryHit[], ctx: { sessionId: string; nowMs: number }): void
   /**
+   * 时钟注入（测试用）；缺省 `Date.now`。
+   *
+   * 为什么需要：冷却类断言若用真实时钟，并发跑全量时两次调用间隔会超过冷却窗口，
+   * 测试随机红（2026-11-14 全量实测：ME7 的 50ms 窗口被负载跑穿，冷却内也写了第二条）。
+   * 注入后由测试逐毫秒推进，边界可精确断言。
+   */
+  now?: () => number
+  /**
    * 是否允许本会话自己的 turn 进入注入面；默认 `false`（保持既有行为）。
    *
    * 为什么需要这个开关：默认过滤的依据是「已在上下文里」，而**会话被 DSH 压缩后
@@ -334,7 +342,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         outcome: 'injected',
       })
       // 旁路观测（想起情绪）：独立 try/catch——回调抛错不能把已算好的注入丢掉。
-      try { deps.onHits?.(hits, { sessionId, nowMs: Date.now() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
+      try { deps.onHits?.(hits, { sessionId, nowMs: (deps.now ?? Date.now)() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
       return { ...decision, messages: [...decision.messages, injected] }
     } catch (error) {
       console.error(`[prts] memory inject failed: ${error instanceof Error ? error.message : String(error)}`)

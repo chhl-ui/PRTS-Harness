@@ -12,6 +12,7 @@ import { attachErrorReporter } from './error-report.ts'
 import { createEmotionSignals } from './emotion-signals.ts'
 import { AppContainerSandboxProvider, appContainerProfileName } from '../sandbox/provider.ts'
 import { ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContainer } from '../sandbox/workspace-acl.ts'
+import { readIsolationWarning } from '../sandbox/backend-warning.ts'
 import { deriveAppContainerSid } from '../sandbox/appcontainer.ts'
 import { DEFAULT_READ_ONLY_SUBPATHS } from '../authority/index.ts'
 import { createStepAllocator, createTaskTools, isLedgerTool } from './task-tools.ts'
@@ -253,6 +254,11 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // 时必须先禁用配置里的 `sandbox` 条目——两者都注册成 ctx.sandbox，会同名冲突。
   // 用开关而不是直接替换，是为了出问题能一行改回去。
   const backend = process.env.PRTS_SANDBOX_BACKEND === 'appcontainer' ? 'appcontainer' : 'local'
+  // local 只限写、不限读：实测模型 shell 能读数据根与密钥（2026-11-14 审计）。
+  // 默认值维持 local（docs/TODO.md §E 的决定，部署入口都已设 appcontainer），
+  // 但绕过部署入口（直接 npm run chat / npm run chat:serve）时必须把风险说出来。
+  const readIsolationNotice = readIsolationWarning(backend, o.dataRoot)
+  if (readIsolationNotice !== undefined) console.warn(readIsolationNotice)
   // AppContainer profile 名只解析一次：ACL 授权的容器 SID 与 provider 实际用的
   // profile 必须是同一个名字。两处不同步会出现「ACL 授给 A 容器、进程却跑在 B
   // 容器里」——权限判定静默错位，比并发冲突更严重的形态。
@@ -1606,6 +1612,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       ...sessionTools.names,
       ...(webTools?.names ?? []),
       ...(skillTools?.names ?? []),
+      ...subtaskTool.names,
     ],
     /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),

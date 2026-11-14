@@ -183,6 +183,12 @@ export interface SubtaskToolRegistry {
 }
 
 export interface SubtaskTool {
+  /**
+   * 注册回执：`startRuntime().toolNames` 用它保持工具面清单完整。
+   * 2026-11-14 审计发现这里没有 names，于是 `prts_subtask` 注册了却不在回执里，
+   * 而 `toolNames` 自己的注释写着「漏一个工具集，相关断言会静默变绿」。
+   */
+  names: readonly string[]
   dispose(): void
 }
 
@@ -251,5 +257,5 @@ export function createSubtaskTool(
       return spawnSubtask({ ...deps, parentSessionId: sessionId }, a.task, a.taskId)
     },
   })
-  return { dispose: off }
+  return { names: ['prts_subtask'], dispose: off }
 }
