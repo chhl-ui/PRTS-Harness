@@ -29,6 +29,7 @@ import {
   type RetireCandidate,
 } from './lifecycle.ts'
 import { parseTime } from './time.ts'
+import { parseTemporalHints } from './temporal-hints.ts'
 import { tokenize } from './tokenize.ts'
 import { looksLikeCorrection, normalizeSlotKey } from './correction.ts'
 import type {
@@ -41,6 +42,14 @@ import type {
 
 const SCOPE = 'prts'
 const DEFAULT_LIMIT = 20
+
+/**
+ * P1a：命中查询时间线索窗口的 turn，分数乘 1.5。
+ *
+ * 起始值，不是定论——temporal 题占比高但噪声也大，必须过 479 题门（G1）才留。
+ * 只作用于 turn（事件），不作用于 fact/摘要：后两者的时间语义不同。
+ */
+const TEMPORAL_HINT_BOOST = 1.5
 
 /**
  * 事实重要性的基线：`assertFact` 未显式给值时落这个数（`importance ?? 0.5`）。
@@ -1071,6 +1080,16 @@ export class MemoryStore {
     const limit = q.limit ?? DEFAULT_LIMIT
     const tokens = tokenize(q.text)
     if (tokens.length === 0) return []
+    // P1a：查询里的时间线索（yesterday / 3 days ago / on 2023-04-10 / in 2023 …）
+    // 变成 [fromMs, toMs] 窗口；落在窗口内的 turn 加权，不改过滤（过滤会丢证据）。
+    const temporalHints = parseTemporalHints(q.text, q.hintAnchorMs ?? nowMs)
+    const temporalBoostFor = (atMs: number | null): number => {
+      if (atMs === null || temporalHints.length === 0) return 1
+      for (const h of temporalHints) {
+        if (atMs >= h.fromMs && atMs <= h.toMs) return TEMPORAL_HINT_BOOST
+      }
+      return 1
+    }
 
     const cap = limit * 4
     const originSlots = origins.map(() => '?').join(',')
@@ -1194,7 +1213,7 @@ export class MemoryStore {
     ).map((r) => ({
       kind: 'turn' as const,
       id: r.turn_id,
-      score: 1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)),
+      score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs))) * temporalBoostFor(r.occurred_at_ms),
       origin: r.origin,
       sessionId: r.session_id,
       turnIndex: r.turn_index,
@@ -1403,7 +1422,7 @@ export class MemoryStore {
           semanticHits.push({
             kind: 'turn',
             id: r.turn_id,
-            score: 1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)),
+            score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs))) * temporalBoostFor(r.occurred_at_ms),
             origin: r.origin,
             sessionId: r.session_id,
             turnIndex: r.turn_index,
@@ -1505,7 +1524,7 @@ export class MemoryStore {
       }>).map((r) => ({
         kind: 'turn' as const,
         id: r.turn_id,
-        score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs))) * (1 + countHits(r.body, likeTokens)),
+        score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs))) * (1 + countHits(r.body, likeTokens)) * temporalBoostFor(r.occurred_at_ms),
         origin: r.origin,
         sessionId: r.session_id,
         turnIndex: r.turn_index,
@@ -1602,7 +1621,7 @@ export class MemoryStore {
                 // 扩散候选没有字面/语义分，用一个随命中邻居数递增的底分，
                 // 让「命中 3 个邻居」比「命中 1 个邻居」排得前
                 score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)))
-                  * (1 + 0.1 * w.overlap),
+                  * (1 + 0.1 * w.overlap) * temporalBoostFor(r.occurred_at_ms),
                 origin: r.origin,
                 sessionId: r.session_id,
                 turnIndex: r.turn_index,

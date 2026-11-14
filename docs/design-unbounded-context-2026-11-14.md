@@ -163,3 +163,18 @@ node --test --test-concurrency=4 "test/**/*.test.ts"                            
 ```
 
 P0 完成后的第一步（P1）只动 `MemoryStore.search` 的检索路径与测试，不动 schema；基线重跑必须逐位不低于 45.1 / 27.1 / 0.2806。
+
+## 十一、P1 实测记录（2026-11-14）
+
+### 11.1 P1a 时间线索：机制成立，但基准上几乎不触发
+
+- 实现：`src/memory/temporal-hints.ts` 解析 today / yesterday / N days(weeks/months/years) ago / last week|month|year / ISO 与英文日期 / in YYYY / in Month YYYY；`search` 对落在窗口内的 turn 乘 1.5；锚点默认 `nowMs`，基准可传 `hintAnchorMs`（问题自己的 `question_date`）。7 项解析测试 + 2 项检索排序测试（先红后绿）。
+- **G1（默认口径，墙钟锚点）逐位不变**：45.09 / 27.14 / 0.2806，零容差通过。
+- **锚点诊断**（`HINT_ANCHOR=question_date`）：any@8 / all@8 / any@32 / all@32 全部不变，MRR 0.2806 → 0.2781（−0.0025，single-session-user 0.2623 → 0.2441）。
+- **根因（已核实）**：500 题里只有 **9 题（1.8%）** 的问题文本带可解析的时间线索（temporal 型 5/133 = 3.8%）。LongMemEval 的 temporal 题绝大多数问的是「两件事隔了多久 / 谁先谁后」，问题里没有显式日期，查询侧时间窗根本无从下手。
+- **判定**：查询侧时间过滤不是这条漏检的解法。保留实现（真实对话里「昨天/上周」确实会出现，且有单测与排序测试），但**不宣称**它是基准改进；temporal 的真正难点是事件级时间抽取与排序，不是检索排序权重。
+
+### 11.2 P1b 多会话多样性：待测
+
+- 假设：multi-session 的漏检来自 top-8 被单一会话挤占；排序后加「每会话最多 N 条」的多样性约束应能提高跨会话覆盖。
+- 门：同一 479 题脚本；diversityCap 默认 0（关闭），先做诊断跑，有提升才改默认。

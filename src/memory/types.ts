@@ -122,6 +122,14 @@ export interface MemoryQuery {
   text: string
   limit?: number
   nowMs?: number
+  /**
+   * 时间线索的锚点（P1a）。默认等于 `nowMs`。
+   *
+   * 与 `nowMs` 分开的理由：基准数据是 2023 年的，而跑分发生在 2026 年；
+   * 用问题自己的 `question_date` 做锚点才能测出「weeks ago / yesterday」这类
+   * 相对时间的效果，同时**不改 recency**（改了会让基准不可比）。
+   */
+  hintAnchorMs?: number
   /** 默认 `['live']`——基准数据不进验收路径。 */
   includeOrigin?: Origin[]
   /** 所有者视图：退役行也参与检索（找回「淡忘的东西」用）。默认 false。 */

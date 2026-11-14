@@ -18,7 +18,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { MemoryStore, OpenAiCompatibleEmbedder } from 'file:///C:/prts-system/src/memory/index.ts'
+import { MemoryStore, OpenAiCompatibleEmbedder, parseTime } from 'file:///C:/prts-system/src/memory/index.ts'
 
 const SRC = process.env.SRC ?? 'C:/prts-benchmark/longmemeval/longmemeval_s_cleaned.json'
 const DB = process.env.DB ?? 'C:/prts-benchmark/memory-s.sqlite'
@@ -68,8 +68,14 @@ for (const q of data) {
   // `EMBED=1`：把查询嵌入并传 queryVector，测「字面 + 向量」；默认不传 = 纯字面。
   // 两种模式必须用同一批题、同一库，否则分数不可比。
   const queryVector = embedder === null ? undefined : (await embedder.embed([q.question]))[0]
+  // HINT_ANCHOR=question_date：用问题自己的日期做时间线索锚点（基准数据是 2023 年的，
+  // 默认 nowMs 是跑分当天，相对时间线索会落到空窗口）。这是诊断口径，不改 recency。
+  const hintAnchorMs = process.env.HINT_ANCHOR === 'question_date' && typeof q.question_date === 'string'
+    ? (parseTime(q.question_date) ?? undefined)
+    : undefined
   const hits = store.search({
     text: q.question, includeOrigin: ['benchmark'], limit: K2,
+    ...(hintAnchorMs === undefined ? {} : { hintAnchorMs }),
     ...(queryVector === undefined ? {} : { queryVector, semanticTopK: K2, semanticMinSim: 0.25 }),
   })
     .filter((h) => h.kind === 'turn')
