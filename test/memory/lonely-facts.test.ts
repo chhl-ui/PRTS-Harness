@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MemoryStore } from '../../src/memory/index.ts'
+import { MemoryStore, resolveFactMinImportance, DEFAULT_FACT_MIN_IMPORTANCE } from '../../src/memory/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const DAY = 86_400_000
@@ -109,6 +109,60 @@ test('L6 边界：importance 恰好等于阈值也算命中（>= 不是 >）', (
     addFact(store, { object: '刚好够格', importance: 0.6 })
     assert.equal(store.lonelyFacts({ nowMs: Date.now() }).length, 1)
     assert.equal(store.lonelyFacts({ nowMs: Date.now(), minImportance: 0.61 }).length, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test('L7 阈值解析：默认 0.6，非法值回落默认（与 envNum 同口径）', () => {
+  assert.equal(resolveFactMinImportance({}), DEFAULT_FACT_MIN_IMPORTANCE)
+  assert.equal(DEFAULT_FACT_MIN_IMPORTANCE, 0.6)
+  assert.equal(resolveFactMinImportance({ PRTS_CLOCK_FACT_MIN_IMPORTANCE: '0.75' }), 0.75)
+  assert.equal(resolveFactMinImportance({ PRTS_CLOCK_FACT_MIN_IMPORTANCE: '' }), 0.6)
+  assert.equal(resolveFactMinImportance({ PRTS_CLOCK_FACT_MIN_IMPORTANCE: '0' }), 0.6, '0 不是合法阈值')
+  assert.equal(resolveFactMinImportance({ PRTS_CLOCK_FACT_MIN_IMPORTANCE: '-1' }), 0.6)
+  assert.equal(resolveFactMinImportance({ PRTS_CLOCK_FACT_MIN_IMPORTANCE: 'abc' }), 0.6)
+})
+
+/**
+ * 挂账核查的回归：阈值 0.6 高于生产最高 0.542，`lonelyFacts` 永远返回空。
+ * 光看「返回空」分不清「没事可惦记」与「阈值够不着」，所以要有数字。
+ */
+test('L8 可观测量：有效事实数 / 最高重要性 / 达阈候选数三个数都拿得到', () => {
+  const { store, cleanup } = open('prts-lonely-l8-')
+  try {
+    const now = Date.now()
+    addFact(store, { object: '基线旧事', predicate: 'p1' })                      // 0.5
+    addFact(store, { object: '弱正向', predicate: 'p2', importance: 0.542 })     // 生产当前最高
+    addFact(store, { object: '够格', predicate: 'p3', importance: 0.62 })        // 过阈值
+
+    const stats = store.factImportanceStats({ nowMs: now })
+    assert.equal(stats.active, 3)
+    assert.equal(stats.maxImportance, 0.62)
+    assert.equal(stats.eligible, 1, '只有 ≥0.6 且闲置够久的那条算候选')
+    assert.equal(stats.minImportance, DEFAULT_FACT_MIN_IMPORTANCE)
+
+    // 生产形状：没有一条到 0.6 → eligible 0，但 max 能说明差多少。
+    const lowOnly = store.factImportanceStats({ nowMs: now, minImportance: 0.7 })
+    assert.equal(lowOnly.eligible, 0)
+    assert.equal(lowOnly.maxImportance, 0.62)
+
+    // 刚被碰过的事实不算候选（与 lonelyFacts 同口径）。
+    store.reinforceFacts({ factIds: [store.lonelyFacts({ nowMs: now })[0]!.factId], nowMs: now })
+    assert.equal(store.factImportanceStats({ nowMs: now }).eligible, 0)
+    assert.equal(store.factImportanceStats({ nowMs: now + 15 * DAY }).eligible, 1)
+  } finally {
+    cleanup()
+  }
+})
+
+test('L8b 空库：max 是 null 而不是 0（「没有事实」与「事实重要性为 0」要分清）', () => {
+  const { store, cleanup } = open('prts-lonely-l8b-')
+  try {
+    const stats = store.factImportanceStats({ nowMs: Date.now() })
+    assert.equal(stats.active, 0)
+    assert.equal(stats.maxImportance, null)
+    assert.equal(stats.eligible, 0)
   } finally {
     cleanup()
   }

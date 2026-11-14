@@ -20,6 +20,8 @@ export interface SessionEntry {
   onDisk: boolean
   /** 磁盘会话文件的 mtime（live 且无盘为 null）。 */
   lastModifiedMs: number | null
+  /** `session.v4.jsonl` 的字节数（无盘为 0）。保留策略统计用。 */
+  bytes: number
 }
 
 export interface SessionTableDeps {
@@ -43,7 +45,7 @@ export function listSessions(deps: SessionTableDeps): SessionEntry[] {
   for (const agent of deps.agents?.list?.() ?? []) {
     const id = agent?.session?.id
     if (typeof id !== 'string' || id === '') continue
-    map.set(id, { sessionId: id, live: true, onDisk: false, lastModifiedMs: null })
+    map.set(id, { sessionId: id, live: true, onDisk: false, lastModifiedMs: null, bytes: 0 })
   }
 
   if (existsSync(deps.sessionsRoot)) {
@@ -63,15 +65,19 @@ export function listSessions(deps: SessionTableDeps): SessionEntry[] {
       } catch { continue }
       for (const sid of sessions) {
         let mtime: number
+        let bytes: number
         try {
-          mtime = statSync(join(wsDir, sid, SESSION_FILE)).mtimeMs
+          const st = statSync(join(wsDir, sid, SESSION_FILE))
+          mtime = st.mtimeMs
+          bytes = st.size
         } catch { continue } // 没有 session.v4.jsonl 的目录不是会话
         const existing = map.get(sid)
         if (existing === undefined) {
-          map.set(sid, { sessionId: sid, live: false, onDisk: true, lastModifiedMs: mtime })
+          map.set(sid, { sessionId: sid, live: false, onDisk: true, lastModifiedMs: mtime, bytes })
         } else {
           existing.onDisk = true
           existing.lastModifiedMs = mtime
+          existing.bytes = bytes
         }
       }
     }

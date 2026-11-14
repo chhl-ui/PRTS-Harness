@@ -13,6 +13,8 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
   const clock = { tag: 'clock' }
   const authority = { tag: 'authority' }
   const approvalBridge = { tag: 'bridge' }
+  const cost = { tag: 'cost' }
+  const costCap = { capUsd: 5, sinceMs: 1 }
   const draftTaskForSession = (sessionId: string) => ({ sessionId })
   const events: unknown[] = []
 
@@ -33,6 +35,8 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
       dbPath: 'C:/data/core.sqlite',
       authority,
       approvalBridge,
+      cost,
+      costCap,
       draftTaskForSession,
     } as never,
     term: term as never,
@@ -51,6 +55,10 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
   assert.equal(deps.ledger, ledger)
   assert.equal(deps.memory, memory)
   assert.equal(deps.clock, clock)
+  // V1-16：费用句柄与闸门配置必须一起过这一处，否则 `/cost` 报不可用、
+  // 而「超限不发」静默失效——两处读两份 env 还会各说各的。
+  assert.equal(deps.cost, cost)
+  assert.deepEqual(deps.costCap, costCap)
   assert.equal(deps.dbPath, 'C:/data/core.sqlite')
   assert.equal(deps.authority, authority)
   assert.equal(deps.approvalBridge, approvalBridge)

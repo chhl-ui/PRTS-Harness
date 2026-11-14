@@ -89,6 +89,13 @@ export interface WakeClockDeps {
    * 时间承诺），其余提醒闭嘴。默认 `DEFAULT_SILENT_LIMIT`（2）；`0` 关闭闸门。
    */
   silentLimit?: number
+  /**
+   * 费用闸门（V1-16）：开口要起一个离屏会话、要花 token。返回 false 时本轮
+   * **跳过**（`skipped +1`，不是失败）——把它记成投递失败会让连续失败自停
+   * 把时钟打死，而额度用尽是可预期状态，不是故障。
+   * 不提供 = 不判（费用库没起或没配额度时的既有行为）。
+   */
+  canSpend?(): boolean
 }
 
 export interface WakeClockStats {
@@ -441,6 +448,16 @@ export function attachWakeClock(deps: WakeClockDeps): WakeClock {
     const silentBlocked = silentLimit > 0 && stats.unanswered >= silentLimit
     const eligible = silentBlocked ? due.filter((r) => r.kind === 'intent') : due
     if (eligible.length === 0) { stats.skipped += 1; return [] }
+
+    // —— 费用闸门（V1-16）：额度用尽就不起这次离屏会话。
+    // 放在投递前、应答闸门之后：判断顺序按「先确认该不该说，再看能不能说」，
+    // 顺序颠倒会让「额度用尽」把 unanswered 的语义搅乱。
+    // 记 skipped 而不是 fail：额度用尽是预期状态，不是投递故障。
+    if (deps.canSpend !== undefined && !deps.canSpend()) {
+      stats.skipped += 1
+      try { log('[clock] 费用额度已用尽，本次不开口') } catch { /* 日志失败也不能影响调度 */ }
+      return []
+    }
 
     const first = eligible[0] as WakeReason
     inTick = true

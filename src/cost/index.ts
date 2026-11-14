@@ -2,6 +2,10 @@
 export { openCostStore } from './store.ts'
 export { consolidationPriceFromEnv, priceOf, priceFromEnv, type UsageLike } from './pricing.ts'
 export { withGenerationCost, type GenerationCostDeps } from './meter-generation.ts'
+export {
+  checkCostGate, renderCostReport, resolveCostCap, startOfLocalDay, windowLabel,
+  type CostCapConfig, type CostCapResolution, type CostGateResult, type CostReportInput,
+} from './gate.ts'
 export type {
   CostBucket, CostEntry, CostKind, CostRecordInput, CostStore, CostSummary, CostSummaryQuery, PriceTable,
 } from './types.ts'

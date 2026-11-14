@@ -43,6 +43,35 @@ const SCOPE = 'prts'
 const DEFAULT_LIMIT = 20
 
 /**
+ * 事实重要性的基线：`assertFact` 未显式给值时落这个数（`importance ?? 0.5`）。
+ * 情绪加权（`importanceFromValence`）在此基础上上下浮动。
+ */
+export const BASELINE_FACT_IMPORTANCE = 0.5
+
+/**
+ * 「惦记着的事」的默认重要性阈值：**高于基线**。
+ *
+ * 2026-11-14 核查（生产 59 条事实）：最高 0.542、无一条 ≥0.6 —— 这条路径在
+ * 生产上当前不触发。判定为策略而非 bug，理由与解冻条件写在 `lonelyFacts` 的注释里；
+ * 观测入口是 `factImportanceStats`（`/clock` 打出来）。
+ */
+export const DEFAULT_FACT_MIN_IMPORTANCE = 0.6
+
+/**
+ * 解析 `PRTS_CLOCK_FACT_MIN_IMPORTANCE`。
+ *
+ * 与 `start.ts` 的 `envNum` 同口径：有限正数才生效，空串 / NaN / 负数 / 0 一律回落默认。
+ * 抽到库里是为了让「时钟怎么判」与「`/clock` 怎么显示」用同一个函数——
+ * 两处各读一遍 env 会在改配置后出现「显示 0.6、实际按 0.5 判」的分叉。
+ */
+export function resolveFactMinImportance(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = Number(env.PRTS_CLOCK_FACT_MIN_IMPORTANCE ?? '')
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_FACT_MIN_IMPORTANCE
+}
+
+/**
  * 意图触发时刻的合法窗口（V1-14）。
  *
  * 为什么要有下限：太近的时刻会在同一会话内触发，用户刚说完就被"提醒"，是噪声。
@@ -1864,19 +1893,27 @@ export class MemoryStore {
    * 是「记下了但不特别」——把它们全算进候选，等于每次 tick 都可能念叨一件普通旧事。
    * 想让旧数据也参与，得先回填 importance（另一步）。
    *
+   * **2026-11-14 实测（挂账核查）**：生产 59 条有效事实里 49 条 >0.5，最高 **0.542**、
+   * 无一条 ≥0.6——也就是说这条路径在生产上**当前不会触发**。原因不是 bug：
+   * `importance = 0.5 + valence × 0.35`，0.542 对应巩固那一刻 valence≈+0.12，
+   * 属于弱正向噪声，把阈值降到 0.5 只会让它念叨「读取 secrets 密钥」这类操作细节。
+   * 因此**保持阈值不变**，改为可观测：`/clock` 打出候选数与当前最高重要性
+   * （`factImportanceStats`），让「没有可惦记的事」与「路径坏了」能分开。
+   * 解冻条件：出现 consolidation 时 valence ≥ ~0.29 的事实（importance ≥ 0.6）。
+   *
    * `access_count` 不参与筛选：它衡量「被用过几次」，而这里要的是「多久没碰」。
    * 两者混进一个分数会让「常用但很久没提」和「重要但没碰过」分不开。
    */
   lonelyFacts(opts: {
     nowMs: number
-    /** 重要性下限，默认 0.6（高于基线 0.5）。 */
+    /** 重要性下限，默认 `DEFAULT_FACT_MIN_IMPORTANCE`（0.6，高于基线 0.5）。 */
     minImportance?: number
     /** 至少多久没被访问过，默认 14 天。NULL 的 last_access_ms 视为「从未提起」。 */
     minIdleMs?: number
     /** 最多几条，默认 5。 */
     limit?: number
   }): Array<{ factId: string; text: string; importance: number; lastAccessMs: number | null }> {
-    const minImportance = opts.minImportance ?? 0.6
+    const minImportance = opts.minImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
     const minIdleMs = opts.minIdleMs ?? 14 * 86_400_000
     const limit = Math.max(1, opts.limit ?? 5)
     const idleBefore = opts.nowMs - minIdleMs
@@ -1900,6 +1937,43 @@ export class MemoryStore {
       importance: r.importance,
       lastAccessMs: r.last_access_ms,
     }))
+  }
+
+  /**
+   * 惦记路径的可观测量（2026-11-14 挂账核查后补）。
+   *
+   * 为什么需要：`lonelyFacts` 返回空有两种完全不同的原因——「确实没有值得惦记的」
+   * 与「阈值定得根本够不着」。生产实测是后者（最高 0.542 < 阈值 0.6），
+   * 而两条路在终端上都表现成「时钟从没提过惦记的事」，无法区分。
+   * 这个只读查询把两个数字摆出来：有效事实数 + 当前最高重要性。
+   *
+   * 判定口径与 `lonelyFacts` 完全一致（`>=` 阈值、闲置够久、未删未退休），
+   * 只是不取正文、并额外给出全表最大值。
+   */
+  factImportanceStats(opts: {
+    nowMs: number
+    minImportance?: number
+    minIdleMs?: number
+  }): { active: number; maxImportance: number | null; eligible: number; minImportance: number } {
+    const minImportance = opts.minImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
+    const minIdleMs = opts.minIdleMs ?? 14 * 86_400_000
+    const idleBefore = opts.nowMs - minIdleMs
+    const base = `FROM mem_facts
+       WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL`
+    const all = this.db.prepare(
+      `SELECT COUNT(*) AS n, MAX(importance) AS mx ${base}`,
+    ).get(SCOPE) as { n: number | bigint; mx: number | null }
+    const ready = this.db.prepare(
+      `SELECT COUNT(*) AS n ${base}
+         AND importance >= ?
+         AND (last_access_ms IS NULL OR last_access_ms <= ?)`,
+    ).get(SCOPE, minImportance, idleBefore) as { n: number | bigint }
+    return {
+      active: Number(all.n ?? 0),
+      maxImportance: all.mx === null ? null : Number(all.mx),
+      eligible: Number(ready.n ?? 0),
+      minImportance,
+    }
   }
 
   vectorStats(): Array<{ ownerKind: string; model: string; count: number }> {

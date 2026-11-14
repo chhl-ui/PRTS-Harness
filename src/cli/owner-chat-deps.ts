@@ -34,6 +34,9 @@ import type { MemoryStore } from '../memory/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { ApprovalBridge } from '../runtime/start.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
+import type { CostStore } from '../cost/types.ts'
+import type { CostCapConfig } from '../cost/gate.ts'
+import type { ModelBackendStatus } from '../runtime/model-probe.ts'
 
 /** builder 需要的运行时句柄子集；`startRuntime()` 的返回值结构上满足它。 */
 export interface OwnerChatApp {
@@ -45,6 +48,11 @@ export interface OwnerChatApp {
   authority?: Authority
   approvalBridge?: ApprovalBridge
   draftTaskForSession?: (sessionId: string) => unknown
+  /** V1-16：`/cost` 的观察位与额度闸门（运行时打不开费用库时为 undefined）。 */
+  cost?: CostStore
+  costCap?: CostCapConfig
+  /** 模型后端探活（回合停滞时用）；未提供则不探，只给通用提示。 */
+  probeModelBackend?: () => Promise<ModelBackendStatus>
 }
 
 /** builder 需要的终端子集；`createTerminalServer()` 的返回值结构上满足它。 */
@@ -86,6 +94,13 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     // 2026-11-14 缺口：这一行以前只在 chat-main 有，serve 与 rig 都没有。
     memory: app.memory,
     clock: app.clock,
+    // V1-16：费用句柄与闸门配置也从这一处进——`/cost` 与「超限不发」两处
+    // 用的是同一份配置，不各读一次 env（两份会在重启前各说各的）。
+    cost: app.cost,
+    costCap: app.costCap,
+    // 后端探活也走这一处：chat.ts 的停滞提示与启动自检必须是同一口径，
+    // 两处各建一个探针会给出互相矛盾的结论（一边说可达、一边说没起）。
+    probeModelBackend: app.probeModelBackend,
     dbPath: app.dbPath,
     authority: app.authority,
     approvalBridge: app.approvalBridge,

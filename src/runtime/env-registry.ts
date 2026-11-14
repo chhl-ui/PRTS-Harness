@@ -108,9 +108,10 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
   },
   {
     name: 'PRTS_CLOCK_FACT_MIN_IMPORTANCE',
-    source: 'envNum',
+    source: 'manual',
     zero: 'invalid',
-    reason: '进入候选的最低重要度；0 等于「什么都算重要」，与「关闭」相反，故不接受 0。',
+    reason: '进入候选的最低重要度；0 等于「什么都算重要」，与「关闭」相反，故不接受 0。2026-11-14 迁进专用解析函数 `resolveFactMinImportance`——原因是 `/clock` 要显示与时钟判定**同一个阈值**，两处各读一遍 env 会出现「显示 0.60、实际按 0.50 判」的分叉。',
+    resolver: 'src/memory/store.ts:resolveFactMinImportance',
   },
   {
     name: 'PRTS_MISS_AFTER_HOURS',
@@ -197,6 +198,8 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_CLOCK_DAILY_CAP',
   'PRTS_CONSOLIDATE_RULES_MAX',
   'PRTS_CONSOLIDATE_FACTS_MAX',
+  // 2026-11-14：/clock 与时钟判定共用同一个阈值解析（`resolveFactMinImportance`）。
+  'PRTS_CLOCK_FACT_MIN_IMPORTANCE',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */
@@ -215,7 +218,8 @@ export interface EnvNumCall {
  * 失去意义，所以这里保留每次命中，由调用方自行 `new Set`。
  *
  * 调用点总数的实测基线（`grep -c "envNum(" src/runtime/start.ts`）：
- * 13 → **9**（2026-11 四条「0 有意义」的 env 迁进专用解析函数后少了 4 处）。
+ * 13 → **9**（2026-11 四条「0 有意义」的 env 迁进专用解析函数后少了 4 处）→ **8**
+ * （2026-11-14 `PRTS_CLOCK_FACT_MIN_IMPORTANCE` 迁进 `resolveFactMinImportance`）。
  * 门槛是实测基线而不是目标：它随迁移下移，防腐化靠固定的锚点名字
  * （`PRTS_CLOCK_INTERVAL_MS` / `PRTS_CONSOLIDATE_TIMEOUT_MS` / `PRTS_RERANK_TIMEOUT_MS`
  * 仍在扫描结果里），而不是靠一个越迁越假的数字。

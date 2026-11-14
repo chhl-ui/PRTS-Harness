@@ -19,8 +19,12 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Ledger, TaskSnapshot } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
+import { resolveFactMinImportance } from '../memory/index.ts'
 import { findForOwner, forgetFlow, correctFlow } from '../memory/forget-flow.ts'
 import { listSessions, renderSessionLine } from '../runtime/session-table.ts'
+import {
+  parsePruneDays, renderRetentionSummary, resolveRetentionDays, summarizeSessions,
+} from '../runtime/session-retention.ts'
 import { dispatchTasks } from '../runtime/dispatcher.ts'
 import { probeSessions, purgeSessions } from '../memory/session-purge.ts'
 import { AuditLog } from '../audit/audit.ts'
@@ -36,6 +40,13 @@ import { listProfiles, readProfile, writeProfile } from '../runtime/model-profil
 import type { Authority } from '../authority/index.ts'
 import type { ApprovalBridge } from '../runtime/start.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
+import {
+  checkCostGate, renderCostReport, startOfLocalDay, type CostCapConfig,
+} from '../cost/gate.ts'
+import { priceFromEnv, consolidationPriceFromEnv } from '../cost/pricing.ts'
+import type { CostStore } from '../cost/types.ts'
+import type { ModelBackendStatus } from '../runtime/model-probe.ts'
+import { stallProbeMessage } from '../runtime/model-probe.ts'
 
 const NL = String.fromCharCode(10)
 
@@ -285,6 +296,19 @@ export interface ChatDeps {
    * 命令明确报不可用——静默什么都不做会让人以为时钟停摆。
    */
   clock?: WakeClock
+  /**
+   * V1-16 费用库句柄（`startRuntime` 的 `cost`）。注入后 `/cost` 才有观察位，
+   * 未注入时命令明确报不可用——静默什么都不做会让人以为「没花钱」。
+   */
+  cost?: CostStore
+  /**
+   * 费用闸门配置（`PRTS_COST_CAP_USD` / `PRTS_COST_SINCE` 的解析结果）。
+   * 只有 `capUsd` 有值时才真的拦：超限时**不发**这一轮（不是发完再截断），
+   * 命令（`/cost`、`/forget` 等）不受影响——它们是 owner 通道，不花模型钱。
+   */
+  costCap?: CostCapConfig
+  /** 模型后端探活（`app.probeModelBackend`）；未提供时停滞提示只给通用文案。 */
+  probeModelBackend?: () => Promise<ModelBackendStatus>
   /**
    * 本会话最近一次模型创建的 draft 任务（来自 startRuntime）。
    * 无参 /task-approve 靠它寻址——draft 不绑定会话，指针是唯一入口。
@@ -769,6 +793,65 @@ async function runForgetSession(deps: ChatDeps, arg: string): Promise<void> {
   } finally { audit?.close() }
 }
 
+/**
+ * `/sessions prune [天数] [--yes]`：会话日志的保留策略执行口（挂账：
+ * 「会话日志无保留策略」，生产实测 92 份 / 10.2 MB 只增不减）。
+ *
+ * 为什么是「提示 + 显式执行」而不是启动时自动删：
+ * `session.v4.jsonl` 同时是 DSH 的持久会话状态与记忆巩固的原文来源，
+ * 删掉没有归档格式可回放。自动删等于替博士决定「这段历史可以不要」，
+ * 而这件事只能由所有者决定。
+ *
+ * 两道闸：这里排除 live 会话；`purgeSessions` 再用 DSH 写锁判一次
+ * （两处都过才删，任一失败都保留文件）。
+ */
+async function runSessionsPrune(deps: ChatDeps, arg: string): Promise<void> {
+  const yes = /(^|\s)--yes(\s|$)/.test(arg)
+  const rest = arg.replace(/--yes/g, '').trim()
+  const policy = resolveRetentionDays()
+  for (const problem of policy.problems) deps.out(`[prts] ${problem}\n`)
+  const parsed = parsePruneDays(rest === '' ? undefined : rest, policy.days)
+  if ('error' in parsed) {
+    deps.out(`[prts] ${parsed.error}（用法：/sessions prune [天数] [--yes]）\n`)
+    deps.onIdle?.()
+    return
+  }
+  const sessionsRoot = join(deps.dataRoot, 'dsh-home', 'sessions')
+  const entries = listSessions({
+    sessionsRoot,
+    agents: (deps.ctx.get('agents') as unknown as { list?(): Array<{ session?: { id?: string } }> } | undefined),
+  })
+  const usage = summarizeSessions(entries, Date.now(), parsed.days)
+  if (usage.expired.length === 0) {
+    deps.out(`[prts] 没有超过 ${parsed.days} 天未写入的空闲会话可清理`
+      + `（共 ${usage.onDisk} 个磁盘会话，在用 ${usage.live} 个不参与）。\n`)
+    deps.onIdle?.()
+    return
+  }
+  if (!yes) {
+    deps.out(`[prts] 删除计划（未执行）：${usage.expired.length} 个会话超过 ${parsed.days} 天未写入`
+      + `（占用按整目录算，不逐文件删除）：\n`)
+    for (const id of usage.expired) deps.out(`  ${id}\n`)
+    deps.out('  注意：整个会话目录（session.v4.jsonl 及附属文件）会被删除，没有归档可回滚。\n')
+    deps.out(`  确认执行：/sessions prune ${parsed.days} --yes\n`)
+    deps.onIdle?.()
+    return
+  }
+  let audit: AuditLog | undefined
+  try {
+    if (deps.dbPath !== undefined) audit = AuditLog.open(deps.dbPath)
+    const r = purgeSessions({ sessionsRoot, sessionIds: usage.expired, audit })
+    const head = `[prts] 按 ${parsed.days} 天保留期清理：${usage.expired.length} 个候选，删成 ${r.purged.length} 个`
+    deps.out(`${head}。\n`)
+    if (r.message !== '') deps.out(`${r.message}\n`)
+  } catch (error) {
+    deps.out(`[prts] 清理失败：${error instanceof Error ? error.message : String(error)}\n`)
+  } finally {
+    audit?.close()
+  }
+  deps.onIdle?.()
+}
+
 // ---- V1-14 前瞻记忆：所有者意图命令。取消是破坏性动作，模型面不注册（见 intent-tools.ts）。 ----
 async function runIntent(deps: ChatDeps, arg: string): Promise<void> {
   if (deps.memory === undefined) { deps.out('[prts] 未配置记忆库，/intent 不可用\n'); return }
@@ -1072,11 +1155,76 @@ async function runClock(deps: ChatDeps, arg: string): Promise<void> {
   const s = clock.stats()
   deps.out(`[prts] 时钟：tick ${s.ticks} · 开口 ${s.fired} · 跳过 ${s.skipped} · 连续未回应 ${s.unanswered}\n`)
   deps.out(`[prts]   失败 ${s.failures}${s.stopped ? '（已自停，重启进程恢复）' : ''}\n`)
+  // 惦记路径的可观测性（2026-11-14 挂账核查）：`lonelyFacts` 返回空有两种原因——
+  // 「确实没有值得惦记的」与「阈值根本够不着」。生产实测是后者（最高 0.542 < 0.6），
+  // 而两者在终端上都表现成「从没提过惦记的事」，必须分开显示。
+  if (deps.memory !== undefined) {
+    try {
+      const minImportance = resolveFactMinImportance()
+      const st = deps.memory.factImportanceStats({ nowMs: Date.now(), minImportance })
+      const maxText = st.maxImportance === null ? '—' : st.maxImportance.toFixed(3)
+      deps.out(`[prts]   惦记候选：${st.eligible} 条（阈值 ${minImportance.toFixed(2)}；`
+        + `有效事实 ${st.active}，最高重要性 ${maxText}）\n`)
+    } catch (error) {
+      deps.out(`[prts]   惦记候选：读取失败（${error instanceof Error ? error.message : String(error)}）\n`)
+    }
+  }
   deps.out(`[prts]   上次开口：${s.lastFiredAtMs === null ? '从未' : new Date(s.lastFiredAtMs).toLocaleString()}\n`)
   if (s.lastReason !== null) {
     deps.out(`[prts]   上次理由：${s.lastReason.kind} — ${s.lastReason.text}\n`)
   }
   deps.out('[prts] 用法：/clock tick 手动跑一次 · /clock log 查看最近 10 次主动开口\n')
+  deps.onIdle?.()
+}
+
+/**
+ * `/cost`：V1-16 的 owner 侧费用观察位。
+ *
+ * 为什么需要它：`cost.sqlite` 从上线起就在记账（生产 698 条、usd 全 0），
+ * 但博士没有任何入口能看到「模型花了多少、巩固花了多少、额度还剩多少」——
+ * 一个只在库里的账本等于没有账本。`exceeded` 字段同理：它是闸门的判据，
+ * 而此前零消费方。
+ *
+ * 口径与闸门共用 `src/cost/gate.ts`：这里只做「取数 + 渲染」，判定不在命令里
+ * 分叉——两处各写一套阈值会让「显示未超、实际被拦」这种矛盾无人负责。
+ */
+async function runCost(deps: ChatDeps): Promise<void> {
+  const cost = deps.cost
+  if (cost === undefined) {
+    deps.out('[prts] 费用库不可用（PRTS_COST_DB 打不开或运行时未提供 cost 句柄）\n')
+    deps.onIdle?.()
+    return
+  }
+  const cfg = deps.costCap ?? {}
+  const sinceMs = cfg.sinceMs
+  const now = Date.now()
+  let report: string
+  try {
+    const all = cost.summary({
+      ...(cfg.capUsd === undefined ? {} : { capUsd: cfg.capUsd }),
+      ...(sinceMs === undefined ? {} : { sinceMs }),
+    })
+    const today = cost.summary({ sinceMs: startOfLocalDay(now) })
+    report = renderCostReport({
+      model: all.model,
+      consolidation: all.consolidation,
+      totalUsd: all.totalUsd,
+      todayUsd: today.totalUsd,
+      ...(cfg.capUsd === undefined ? {} : { capUsd: cfg.capUsd }),
+      ...(sinceMs === undefined ? {} : { sinceMs }),
+      // 单价走与记账同一个读法：两处各自读 env 会在运行中改配置时各说各的。
+      price: priceFromEnv(),
+      consolidationPrice: consolidationPriceFromEnv(),
+    })
+  } catch (error) {
+    deps.out(`[prts] 读取费用失败：${error instanceof Error ? error.message : String(error)}\n`)
+    deps.onIdle?.()
+    return
+  }
+  deps.out(report)
+  if (cfg.capUsd === undefined) {
+    deps.out('[prts] 未启用额度闸门：配 PRTS_COST_CAP_USD（美元）后，超限时新回合会被拒。\n')
+  }
   deps.onIdle?.()
 }
 
@@ -1411,6 +1559,27 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       return r.done === true ? undefined : r.value
     }
 
+    /**
+     * 费用闸门（V1-16）：博士开口之前判一次。
+     *
+     * 放在 followup 之前而不是回合结束之后：超限时**不发送**，发送后再截断
+     * 已经花了钱，那不是闸门。命令分支都在这之前 `continue`，所以额度用尽
+     * 时 `/cost`、`/forget`、`/tasks` 照常可用——它们是 owner 通道，不走模型。
+     *
+     * 库读不出来的告警只打一次：每轮刷同一行会把真正的内容挤掉。
+     */
+    let gateWarned = false
+    const costBlocked = (): boolean => {
+      const decision = checkCostGate(deps.cost, deps.costCap ?? {})
+      if (decision.warning !== undefined && !gateWarned) {
+        gateWarned = true
+        deps.out(`[prts] ${decision.warning}\n`)
+      }
+      if (decision.ok) return false
+      deps.out(decision.message ?? '[prts] 费用已超冻结额度，本轮未发送\n')
+      return true
+    }
+
     // E3：审批应答。只应答本运行时经 pre-execute 发起的请求（桥里能取到
     // capabilities）；取不到就交回下游默认行为（无 answerer 时是 fail-closed 的
     // 'unavailable'），不越权代答别的来源的审批。
@@ -1580,6 +1749,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         continue
       }
       // ---- Wave 3：会话表（live ∪ disk），只读 ----
+      // 保留策略执行口：/sessions prune [天数] [--yes]（先列计划，带 --yes 才删）。
+      if (line === '/sessions prune' || line.startsWith('/sessions prune ')) {
+        await runSessionsPrune(deps, line.slice('/sessions prune'.length).trim())
+        continue
+      }
       if (line === '/sessions') {
         const rows = listSessions({
           sessionsRoot: join(deps.dataRoot, 'dsh-home', 'sessions'),
@@ -1590,7 +1764,16 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         } else {
           for (const r of rows) deps.out(renderSessionLine(r) + '\n')
         }
+        // 保留策略的观察位：体量与过期数都在这里说，不靠博士自己去翻目录。
+        const policy = resolveRetentionDays()
+        for (const problem of policy.problems) deps.out(`[prts] ${problem}\n`)
+        deps.out(renderRetentionSummary(summarizeSessions(rows, Date.now(), policy.days), policy.days) + '\n')
         deps.onIdle?.()
+        continue
+      }
+      // ---- V1-16 费用观察位（owner 通道；只读，不受自身闸门影响）----
+      if (line === '/cost') {
+        await runCost(deps)
         continue
       }
       // ---- 自主时钟的观察位（owner 通道；只读统计或手动 tick 一次）----
@@ -1703,6 +1886,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
           deps.onIdle?.()
           continue
         }
+        // /dispatch 会起子会话、花模型钱，与普通回合走同一道闸门。
+        if (costBlocked()) {
+          deps.onIdle?.()
+          continue
+        }
         const results = await dispatchTasks({
           ctx: deps.ctx,
           authority: deps.authority,
@@ -1725,12 +1913,18 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         deps.onIdle?.()
         continue
       }
+      // 费用闸门：超限就不发这一轮（见上面 costBlocked 的注释）。
+      if (costBlocked()) {
+        deps.onIdle?.()
+        continue
+      }
       streamed = ''
       attemptText = ''
-      // 本回合的进度提示状态：时间基准是本回合最后一次模型输出（followup 起算）。
       lastOutputAt = Date.now()
       const progressHintMs = resolveProgressHintMs()
       let stallHinted = false
+      /** 本回合一收敛就置真：探活结果若晚于收敛到达，不再打印（否则像事后炮）。 */
+      let turnSettled = false
       const stallHint = (): ((elapsedMs: number) => void) | undefined => {
         if (progressHintMs <= 0) return undefined
         return () => {
@@ -1743,6 +1937,15 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
           // 是 `[prts]` 前缀（本文件既有惯例）；chat-serve 那边还有 host 通道分流。
           deps.out(`[prts] 已等待 ${Math.round(silentMs / 1000)}s 尚未收到模型输出，回合仍在等待`
             + '（后端可能未响应；上限见 PRTS_TURN_TIMEOUT_MS）\n')
+          // 探活把「后端没起来」与「模型在生成」分开：这两种状态在终端上都
+          // 表现成没有输出，但对博士的下一步完全不同（去启动服务 vs 继续等）。
+          // 探测是异步的（默认 1.5s），期间回合可能已经收敛——那样就不打了。
+          const probe = deps.probeModelBackend
+          if (probe === undefined) return
+          void probe().then((status) => {
+            if (turnSettled) return
+            deps.out(stallProbeMessage(status) + NL)
+          }).catch(() => { /* 探活失败只是「不知道」，不能成为新的失败面 */ })
         }
       }
       agent.followup(createUserMessage({
@@ -1750,6 +1953,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         source: { kind: 'user' },
       }))
       const settled = await waitIdle(agent, resolveTurnTimeoutMs(), stallHint())
+      turnSettled = true
       if (!settled) deps.out(turnAbandonNotice())
       // 日志兜底：某 provider 只发完整 block 不发 text-delta 时全靠它。
       // 会话日志的 assistant/message 可能晚于 status 变 idle 落盘，所以要多试几次；

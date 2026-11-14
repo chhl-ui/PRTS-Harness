@@ -34,7 +34,7 @@ function nonNegative(value: number | undefined): number {
 }
 
 function emptyBucket(): CostBucket {
-  return { inputTokens: 0, outputTokens: 0, usd: 0 }
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0 }
 }
 
 export function openCostStore(path: string): CostStore {
@@ -72,9 +72,11 @@ export function openCostStore(path: string): CostStore {
     const since = typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs) ? opts.sinceMs : undefined
     const rows = db.prepare(
       `SELECT kind,
-              SUM(input_tokens)  AS input_tokens,
-              SUM(output_tokens) AS output_tokens,
-              SUM(usd)           AS usd
+              SUM(input_tokens)       AS input_tokens,
+              SUM(output_tokens)      AS output_tokens,
+              SUM(cache_read_tokens)  AS cache_read_tokens,
+              SUM(cache_write_tokens) AS cache_write_tokens,
+              SUM(usd)                AS usd
          FROM cost_entries
         ${since === undefined ? '' : 'WHERE recorded_at_ms >= ?'}
         GROUP BY kind`,
@@ -82,6 +84,8 @@ export function openCostStore(path: string): CostStore {
       kind: string
       input_tokens: number | bigint
       output_tokens: number | bigint
+      cache_read_tokens: number | bigint
+      cache_write_tokens: number | bigint
       usd: number
     }>
 
@@ -96,6 +100,8 @@ export function openCostStore(path: string): CostStore {
       if (target === undefined) continue
       target.inputTokens += Number(row.input_tokens ?? 0)
       target.outputTokens += Number(row.output_tokens ?? 0)
+      target.cacheReadTokens += Number(row.cache_read_tokens ?? 0)
+      target.cacheWriteTokens += Number(row.cache_write_tokens ?? 0)
       target.usd += Number(row.usd ?? 0)
     }
 

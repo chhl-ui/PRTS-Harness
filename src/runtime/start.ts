@@ -53,11 +53,13 @@ import { Authority, classify } from '../authority/index.ts'
 import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import { openCostStore, consolidationPriceFromEnv, priceFromEnv, priceOf, withGenerationCost, type CostStore } from '../cost/index.ts'
+import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
+import { probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { initCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
-import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator } from '../memory/index.ts'
+import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveFactMinImportance } from '../memory/index.ts'
 import type { TextGenerator } from '../memory/index.ts'
 import { SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
@@ -240,6 +242,15 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   memoryScheduler?: MemoryScheduler
   /** §G2 ① 时钟（`PRTS_CLOCK=off` 或记忆库不可用时为 undefined）。 */
   clock?: WakeClock
+  /** V1-16 费用库句柄（打不开时为 undefined；`/cost` 与费用闸门据此工作）。 */
+  cost?: CostStore
+  /** V1-16 费用闸门配置（`PRTS_COST_CAP_USD` / `PRTS_COST_SINCE` 的解析结果）。 */
+  costCap: CostCapConfig
+  /**
+   * 模型后端探活（同一口径的复用点）：`chat.ts` 在回合停滞时用它把
+   * 「后端没起来」与「模型在生成」分开。返回值含 baseUrl 与失败原因。
+   */
+  probeModelBackend(): Promise<ModelBackendStatus>
   /** 本次实际生效的 shell 沙箱后端（`PRTS_SANDBOX_BACKEND` 的解析结果）。 */
   sandboxBackend: 'local' | 'appcontainer'
   /**
@@ -358,6 +369,21 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   }
   process.env.DSH_HOME = join(o.dataRoot, 'dsh-home')
   process.env.PRTS_WORKSPACE = o.workspace
+  /**
+   * 模型后端自检（2026-11-14 挂账：「不可达」在终端上等于 120 秒静默）。
+   *
+   * 只探显式配置的 `DEEPSEEK_BASE_URL`（本地/自定义端点）：官方端点探测要过一次
+   * 外部请求，启动路径上不值得，且它不可达本来会以 LLM 错误暴露。
+   * **只警告不阻断**——本地端点可能正在起，起不来时博士需要的是一行指引，
+   * 不是「PRTS 拒绝启动」。
+   *
+   * 探针本身留给 `chat.ts` 的停滞提示复用（`probeModelBackend` 返回值里的
+   * baseUrl 与超时口径必须同源，否则两处会给出互相矛盾的结论）。
+   */
+  const modelProbe = (): Promise<ModelBackendStatus> => probeModelBackend()
+  const startupProbe = await modelProbe()
+  const probeWarning = startupProbeWarning(startupProbe)
+  if (probeWarning !== null) console.error(probeWarning)
   const appReady = createAppReady()
   const ctx = await bootWithDiagnostics(() => boot('prts', o.configPath, bootPatches as never, async (hostCtx: Context) => {
     provideCmdline(hostCtx as never, {
@@ -506,18 +532,31 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     console.error(`[prts] reminder store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  // V1-16 费用计量：独立库，只记录不阻断（模型 vs 巩固分开计）。
+  // V1-16 费用计量：独立库、两本账（模型 vs 巩固）。记账本身不阻断任何回合。
   // 单价从 `PRTS_PRICE_*_PER_M` 读，未配置时只记 token、金额记 0（不编造）。
+  // **闸门是另一件事**：只有显式配 `PRTS_COST_CAP_USD` 才启用，判定在
+  // `src/cost/gate.ts`，两个消费点是 chat 的每个回合与时钟的每次开口。
   let cost: CostStore | undefined
   try {
     cost = openCostStore(process.env.PRTS_COST_DB ?? join(o.dataRoot, 'cost.sqlite'))
   } catch (error) {
     console.error(`[prts] cost store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
+  const costCap = resolveCostCap()
+  for (const problem of costCap.problems) console.error(`[prts] ${problem}`)
+  const costGateConfig: CostCapConfig = {
+    ...(costCap.capUsd === undefined ? {} : { capUsd: costCap.capUsd }),
+    ...(costCap.sinceMs === undefined ? {} : { sinceMs: costCap.sinceMs }),
+  }
+  if (costCap.capUsd !== undefined) {
+    console.error(`[prts] 费用闸门已启用：上限 $${costCap.capUsd.toFixed(4)}`
+      + `（${costCap.sinceMs === undefined ? '全部历史' : `自 ${new Date(costCap.sinceMs).toISOString()} 起算`}）`)
+  }
   // 巩固侧计量（V1-16 的另一半）：事实抽取 / 会话摘要走 TextGenerator，
   // 与对话模型的 usage chunk 是两条路。价格用独立的
   // `PRTS_PRICE_CONSOLIDATION_*`（未配为 0）——本地巩固与 API 对话不同账本，
-  // 套模型单价会把算力成本算成 API 账单。cost 打不开时原样返回：费用是观测，不是闸门。
+  // 套模型单价会把算力成本算成 API 账单。cost 打不开时原样返回：
+  // **计量**缺席不影响生成（费用是观测）；**闸门**是另一层，见上面的 costCap。
   const consolidationPrice = consolidationPriceFromEnv()
   const meterGeneration = (g: TextGenerator): TextGenerator =>
     cost === undefined ? g : withGenerationCost(g, { cost, price: consolidationPrice })
@@ -1517,8 +1556,11 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         lonelyFacts: (opts) => memory.lonelyFacts(opts),
         isCoolingDown: (factId, nowMs) => proactiveMentions?.isCoolingDown(factId, nowMs) === true,
         factIdleDays: envNum('PRTS_CLOCK_FACT_IDLE_DAYS', 14),
-        factMinImportance: envNum('PRTS_CLOCK_FACT_MIN_IMPORTANCE', 0.6),
+        factMinImportance: resolveFactMinImportance(),
       }),
+      // V1-16 费用闸门：额度用尽时自主开口也跳过。与 chat 回合共用同一个判定
+      // （`checkCostGate`）——两处各写一套「超没超」必然漂移。
+      canSpend: () => checkCostGate(cost, costGateConfig).ok,
       deliver: async (reason) => {
         const agents = ctx.get('agents') as {
           create(o: unknown): Promise<{
@@ -1681,6 +1723,11 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     memoryScheduler,
     /** §G2 ① 时钟（未启用时为 undefined）：诊断读 stats()，测试可 tick()。 */
     clock,
+    /** V1-16 费用句柄与闸门配置：所有者通道的 `/cost` 与「超限不发」都用它们。 */
+    cost,
+    costCap: costGateConfig,
+    /** 模型后端探活：启动时已探过一次，chat 的停滞提示复用它。 */
+    probeModelBackend: modelProbe,
     sandboxBackend: backend,
     sandboxModeFor: (session) => resolveSandboxMode(ctx, session),
     dispose: async () => {

@@ -62,13 +62,15 @@ test('G1: 合成 fixture 能红——扫描器识别陌生名字，判定函数�
   assert.match(violations[0]!, /PRTS_SYNTHETIC_UNREGISTERED/)
 })
 
-test('G2: 真实基线非空——src/ 下 envNum 调用点数 ≥ 9，且关键名字仍在', () => {
+test('G2: 真实基线非空——src/ 下 envNum 调用点数 ≥ 8，且关键名字仍在', () => {
   // 门槛从 13 降到 9 的原因：四条「0 有意义」的 env 已迁进专用解析函数
   // （`parseMinGapMs` / `parseDailyCap` / `parseRulesMaxTurns` / `parseFactsLimit`，
   // start.ts 里不再是 envNum 调用点），P1 少四个调用点是迁移的结果，不是扫描器腐化。
+  // 9 → 8（2026-11-14）：`PRTS_CLOCK_FACT_MIN_IMPORTANCE` 迁进 `resolveFactMinImportance`，
+  // 让 `/clock` 显示与时钟判定共用同一个阈值解析。
   // 所以门槛按实测基线定，另加固定锚点防「只扫到一两个就绿」。
-  assert.ok(CALL_SITES.length >= 9,
-    `envNum 调用点只扫到 ${CALL_SITES.length} 个（实测基线 9）。`
+  assert.ok(CALL_SITES.length >= 8,
+    `envNum 调用点只扫到 ${CALL_SITES.length} 个（实测基线 8）。`
     + '扫描器可能腐化或写法已变，需人工复核：grep -c "envNum(" src/runtime/start.ts')
   const scanned = new Set(P1_NAMES)
   for (const anchor of ['PRTS_CLOCK_INTERVAL_MS', 'PRTS_CONSOLIDATE_TIMEOUT_MS', 'PRTS_RERANK_TIMEOUT_MS']) {

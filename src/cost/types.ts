@@ -42,6 +42,18 @@ export interface PriceTable {
 export interface CostBucket {
   inputTokens: number
   outputTokens: number
+  /**
+   * prompt 缓存的两路 token（Anthropic 兼容口径：`input_tokens` 只算**未命中缓存**的
+   * 那部分，缓存写/读单独计）。
+   *
+   * 为什么必须单独留一列：本机 Strata 的 `/v1/messages` 实测返回
+   * `input_tokens: 1, cache_creation_input_tokens: 5682`（2026-11-14）——
+   * 只加 `inputTokens` 会让「199,410 输入 token」这种账看起来像模型只读了 1 个 token，
+   * 而实际上 5682 个 prompt token 在缓存列里。DSH 的 usage chunk 已经把这两路
+   * 映射成 `cacheReadTokens` / `cacheWriteTokens`，这里只是不丢。
+   */
+  cacheReadTokens: number
+  cacheWriteTokens: number
   usd: number
 }
 
