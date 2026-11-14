@@ -95,6 +95,8 @@
 
 ## C. 可自动化，尚未做
 
+- [ ] **`chat:serve` 缺 memory 接线（2026-11-14 清账时实测）**：`src/cli/chat-serve.ts` 给 `runChat` 的 deps 没传 `memory: app.memory`，导致远端所有者通道的 `/memory` `/forget` `/correct` `/intent` 一律报「未配置记忆库」；连带 `/accept` 里的 `recordOutcomeEmotion`（DESIGN-05/08：skill-outcome 与经验事实）在远端被跳过。本地 `chat-main.ts:97` 有传，所以只在 serve 出现。修法：补这一行 + 一条 owner-channel 回归；`chat-serve.ts` 是顶层脚本，调用点无法被现有测试覆盖，需抽 builder 或复用 terminal-pipe rig。
+
 - [x] **appcontainer 三档端到端 —— 全段已验（2026-11-09）**：**confine 层已有真机证据**——`mode: 'read-only'` 下 pwsh 写工作区被 OS 拒（`test\sandbox\live-wiring.test.ts` 新增 pwsh 用例；pwsh 7.6.9 实测：版本可读、workspace-write 能写、越界写与读密钥 denied）。
   新增 `test\runtime\sandbox-mode-live.test.ts`（live）：SM1 部署默认档位可 resolve 出（不是 undefined）；SM2 写 `sandbox/mode` 事件后 `sandboxModeFor` 立即跟上、**第二次切换覆盖第一次**；SM3 档位 per-session 不串。
   依据：`chat.ts:670` 的 append 与 DSH 官方写路径（`dsh-sandbox-policy/lib/index.js:40-42` 的 `setSandboxMode`）是同一行代码，`start.ts:193` 的 `resolveSandboxMode` 调 `ctx.sandboxPolicy.resolve`。
