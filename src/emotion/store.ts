@@ -271,6 +271,32 @@ export class EmotionStore {
     return row?.ts
   }
 
+  /**
+   * 时间窗内情绪效价的**峰值**（E，2026-11-14）。
+   *
+   * 与 `get()` 的区别是语义性的：`get()` 返回**已按半衰期衰减的当前余温**，
+   * 而事实巩固由空闲调度触发，等它跑起来时峰值早已衰减掉大半——生产实测
+   * importance 最高 0.542（反推采样时 valence ≈ 0.12），够不到 `lonelyFacts`
+   * 的 0.6 门槛，于是「情绪决定记忆重量」这条链路在效果上等于不存在。
+   * 实测降阈值也救不了：0.55 仍然 eligible=0（max=0.542）。
+   *
+   * 这里返回窗口内的事件峰值，代表「那件事发生时的情绪强度」——编码时打标签，
+   * 不是回忆时重算余温。窗口由调用方给（`start.ts` 传 6 小时）。
+   *
+   * 事实来源是链不是投影：重建、重启后判定不变（同 `lastEventAtMs` 的理由）。
+   * 没有事件返回 undefined，**不编 0**——0 是「平静」，不是「没有情绪」。
+   */
+  peakValenceSince(sinceMs: number): number | undefined {
+    const row = this.db.prepare(
+      `SELECT MAX(json_extract(payload_json, '$.valence')) AS peak
+         FROM emotion_events
+        WHERE kind = 'emotion.updated' AND ts >= ?
+          AND json_extract(payload_json, '$.valence') IS NOT NULL`,
+    ).get(sinceMs) as { peak: number | null } | undefined
+    const peak = row?.peak
+    return typeof peak === 'number' && Number.isFinite(peak) ? peak : undefined
+  }
+
   // ---------- 链与重建 ----------
 
   verifyChain(): ChainVerifyResult {

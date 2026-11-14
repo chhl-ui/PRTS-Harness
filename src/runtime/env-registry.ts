@@ -76,6 +76,12 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '单次 rerank 的超时预算；0 会让每次重排都立即超时。要关掉重排应不配 embedder，而不是把预算调成 0。',
   },
   {
+    name: 'PRTS_EMOTION_PEAK_WINDOW_MS',
+    source: 'envNum',
+    zero: 'invalid',
+    reason: '情绪峰值采样的回看窗口（E，2026-11-14）。0 会让窗口塌成空 → 峰值恒为 undefined → 静默退回「已衰减的瞬时余温」，而那正是实测中 importance 只到 0.542、够不到 0.6 门槛的那条死路；要关掉峰值语义就改代码，不要把窗口调成 0 让机制假装还在。',
+  },
+  {
     name: 'PRTS_CONSOLIDATE_TIMEOUT_MS',
     source: 'envNum',
     zero: 'invalid',

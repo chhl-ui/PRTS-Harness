@@ -1517,8 +1517,21 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     factsLimit: parseFactsLimit(process.env.PRTS_CONSOLIDATE_FACTS_MAX),
     // §G2 ② 第一处接线：写入时的情绪决定事实有多重。
     // 记忆库不 import 情感库（`emotion/store.ts:24` 的隔离约束），所以取值函数在这里接。
-    // `get()` 返回的是**已按半衰期衰减**的当前状态——情绪本来就会淡，这正是要的语义。
-    ...(emotion === undefined ? {} : { currentValence: () => emotion?.get()?.valence }),
+    // 取**窗口峰值**而不是瞬时余温（E，2026-11-14 实测）：`get()` 返回的是已按 3 小时
+    // 半衰期衰减的当前值，而事实巩固由空闲调度触发——等它跑起来，+0.5 的「欣慰」早已
+    // 衰减。生产 59 条事实最高 importance 0.542（反推采样时 valence ≈ 0.12），够不到
+    // `lonelyFacts` 的 0.6 门槛，于是「惦记」路径在生产上从未触发；降阈值也救不了
+    // （0.55 仍 eligible=0）。峰值代表「那件事发生时的情绪强度」，与「编码时打标签」
+    // 的语义一致；窗口内没有事件才回落到衰减值（旧行为）。
+    ...(emotion === undefined ? {} : {
+      currentValence: () => {
+        // 6 小时 = 情绪半衰期（3h）的两倍：覆盖「情绪事件 → 空闲巩固」的典型间隔。
+        const peak = emotion?.peakValenceSince(
+          Date.now() - envNum('PRTS_EMOTION_PEAK_WINDOW_MS', 6 * 3_600_000),
+        )
+        return peak ?? emotion?.get()?.valence
+      },
+    }),
   })
 
   // 巩固后端启动自检（2026-11-14 联调实测）：`PRTS_CONSOLIDATE_BACKEND` 留空时走默认
