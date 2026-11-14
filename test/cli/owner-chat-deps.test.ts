@@ -1,0 +1,78 @@
+/**
+ * `buildOwnerChatDeps` 的字段契约：入口与测试 rig 共用它，任何字段被静默丢掉
+ * 都会在这里红（`memory` 漏接曾只在真实 serve 上表现为「/intent 不可用」）。
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { buildOwnerChatDeps } from '../../src/cli/owner-chat-deps.ts'
+
+test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
+  const ctx = { tag: 'ctx' }
+  const ledger = { tag: 'ledger' }
+  const memory = { tag: 'memory' }
+  const clock = { tag: 'clock' }
+  const authority = { tag: 'authority' }
+  const approvalBridge = { tag: 'bridge' }
+  const draftTaskForSession = (sessionId: string) => ({ sessionId })
+  const events: unknown[] = []
+
+  async function* lines(): AsyncGenerator<string> { /* 本用例不消费 */ }
+  const term = {
+    pushHostOutput: (text: string) => events.push(['host', text]),
+    pushModelDelta: (text: string) => events.push(['delta', text]),
+    pushTurnEnd: (text: string) => events.push(['turn-end', text]),
+    requestApproval: async (info: unknown) => { events.push(['ask', info]); return true },
+  }
+
+  const deps = buildOwnerChatDeps({
+    app: {
+      ctx,
+      ledger,
+      memory,
+      clock,
+      dbPath: 'C:/data/core.sqlite',
+      authority,
+      approvalBridge,
+      draftTaskForSession,
+    } as never,
+    term: term as never,
+    lines: lines(),
+    sessionId: 's1',
+    workspace: 'C:/ws',
+    dataRoot: 'C:/data',
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    onSessionChange: (id) => events.push(['session', id]),
+  })
+
+  // 句柄：身份相等，而不是「形状差不多」。
+  assert.equal(deps.ctx, ctx)
+  assert.equal(deps.ledger, ledger)
+  assert.equal(deps.memory, memory)
+  assert.equal(deps.clock, clock)
+  assert.equal(deps.dbPath, 'C:/data/core.sqlite')
+  assert.equal(deps.authority, authority)
+  assert.equal(deps.approvalBridge, approvalBridge)
+  assert.equal(deps.draftTaskForSession, draftTaskForSession)
+  assert.equal(deps.cwd, 'C:/ws')
+  assert.equal(deps.dataRoot, 'C:/data')
+  assert.equal(deps.sessionId, 's1')
+  assert.deepEqual(deps.dispatch, { workspace: 'C:/ws', provider: 'deepseek-official', model: 'deepseek-chat' })
+
+  // 输出通道：模型文本与宿主回显分流，turn-end 不混进任一条。
+  deps.out('宿主回显')
+  deps.onAssistantDelta?.('模型增量')
+  deps.onTurnEnd?.({ sessionId: 's1', turn: 1, text: '整段', settled: true })
+  assert.deepEqual(events, [
+    ['host', '宿主回显'],
+    ['delta', '模型增量'],
+    ['turn-end', '整段'],
+  ])
+
+  // 审批与切会话回调都不能在 builder 里被吞掉。
+  const asked = { callId: 'call-1', tool: 'write', capabilities: ['fs.write:C:\\x'], reason: 'test' }
+  assert.equal(await deps.approvalChannel?.ask(asked), true)
+  assert.deepEqual(events.at(-1), ['ask', asked])
+  deps.onSessionChange?.('s2')
+  assert.deepEqual(events.at(-1), ['session', 's2'])
+})

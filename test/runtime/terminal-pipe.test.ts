@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startRuntime } from '../../src/runtime/start.ts'
 import { runChat, describeOpenTasks } from '../../src/cli/chat.ts'
+import { buildOwnerChatDeps } from '../../src/cli/owner-chat-deps.ts'
 import { createTerminalServer, attachToolFeed, serveBanner } from '../../src/runtime/terminal-server.ts'
 import { createOwnerQuery } from '../../src/runtime/owner-query.ts'
 import { ownerTermPipeName, pipeConnect, lineParser, encode, queryErrorPush } from '../../src/runtime/owner-protocol.ts'
@@ -63,13 +64,13 @@ async function rig(dataRoot: string, ws: string, script: ScriptedStep[]): Promis
   scriptedLlmPlugin(script).apply(app.ctx as Context)
   // 与 chat-serve 同构：处理器在 runtime 起来后绑定。当前会话可变（`/switch` `/new`），
   // 所以传取值函数而不是字符串。
-  const currentSessionId = 'pipe-test-session'
+  const currentSessionId = { value: 'pipe-test-session' }
   handleQuery = createOwnerQuery({
     ledger: app.ledger,
     memory: app.memory,
     sessionsRoot: join(dataRoot, 'dsh-home', 'sessions'),
     agents: app.ctx.get('agents') as QueryAgentRegistry | undefined,
-    currentSessionId: () => currentSessionId,
+    currentSessionId: () => currentSessionId.value,
     sandboxModeFor: app.sandboxModeFor,
   })
   // 与 chat-serve.ts 同构：工具活动推送经 attachToolFeed 上通道。
@@ -82,21 +83,17 @@ async function rig(dataRoot: string, ws: string, script: ScriptedStep[]): Promis
   const done = (async () => {
     const lines = await term.accept()
     if (lines === undefined) return { turns: 0, replies: [] as string[] }
-    return runChat({
-      ctx: app.ctx,
+    return runChat(buildOwnerChatDeps({
+      app,
+      term,
       lines,
-      out: (text) => term.pushHostOutput(text),
-      cwd: ws,
+      sessionId: currentSessionId.value,
+      workspace: ws,
       dataRoot,
-      sessionId: 'pipe-test-session',
-      ledger: app.ledger,
-      authority: app.authority,
-      approvalBridge: app.approvalBridge,
-      draftTaskForSession: app.draftTaskForSession,
-      onAssistantDelta: (text) => term.pushModelDelta(text),
-      approvalChannel: { ask: (info) => term.requestApproval(info) },
-      onTurnEnd: (info) => term.pushTurnEnd(info.text ?? ''),
-    })
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      onSessionChange: (id) => { currentSessionId.value = id },
+    }))
   })()
 
   return {
@@ -199,6 +196,25 @@ test('⑥ 宿主回显走 host 通道，且不产生新回合', { timeout: 18000
     await new Promise((res) => setTimeout(res, 300))
     const deltas = c.pushes.filter((p) => p.type === 'event' && p.kind === 'delta')
     assert.equal(deltas.length, 0, '/tasks 被当成了提示词发给模型（出现 delta）')
+  } finally {
+    c.end()
+    await r.close()
+    t.cleanup()
+  }
+})
+
+test('⑥b 宿主记忆命令在所有者通道可用：/intent list 不报未配置', { timeout: 180000 }, async () => {
+  const t = makeTmp('pipe-intent-')
+  const dataRoot = join(t.dir, 'data')
+  const ws = join(t.dir, 'ws')
+  const r = await rig(dataRoot, ws, [])
+  const c = await connect(r.pipeName)
+  try {
+    c.send({ type: 'prompt', text: '/intent list' })
+    const host = await c.waitFor((p) => p.type === 'event' && p.kind === 'host'
+      && (String(p.text).includes('意图') || String(p.text).includes('未配置记忆库'))) as { text: string }
+    assert.doesNotMatch(host.text, /未配置记忆库/, '所有者通道应把 memory 句柄接进 ChatDeps')
+    assert.match(host.text, /没有未触发的意图|意图/, '宿主应正常回显意图列表')
   } finally {
     c.end()
     await r.close()
@@ -570,5 +586,17 @@ test('⑫b 入口文本守卫：chat-serve.ts 经 console.error(serveBanner(pipe
   assert.ok(
     !source.includes('断开后服务退出'),
     'chat-serve.ts 里不应残留旧文案字面量',
+  )
+})
+
+test('⑫c 入口接线守卫：chat-serve.ts 的 runChat 走共享 builder（memory 不再漏接）', () => {
+  const source = readFileSync(
+    fileURLToPath(new URL('../../src/cli/chat-serve.ts', import.meta.url)),
+    'utf8',
+  )
+  assert.match(
+    source,
+    /runChat\(\s*buildOwnerChatDeps\(/,
+    'chat-serve.ts 的 runChat 应走 buildOwnerChatDeps，避免 deps 与测试/本地 REPL 分叉',
   )
 })

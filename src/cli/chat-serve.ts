@@ -25,6 +25,7 @@ import { join } from 'node:path'
 import { loadApiKey } from './secret.ts'
 import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
+import { buildOwnerChatDeps } from './owner-chat-deps.ts'
 import { OWNER_ENDPOINT_FILE, ownerTermPipeName, queryErrorPush } from '../runtime/owner-protocol.ts'
 import type { QueryRequest, QueryResultPush } from '../runtime/owner-protocol.ts'
 import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
@@ -123,36 +124,20 @@ try {
     const lines = await term.accept()
     if (lines === undefined) break
     term.pushHostOutput('prts — 已连接。输入消息开始对话；/exit 断开连接（服务端继续运行）。\n')
-    const result = await runChat({
-      ctx: app.ctx,
+    const result = await runChat(buildOwnerChatDeps({
+      app,
+      term,
       lines,
-      out: (text) => term.pushHostOutput(text),
-      cwd: workspace,
-      dataRoot,
       sessionId: serveSessionId,
-      ledger: app.ledger,
-      // §G2 时钟：与 chat-main 同一入口——远端客户端也要能看见时钟状态与手动 tick。
-      clock: app.clock,
-      // `/clock log` 读审计链要 core.sqlite 路径——与 chat-main 同一口径。
-      dbPath: app.dbPath,
-      authority: app.authority,
-      approvalBridge: app.approvalBridge,
-      draftTaskForSession: app.draftTaskForSession,
+      workspace,
+      dataRoot,
+      // Wave 3 分派器与 start.ts 的 createSubtaskTool 同一取法：跟随
+      // PRTS_LLM_MODEL，不硬编码官方模型名。
+      provider: 'deepseek-official',
+      model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
       // 只读查询的 boundTaskId 要跟着当前会话走。
       onSessionChange: (id) => { currentSessionId = id },
-      // Wave 3 分派器：/dispatch 用。worker 与主会话同一 provider/model（与
-      // start.ts 的 createSubtaskTool 取法一致），派生目录落在 workspace 下。
-      dispatch: {
-        workspace,
-        provider: 'deepseek-official',
-        // 与 start.ts 子任务同一取法：跟随 PRTS_LLM_MODEL，不硬编码官方模型名。
-        model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
-      },
-      // 模型文本：与 out 互斥（A1 在 chat.ts 里做的分流），不会同时走两条。
-      onAssistantDelta: (text) => term.pushModelDelta(text),
-      approvalChannel: { ask: (info) => term.requestApproval(info) },
-      onTurnEnd: (info) => term.pushTurnEnd(info.text ?? ''),
-    })
+    }))
     console.error(`prts chat:serve — 本代会话结束，共 ${result.turns} 轮；等待下一个客户端`)
     // `/exit` 或客户端断开都只结束本代：断开当前连接（幂等），回到 accept。
     term.endSession()
