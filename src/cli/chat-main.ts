@@ -14,6 +14,7 @@ import { loadApiKey } from './secret.ts'
 import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
 import { buildOwnerChatDeps } from './owner-chat-deps.ts'
+import { applyProfileEnv } from '../runtime/model-profile.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
 const workspace = process.env.PRTS_WORKSPACE
@@ -21,6 +22,14 @@ const configPath = process.env.PRTS_CONFIG
 if (!dataRoot || !workspace || !configPath) {
   console.error('prts chat: 需要 PRTS_DATA_ROOT / PRTS_WORKSPACE / PRTS_CONFIG 三个环境变量')
   process.exit(2)
+}
+
+// 模型后端 profile：与 chat:serve 同一取法。此前只有 serve 读它，而 `prts-chat.cmd`
+// 跑的是 `npm run chat`（本文件）——桌面/`/model` 切到 Strata 后，.cmd 仍打官方端点。
+// 没有 profile 文件时不接管，手动 env 仍然有效。
+const activeProfile = applyProfileEnv(dataRoot)
+if (activeProfile !== undefined) {
+  console.error(`prts chat — 模型：${activeProfile.label}（窗口 ${activeProfile.contextWindow}）`)
 }
 
 // 密钥来源按「被随手读到的门槛」排序：凭据管理器 → 环境变量（读到即清除）→ 文件。

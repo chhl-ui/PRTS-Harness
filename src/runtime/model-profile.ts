@@ -134,6 +134,29 @@ export function writeProfile(dataRoot: string, id: unknown, contextWindow?: numb
 }
 
 /**
+ * 把 profile 文件里的选择落进环境变量；**文件不存在时返回 `undefined`，不接管**。
+ *
+ * 两个入口（`chat-serve.ts` 与 `chat-main.ts`）必须共用这一处：此前只有 serve 读
+ * profile，而 `prts-chat.cmd` 跑的是 `npm run chat`（chat-main）——桌面/`/model`
+ * 切到 Strata 后，用 .cmd 启动仍是官方端点，切换看起来「没生效」。
+ *
+ * 语义与 `readProfileIfPresent` 配套：没有 profile 文件就不覆盖手动 env
+ * （调试时 `DEEPSEEK_BASE_URL=...` 仍有效）。
+ */
+export function applyProfileEnv(
+  dataRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ModelProfile | undefined {
+  const profile = readProfileIfPresent(dataRoot)
+  if (profile === undefined) return undefined
+  for (const [name, value] of Object.entries(profileEnv(profile))) {
+    if (value === undefined) delete env[name]
+    else env[name] = value
+  }
+  return profile
+}
+
+/**
  * 把预设翻译成环境变量变更。**返回值是纯数据**——调用方决定怎么应用，
  * 测试也就不需要动 `process.env`。
  *

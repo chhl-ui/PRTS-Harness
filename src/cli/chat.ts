@@ -948,14 +948,14 @@ async function runSandbox(
 }
 
 /**
- * `/model [预设名]`：查看 / 切换模型后端预设（owner 通道；重启 serve 后生效）。
+ * `/model [预设名]`：查看 / 切换模型后端预设（owner 通道；重启当前入口后生效）。
  *
  * 为什么必须重启而不是热切：`dsh-llm-deepseek-api-key` 把 provider id 硬编码为
  * `deepseek-official`（`lib/index.js:47`），同一进程注册两个会互相覆盖；上下文窗口
  * 也在启动期求值（`config/prts.yml:20` + `start.ts:1027`，`agentOptions` 里没有该字段）。
  *
- * 所以这里只写 `<dataRoot>/model-profile.json`，由 `chat-serve` 下次启动时读
- * （`readProfileIfPresent`）并落进环境变量。**换后端连带换 256K/1M 的装配预算**，
+ * 所以这里只写 `<dataRoot>/model-profile.json`，由两个入口（`chat-serve` / `chat-main`）
+ * 下次启动时经 `applyProfileEnv` 落进环境变量。**换后端连带换 256K/1M 的装配预算**，
  * 这正是这个按钮存在的理由——不重启就没有真正切过去。
  */
 async function runModel(deps: ChatDeps, arg: string): Promise<void> {
@@ -965,14 +965,14 @@ async function runModel(deps: ChatDeps, arg: string): Promise<void> {
     for (const p of listProfiles()) {
       deps.out(`[prts]   ${p.id === current.id ? '*' : ' '} ${p.id} — ${p.label}\n`)
     }
-    deps.out('[prts] 用法：/model <预设名>；切换后需重启 serve 才生效（窗口在启动期定）\n')
+    deps.out('[prts] 用法：/model <预设名>；切换后需重启当前入口才生效（窗口在启动期定）\n')
     deps.onIdle?.()
     return
   }
   try {
     const next = writeProfile(deps.dataRoot, arg)
     deps.out(`[prts] 已切换模型预设：${next.label}（窗口 ${next.contextWindow}）\n`)
-    deps.out('[prts] 需要重启 serve 才生效——provider 与上下文窗口都是启动期定的。\n')
+    deps.out('[prts] 需要重启当前入口（chat:serve 或 prts chat）才生效——provider 与上下文窗口都是启动期定的。\n')
   } catch (error) {
     deps.out(`[prts] ${error instanceof Error ? error.message : String(error)}\n`)
     deps.out('[prts] 用法：/model <预设名>\n')
@@ -1608,7 +1608,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runSkill(deps, line.slice('/skill'.length).trim())
         continue
       }
-      // ---- 模型后端预设（owner 通道；重启 serve 后生效）----
+      // ---- 模型后端预设（owner 通道；重启当前入口后生效）----
       if (line === '/model' || line.startsWith('/model ')) {
         await runModel(deps, line.slice('/model'.length).trim())
         continue
