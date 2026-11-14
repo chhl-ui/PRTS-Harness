@@ -16,7 +16,7 @@ import { scriptedLlmPlugin } from '../support/scripted-llm.ts'
 import { runTurn } from '../support/drive.ts'
 import { deriveAppContainerSid } from '../../src/sandbox/appcontainer.ts'
 import {
-  ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContainer, readAcl,
+  aclChildEnv, ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContainer, readAcl,
   type AclOutcome,
 } from '../../src/sandbox/workspace-acl.ts'
 import { appContainerProfileName } from '../../src/sandbox/provider.ts'
@@ -284,6 +284,47 @@ test('T9 .git 为 gitfile：两后端保护读回满足 + 内容不可改', { ti
       await out.app.dispose()
     })
     assert.equal(readFileSync(join(ws, '.git'), 'utf8'), before, `${backend}：gitfile 内容不应被改`)
+  }
+})
+
+/**
+ * T11/T12 钉的是 2026-11-14 的假红根因：从 pwsh 7 启动 PRTS（或 npm test）时，
+ * 子进程继承 `PSModulePath`，Windows PowerShell 5.1 的 `Get-Acl` 会命中 PS7 的
+ * `Microsoft.PowerShell.Security` 并加载失败，读回退化成 `{"protected":null,"rules":[]}`。
+ * 先红后绿：修复前 T11 缺导出、T12 抛「读回 JSON 解析失败」。
+ */
+test('T11 子进程环境剥掉 PSModulePath，其余变量保留', () => {
+  const prev = process.env.PSModulePath
+  process.env.PSModulePath = 'C:\\Program Files\\PowerShell\\7\\Modules'
+  process.env.PRTS_ACL_KEEP = 'keep'
+  try {
+    const env = aclChildEnv({ PRTS_ACL_EXTRA: 'x' })
+    assert.equal(env.PSModulePath, undefined, 'PSModulePath 必须被剥掉')
+    assert.equal(env.PRTS_ACL_KEEP, 'keep', '其他环境变量不应被顺手丢掉')
+    assert.equal(env.PRTS_ACL_EXTRA, 'x', '调用方传入的变量要保留')
+    // 显式传回也不行：否则「剥掉」变成可绕过的约定。
+    assert.equal(aclChildEnv({ PSModulePath: 'C:\\x' }).PSModulePath, undefined)
+  } finally {
+    delete process.env.PRTS_ACL_KEEP
+    if (prev === undefined) delete process.env.PSModulePath
+    else process.env.PSModulePath = prev
+  }
+})
+
+test('T12 继承 PS7 的 PSModulePath 时真实读回仍成功', async (t) => {
+  // 只在装了 pwsh 7 的机器上可复现；没有它时这条用 skip 明说，不静默通过。
+  const ps7 = 'C:\\Program Files\\PowerShell\\7\\Modules'
+  if (!existsSync(ps7)) { t.skip('本机无 pwsh 7 模块目录，跳过'); return }
+  const ws = newWs('psmp', false)
+  const prev = process.env.PSModulePath
+  process.env.PSModulePath = ps7
+  try {
+    const snap = await readAcl(ws)
+    assert.equal(snap.protected, false)
+    assert.ok(snap.rules.length > 0, `应读到继承 ACE，实得 ${JSON.stringify(snap.rules)}`)
+  } finally {
+    if (prev === undefined) delete process.env.PSModulePath
+    else process.env.PSModulePath = prev
   }
 })
 

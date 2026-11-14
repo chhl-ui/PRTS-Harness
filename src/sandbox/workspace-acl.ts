@@ -33,8 +33,29 @@ export interface AclOpts {
 }
 
 const realExec: AclExec = async (argv, env) => {
-  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 60000, env: { ...process.env, ...env } })
+  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 60000, env: aclChildEnv(env) })
   return { code: r.status ?? 1, out: (r.stdout ?? '') + (r.stderr ?? '') }
+}
+
+/**
+ * 子进程环境：**剥掉 `PSModulePath`**。
+ *
+ * 为什么必须剥：`Get-Acl` 的命令查找会按 `PSModulePath` 找
+ * `Microsoft.PowerShell.Security`。从 pwsh 7 启动 PRTS（或从 DSH 的 pwsh 跑
+ * `npm test`）时，子进程继承到 `C:\Program Files\PowerShell\7\Modules`，而
+ * Windows PowerShell 5.1 命中 7 的模块版本后加载失败：
+ * `Get-Acl : … command was found in the module 'Microsoft.PowerShell.Security',
+ *  but the module could not be loaded`，脚本仍以 0 退出、输出
+ * `{"protected":null,"rules":[]}`——读回看起来「成功」，实际是空壳。
+ * 删掉后 5.1 用自身 `$PSHOME` 的模块，读回正常（2026-11-14 用 `node -e` 直
+ * spawn 复现；pwsh 的 `&` 调用不复现，所以探针必须走 node 的 spawnSync 这条真实路径）。
+ *
+ * 合并之后再删：调用方（含未来新增参数）不能把污染带回来。
+ */
+export function aclChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
+  delete env.PSModulePath
+  return env
 }
 const exec = (o?: AclOpts): AclExec => o?.exec ?? realExec
 const plat = (o?: AclOpts) => o?.platform ?? process.platform
