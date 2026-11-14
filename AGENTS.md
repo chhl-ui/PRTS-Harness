@@ -141,7 +141,13 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **会话绑定的唯一入口是 owner 通道**：`/task <目标>`（开即绑），或 `/task-approve` 批准模型 draft 时的 `bindSession → activate`。顺序不能反：`bindSession` 允许 draft，失败时任务停在 draft、无半途副作用；反序会在 bind 失败时留下「已 active 但无人推进」，而 `activate` 要求 draft、无法回退。
 - **归属校验在工具层**：`ledger.perm` 只判 `actor.kind`，不判「这个任务是不是你的」（`ledger.ts:303-312`）。`taskIdOf()` 要求显式 `taskId` 必须等于 `taskForSession(sessionId)`，否则拒——没有这一步，模型拿到任意 taskId 就能改写别人的任务。
 - **`/accept` 不要求证据：这是取舍，不是缺陷**：`claimDone → verifying` 不校验证据（`fold.ts:104-108`），`ownerAccept` 只查 phase，所以零证据的任务也能被验收。门在博士，账本只负责让人知情——`/accept` 会打印步骤/证据摘要，零证据时额外提示「无证据支撑」。**不要把它"修"成硬门槛**：那会把「帮我查个资料」这类没有文件产物的任务判成永远无法完成。验收用例负向⑦同时钉住两侧：零证据 accept 必须成功，且必须打出提示。
-- **`chargeUsage` 未接线（D5 未完成）**：`ledger.chargeUsage` 存在且至今无人调用。接线点应是回合结束事件里的 usage，但**事件名与载荷形状本轮未实测**，不凭记忆写死。后续接线前先写探针打印回合结束事件的实际载荷，再落代码——猜错事件名会得到一条永远不触发的死代码，而它不会以任何方式报错。
+- **`chargeUsage` 已接线（D5，2026-11-14）**：`start.ts` 在**回合边界**（`agent/turn-stopping`）把本回合用量写进绑定任务：
+  `rounds` +1（一次回合，不是一次模型调用——工具循环一回合可能多次调模型）、
+  `ms` = `agent/inbox/claimed` → turn-stopping 的墙钟、
+  `costUsd` = 该回合每个 `agent/assistant-stream` usage chunk 经 `priceOf` 折算后累加（单价未配时为 0，与 cost.sqlite 同口径）。
+  只为 `ledger.taskForSession(sessionId)` 有绑定的会话计费（时钟 `prts-clock-*` 与子任务会话不绑定）；写失败只打日志，不改回合结果。
+  回归 `test/runtime/task-usage-charging.test.ts`：U1 rounds/ms/costUsd、U2 未绑定不计、U3 `maxRounds=0` → blocked（by=system）。
+  **仍未做**：consolidation 侧费用（`cost.record` 只记 `kind:'model'`）；`PRTS_PRICE_*` 未配时 usd 恒 0。
 
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
@@ -283,6 +289,8 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   `src/runtime`、`src/sandbox` 两棵树（R4 测试 spec 一直含 runtime；U3 是安全敏感面，缺失属陈旧）。
 - 预算：`blocked_json` 记 `by`（owner/model/system）；model 只能 unblock 自己造成的阻塞，
   且 `resume`/`unblock` 时 usage 已超 budget 抛 `BUDGET_EXCEEDED`（判定走 `fold.ts` 的 `usageExceeded`）。
+  用量由运行时在**回合边界** `chargeUsage` 写入（D5，2026-11-14，见「账本工具集」一节）——
+  usage 不再恒 0，超出即转 `blocked`（by=system）。
 
 ## K6（运行时集成 2a）：真实组合与运行时入口
 
