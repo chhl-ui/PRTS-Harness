@@ -528,6 +528,25 @@
   - **文档**：README 补 4 条命令、`/tasks` 加 `--all` 与「默认只列未结」、`/skill` 理由改必填。
   - 验证：`test/cli/*` 118 pass / 0 fail；`tsc -p .` exit=0。
 
+- [x] **记忆/学习/情感三链路联调（2026-11-14，Strata 262144）**
+  Strata 拉起（沿用 `install\run-iq3_xxs.bat` 的参数，去掉 `--open`）后一次完整联调：
+  - **记忆**：首轮 `mem_turns` 292→296 但 `mem_facts` 零增量。查水位线：
+    `cursor_turn_rowid=296`（规则巩固跟上）、`fact_cursor_turn_rowid=256`（事实抽取停住）。
+    根因：`PRTS_CONSOLIDATE_BACKEND` 在运行环境里是**空的** → 走默认 Ollama 后端探活
+    `127.0.0.1:11434`（没起）→ 事实抽取被静默跳过。显式设 `openai` + `PRTS_CONSOLIDATE_BASE`
+    指向 8080 后：`mem_facts` 45→58、`fact_cursor` 256→298；重启后召回「索尼 A7C2 配腾龙
+    35-150，咖啡美式不加糖」逐条命中。
+  - **情感**：`emotion_events` 40→49，四类生产者齐：`turn-end`「顺利」、
+    `memory-recall`「想起」（M→E）、`skill-outcome`「欣慰」0.5（L→E）、`owner-feedback`「被认可」。
+  - **学习**：修复 `2ba76aa` 后实测——同类任务（`task-a6a2a635`，68 步）执行期间
+    `skill.offered` **带 taskId**（修复前 0 条）；`/skill show sk-6eada982` 归因
+    「成功 1 · 失败 0」；验收后写 `skill-outcome`「欣慰」而非无技能时的 `owner-feedback`。
+    DESIGN-04/05 两条耦合边在真实任务上成立。
+  - **顺带修文档**：`/task-bind` 补「verifying 不接回」（`ledger.ts:474` 只放行
+    draft/active/paused/blocked）；`/skill` 补五个动作的相位前提与「`rejected` 是终态」。
+  - **环境事实（新）**：默认 `node --test` 在本沙箱报 `spawn EPERM`，加
+    `--experimental-test-isolation=none` 才能跑（PRTS 在任务里自己撞到并绕开）。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

@@ -96,11 +96,11 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/forget <id,...> [--yes]` · `/forget-session <sessionId,...> [--yes]` · `/correct <factId> <新内容>` | 记忆删除与纠正 |
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
 | `/persona [预设名]` | 人格预设；切换后需重启 `prts chat`（人格在启动时装配） |
-| `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出 |
+| `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
 | `/model <预设名>` | 模型后端；切换后需重启 `chat:serve`（窗口在启动期定） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
 | `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话 |
-| `/task-bind <taskId>` | 把已有未结任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft） |
+| `/task-bind <taskId>` | 把**未结且未完成**的任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft）。`verifying`（已声明完成待裁决）**不接回**——用 `/accept` 或 `/reject` 处理（`ledger.ts:474` 只放行 draft/active/paused/blocked） |
 | `/step-retry <taskId> <stepNo>` | 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有 owner 能重试，模型侧会被拒） |
 | `/step-end <taskId> <stepNo> <succeeded\|failed>` | 结束一个已 started 的步骤（与 `/step-retry` 配套收口） |
 | `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次 |
