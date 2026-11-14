@@ -82,7 +82,7 @@ test('PB1 启动装配 = 当时 active 的预设（priestess），不含另一�
   }
 })
 
-test('PB2 运行中切换预设不热更新：同一 runtime 的装配逐字节不变', async () => {
+test('PB2 运行中切换预设即热更新：同一 runtime 的装配在下一回合跟着变', async () => {
   const tmp = makeTmp('prts-persona-boundary-')
   const dataRoot = join(tmp.dir, 'data')
   const ws = join(tmp.dir, 'ws')
@@ -99,8 +99,13 @@ test('PB2 运行中切换预设不热更新：同一 runtime 的装配逐字节�
     switchActive(dataRoot, 'prts')
 
     const after = await assembleText(app)
-    assert.equal(after, before, '运行中切换不得改变当前进程的装配（启动快照）')
-    assert.ok(!after.includes(PRTS_STYLE), '新预设的 style 不该在旧进程里生效')
+    // 2026-11-14（G）：人格从「config 字符串 + 启动快照」改成运行时注册的
+    // `text` 函数 section（`src/runtime/persona-section.ts`），DSH 每次装配都重算，
+    // 而 `renderPrefix()` 直查库——所以这里必须变。这条断言就是热更新的端到端证据：
+    // 同一个 runtime 进程不动，装配内容跟上了另一个连接写的新预设。
+    assert.notEqual(after, before, '运行中切换必须改变当前进程的装配（不再是启动快照）')
+    assert.ok(after.includes(PRTS_STYLE), '新预设的 style 必须在旧进程里生效')
+    assert.ok(!after.includes(PRIESTESS_CORE), '旧预设的内容必须从装配里消失')
   } finally {
     await app.dispose()
     tmp.cleanup()

@@ -69,6 +69,7 @@ import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
 import { PythonReranker } from '../memory/rerank.ts'
 import { attachSpill, resolveSpillRoot } from '../spill/wiring.ts'
+import { attachPersonaSection } from './persona-section.ts'
 
 export interface StartRuntimeOptions {
   configPath: string
@@ -346,18 +347,26 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   }
 
   const bootPatches = [...(o.patches ?? [])]
+  // 人格前缀**不再经 config 下发**（2026-11-14，G）：config 只收字符串，而 DSH 在
+  // `dsh-system-prompt/lib/index.js:236` 的构造函数里把它固化成 section，于是
+  // `/persona` 切换必须重启才生效。改法见 `persona-section.ts`：运行时注册一个
+  // `text` 为函数的 section，DSH 每次装配 system prompt 都会重算
+  // （`lib/index.js:386`），而 `PersonaStore.renderPrefix()` 进程内不缓存
+  // （`persona/store.ts:203`）——两条合起来，切换在下一回合就生效。
+  // 这里只保留「有人格时抑制 DSH 的 harness identity」这个语义。
+  let backendLine = ''
   if (personaPrefix !== '') {
     // 后端标识（2026-11-12）：模型从内部看不到自己的 provider——实测它只能
     // 枚举机器上跑着的服务去猜。把 profileEnv 注入的两个 env 拼成一行事实，
     // 「你跑在哪个模型上」才有可答的锚点。
     const llmModel = process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'
     const llmBase = process.env.DEEPSEEK_BASE_URL ?? ''
-    const backendLine = llmBase === ''
+    backendLine = llmBase === ''
       ? `\n运行时事实：你的推理后端是 DeepSeek 官方 API（模型 ${llmModel}）。`
       : `\n运行时事实：你的推理后端是本地模型服务 ${llmBase}（模型 ${llmModel}），不是 DeepSeek 官方 API。`
     bootPatches.push({
       id: 'system-prompt',
-      config: { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: personaPrefix + backendLine },
+      config: { includeHarnessIdentity: false, includeRuntimeContext: false },
     })
   }
   if (backend === 'appcontainer') bootPatches.push({ id: 'sandbox', disabled: true })
@@ -1746,6 +1755,16 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       emotionSignals.onTurnStopping({ turn: typeof p.turn === 'number' ? p.turn : -1 })
     })
   if (ctx.get('loader') !== undefined) appReady.commit()
+  // 人格 section 必须在 config-tree 挂载**之后**注册：prepare 回调早于挂载（见上面
+  // AppContainer 那段注释），那时 `systemPrompt` 还不存在；走到这里 loader 已就绪。
+  // 放在 `commit()` 之后、`return` 之前，保证第一回合之前装好。
+  if (persona !== undefined) {
+    const attached = attachPersonaSection(ctx as never, () => persona!.renderPrefix(), backendLine)
+    if (!attached) {
+      // 大声失败：静默的后果是「人格从系统提示里消失，但看起来像今天没配」。
+      console.error('[prts] systemPrompt service 不可用——人格 section 未注册，/persona 切换不会影响系统提示')
+    }
+  }
   return {
     ctx,
     ledger,

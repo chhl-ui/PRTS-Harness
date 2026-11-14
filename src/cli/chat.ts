@@ -1235,10 +1235,12 @@ async function runCost(deps: ChatDeps): Promise<void> {
  * 但 chat 侧此前零入口——「每次启动都是普瑞赛斯，想换回 prts 却没有现成的入口」
  * 就是这么来的，而 V1-03 盲评的前置正是「先切回 prts 预设」。
  *
- * 生效边界必须说清：`renderPrefix()` 只在 `start.ts:292` 启动时调一次，装配进
- * DSH 的 `personaPrefix` section（`dsh-system-prompt/lib/index.js:236` 在构造时读入），
- * 所以运行中切换**不改变当前会话的 system prompt**，必须重启 `prts chat`。
- * 输出里明写这一点，否则用户会以为切坏了。
+ * 生效边界（2026-11-14 起已改）：人格**不再是**启动时固化的字符串。
+ * `start.ts` 改为在运行时注册一个 `text` 为函数的 section
+ * （`src/runtime/persona-section.ts`），DSH 每次装配 system prompt 都会重算
+ * （`dsh-system-prompt/lib/index.js:386`），而 `PersonaStore.renderPrefix()`
+ * 进程内不缓存读（`persona/store.ts:203`）——所以这里切换后，**下一回合**就生效，
+ * 不需要重启。旧行为（config 下发 `personaPrefix` + 重启才生效）已删除。
  */
 async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
   const dbPath = process.env.PRTS_PERSONA_DB ?? join(deps.dataRoot, 'persona.sqlite')
@@ -1248,7 +1250,7 @@ async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
     const current = store.activePreset()
     if (arg === '') {
       deps.out(`[prts] 当前人格预设：${current ?? '（无，沿用 config 的 personaPrefix）'}\n`)
-      deps.out('[prts] 用法：/persona <预设名>；切换后需重启 prts chat 才生效\n')
+      deps.out('[prts] 用法：/persona <预设名>；切换后下一回合生效（无需重启）\n')
       return
     }
     if (arg === current) {
@@ -1257,7 +1259,7 @@ async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
     }
     const now = store.switchTo({ kind: 'owner' }, arg)
     deps.out(`[prts] 已切到 ${now}（原：${current ?? '无'}）\n`)
-    deps.out('[prts] 人格在启动时装配，**重启 prts chat 后生效**\n')
+    deps.out('[prts] 人格已切换，**下一回合生效**（无需重启）\n')
   } catch (error) {
     deps.out(`[prts] 人格切换失败：${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
