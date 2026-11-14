@@ -135,7 +135,8 @@
      `free="14.4 GiB"` 之后把 25/25 层放上卡（`C:\local-llm\ollama-serve.log:230,691`）——WDDM 下它看不到 Strata 已占的约 15 GiB。
      运行时与 `prts memory embed` 共用这条默认。回归 OE1—OE4。
   **仍未做**：profile 的 `maxContextWindow`/`workingContextWindow` 拆分、冷启动 120k 一次性预填、
-  桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、0x116 的 WinDbg 根因。
+  桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰；**实测仍写 256K**：`renderer/index.html:98` 的 `/model strata` 按钮，
+  与 128K 工作窗口不一致，等 UI 工作线解冻再改）、0x116 的 WinDbg 根因。
   **页面文件（2026-11-14 晚，已解决）**：先试「自动管理」（17:15 重启后复测仍是 3968 MB / 65.5 GiB——按需增长、不预分配）；
   17:25 改为**自定义 32768 / 65536 MB** 并二次重启，实测 `AllocatedBaseSize = 32768 MB`、**commit 上限 93.6 GiB / 空闲 85.1 GiB**、
   C 盘空闲 146.2 GB。Strata 长跑的 commit 前提已满足。
