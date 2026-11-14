@@ -201,6 +201,18 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   （`start.ts` 与 `/clock` 共用，避免显示与判定分叉）。回归：`test/memory/lonely-facts.test.ts` L7/L8、
   `test/cli/clock-fact-stats.test.ts` CLK21—CLK24。
 
+### 上下文压缩预算：与 dsh-compaction-basic 同源（2026-11-14）
+
+- **两套预算模型曾同时存在**：`start.ts` 的压缩决策层此前用装配层的 `DEFAULT_OUTPUT_RESERVE`（8192）+ `DEFAULT_SAFETY_MARGIN`（2048），而真正执行压缩的 `dsh-compaction-basic` 用 `reservedCompletionTokens`（= `config/prts.yml` 的 `maxTokens` 16384）+ `headroomTokens`（默认 65536）。
+  - **1M 窗口下两者恰好一致**（都是 `min(0.8×窗口, …)` = 800k），所以生产从未暴露；
+  - 131072 档：PRTS 阈值 104,857 vs DSH 49,152（**2.1 倍**）；262144 档差 16%。
+- **后果不是日志难看，是功能死连接**：策略永不判 `compact`，而压缩后记忆回填开关只在判 compact 时置位 → `includeOwnSession` 永不打开 → 早期同会话 turn 在压缩后仍被 `memory-inject` 丢弃（`memory-inject.ts` 的 `h.sessionId !== sessionId || includeOwnSession` 过滤）。两轮验收日志里 `压缩决策` 各只有一行 `undetermined`，此后全是静默 skip。
+- **修法（已落地）**：`src/runtime/compaction-budget.ts` 是唯一预算源（`maxTokens` 16384、`headroomTokens` 65536，与 DSH 同源；`PRTS_COMPACT_MAX_TOKENS` / `PRTS_COMPACT_HEADROOM_TOKENS` 可覆盖，非法值回落并报出）；`start.ts` 用它算策略参数。**改这里的两条纪律**：
+  1. 改 `maxTokens` 必须同步 `config/prts.yml`——`test/runtime/compaction-budget.test.ts` CB1 用源文件守卫双向钉住（config 的 maxTokens、DSH 的 headroom 默认值）；
+  2. 动 headroom 前先看压力预算占比：`compactionBudgetWarning` 在压力预算 < 窗口一半时告警，131072 档实测只有 37.5%，压缩每 1–2 轮一次，API 前缀缓存命中率从 77% 掉到 9%。
+- **观测不再全静默**：`record` 按会话记住上一次决策，只在**变化时**打印（`skip` 的首次出现与「skip → compact」都会留痕）。`compactPressure` 已由全局布尔改为按会话 `Set`，`includeOwnSession(sessionId)` 按会话生效——否则任一会话压过之后，时钟离屏会话与子任务会话也会被顺带放开。
+- **口径提醒**：`attachCompactionPolicy` 仍是**只观测不动作**，真正压缩由 DSH 执行。所以 `V1-08` 验的是 DSH 的压缩与摘要保真，不是 PRTS 的策略；要验后者得先把策略接成实际决策。核验全文：`docs/context-compaction-audit-2026-11-14.md`。
+
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
 三件是同一处设计的三面：自动记账钩子（`tools\execute` → `beginStep`）与模型侧任务工具写的是同一张 `task_steps`，发号与记账必须各自只有一个决定点。
