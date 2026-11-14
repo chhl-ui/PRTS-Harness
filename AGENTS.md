@@ -74,6 +74,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   - `DWORD_PTR`（UpdateProcThreadAttribute 的 attr 参数）是 64 位，传 Number 会被 koffi 拒，必须 `BigInt`；`lpReturnSize` 可传 `NULL`。
   - `CreateProcessW` 的 `lpCommandLine` 必须可写缓冲区（UTF-16LE `Buffer`），传 `string` 会落到只读内存。
   - 模块加载时自检 `STARTUPINFOEX=112 / STARTUPINFO=104 / SECURITY_CAPABILITIES=24`，对不上直接抛。`cb` 错了会得到 `87 (ERROR_INVALID_PARAMETER)`，**87 是参数错误不是权限错误**——权限类是 `5` / `740`。
+  - **起 `powershell.exe`（5.1）必须剥掉 `PSModulePath`**（2026-11-14 实测）：从 pwsh 7 启动时子进程继承 `…\PowerShell\7\Modules`，5.1 的 `Get-Acl` 命中 PS7 的 `Microsoft.PowerShell.Security` 后加载失败（`CouldNotAutoloadMatchingModule`），脚本**仍以 0 退出**、输出 `{"protected":null,"rules":[]}`——读回看着成功、实际空壳，表现为 ACL 检查假失败 / 有 `.git` 的工作区启动被拒。`workspace-acl.ts` 的 `realExec` 统一走导出的 `aclChildEnv()`（合并后再 `delete PSModulePath`）；新增任何 spawn `powershell.exe` 的路径都要复用。**复现必须用 node 的 `spawnSync`**，从 pwsh 里用 `&` 直调不复现。回归：`test/sandbox/workspace-acl.test.ts` T11/T12。
   - 任何 Win32 失败都抛，不降级成不受限运行。
 - **第一版边界（写死的，不要当成 bug 去"修"）**：
   - **stdio 合并捕获**：stdout 与 stderr 走**同一个**管道。分开读两个管道时，若子进程写满其中一个（64KB）而父进程正在读另一个，写端阻塞、读端等 EOF——双死锁。合并后单一读端，读到 EOF 即结束。`wait()` 返回 `{ exitCode, output }`，`output` 是两者合并的文本。**不要为了「区分 stderr」改成两个管道**，除非同时实现异步并发读。
@@ -118,6 +119,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 ### 所有者通道（P2）：管道、双通道输出、断开语义、E10
 
+- **`ChatDeps` 只在 `src/cli/owner-chat-deps.ts` 组装一次**（2026-11-14 收口）：本地 `chat-main.ts` 与远端 `chat-serve.ts` 都调 `buildOwnerChatDeps`。传 `term` = 远端形态（模型增量 `onAssistantDelta`、审批 `approvalChannel`、回合结束 `onTurnEnd` 接管道）；不传 = 本地 REPL（增量由 chat.ts 落到 `out`，审批保留本地 `[y/N]` 交互——**别给本地塞假通道**，那会把交互审批挤掉）。`out` 与 `onIdle` 显式传入，本地不传 `sessionId`（每次启动新会话）。漏接 `memory` 在远端表现为「未配置记忆库」且 `/accept` 的经验事实被静默跳过；回归 `test/cli/owner-chat-deps.test.ts`（两种形态）+ `terminal-pipe.test.ts` ⑥b / ⑫c（⑫c 同时检查两个入口）。
 - **端点**：随机管道名 `\\.\pipe\prts-term-<32 hex>`，服务端**先 listen 成功**再把名字**原子**发布到 `<数据根>/terminal.endpoint`（写 `.tmp` → rename）；退出顺序相反。反过来会有「文件已存在但还没人听」的窗口，固定名实现里更会变成抢注窗口。随机名只消除发布瞬间的抢注，**不是安全边界**——endpoint 在数据根下，而沙箱可读数据根（H3 实测），读到名字就能连。
 - **安全边界只有 E10 那一道**：Low 完整性进程发起命名管道连接一律 `EPERM`。实测比「禁止向上写」更强：**Low 连 Low 也不行**（`.scratch/probe-pipe-il.test.ts` 臂 C 失败），所以凡涉及「Low 进程连管道」的推断不要写成「向上写被拦」。防线来自 Windows 完整性控制的默认行为，PRTS 没有给管道加安全描述符。
 - **E10 的验收判据是 `npm run verify:e10` 的 exit 0**，不是 `npm test` 全绿。四臂缺一不可：A 普通连得上（基线）、B 沙箱被挡且 `EPERM`、B' 沙箱连不存在管道得到 `ENOENT`（证明 errno 可区分）、C' 普通进程能连沙箱创建的管道（对照臂，证明失败归因于发起方 IL 而非环境残缺）。环境不具备时脚本 exit 2——**2 不是通过**。

@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（§B 盲评暂缓；§C serve memory 接线已修；§L 四条 env 的 0 语义落地）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；§C 余项继续挂账）
 
 ## 0. 初版范围变更
 
@@ -96,6 +96,24 @@
 ## C. 可自动化，尚未做
 
 - [x] **`chat:serve` 缺 memory 接线 —— 2026-11-14 已修**：`src/cli/chat-serve.ts` 原来给 `runChat` 的 deps 没传 `memory: app.memory`，导致远端所有者通道的 `/memory` `/forget` `/correct` `/intent` 一律报「未配置记忆库」；连带 `/accept` 里的 `recordOutcomeEmotion`（DESIGN-05/08：skill-outcome 与经验事实）在远端被跳过。本地 `chat-main.ts:97` 有传，所以只在 serve 出现。**修法**：新增 `src/cli/owner-chat-deps.ts` 的 `buildOwnerChatDeps`，`chat-serve.ts` 与 `terminal-pipe.test.ts` 的 rig 共用同一组装点，`memory` 只在这里接一次。回归：`test/cli/owner-chat-deps.test.ts`（字段契约）、`terminal-pipe.test.ts` ⑥b（`/intent list` 不报未配置）与 ⑫c（入口必须走 builder）。全量 **1221 pass / 0 fail**（2026-11-14，干净 PSModulePath），`tsc -p .` exit 0；真实 `chat:serve` 冒烟：`/intent list` → 「没有未触发的意图」、`/memory 咖啡` → 「无命中」。
+  **补记（同日 session O）**：上一句「干净 PSModulePath」的前提已不存在——该污染本身已被修掉（见下一条），现在继承 pwsh 7 的 `PSModulePath` 跑全量也全绿。
+
+- [x] **`PSModulePath` 污染：workspace-acl 读 ACL 假失败 —— 2026-11-14 已修**：从 pwsh 7 启动 PRTS（或从 DSH 的 pwsh 跑 `npm test`）时，子进程继承 `PSModulePath`；`src/sandbox/workspace-acl.ts` 里 `powershell.exe`（5.1）的 `Get-Acl` 会先命中 PS7 的 `Microsoft.PowerShell.Security` 并加载失败（`CouldNotAutoloadMatchingModule`），脚本**仍以 0 退出**、输出 `{"protected":null,"rules":[]}`——读回看着成功、实际是空壳。表现为约 8 条 workspace-acl 假红，以及「工作区含 `.git` 且从 pwsh 7 直接启动」时启动被拒（`C:\prts-workspace` 无 `.git` 未触发，故生产未暴露）。**修法**：`realExec` 改走导出的 `aclChildEnv()`——合并 env 之后 `delete PSModulePath`，让 5.1 用自身 `$PSHOME` 的模块。**复现口径**：必须用 node 的 `spawnSync` 直 spawn `powershell.exe`；从 pwsh 里用 `&` 调用**不复现**（2026-11-14 实测，别据此判「没问题」）。回归：`test/sandbox/workspace-acl.test.ts` T11（剥变量、且显式传回也剥）/ T12（污染 env 下真实读回，先红后绿）；修后 T2（原本复现该假红）直接转绿，全量 1224 pass / 0 fail **未清洗 PSModulePath**（101.9s）。
+
+- [x] **`chat-main.ts` 收拢到共享 builder —— 2026-11-14 已修**：本地 REPL 此前自己拼 `ChatDeps`，比 `chat-serve` 少 `dispatch`（`/dispatch` 因此只在远端可用），上一轮「统一接线」只覆盖了 owner channel。现在两个入口都调 `buildOwnerChatDeps`：`out` 与 `onIdle` 显式传入，`term` 变可选——传 = 远端（模型增量/审批通道/回合结束接管道），不传 = 本地（增量由 `chat.ts` 落到 `out`，审批保留本地 `[y/N]` 交互，**不塞假通道**）。本地 `sessionId` 不传，保持「每次启动新会话」。**副作用（有意）**：`/dispatch` 本地也可用。回归：`test/cli/owner-chat-deps.test.ts` 新增本地形态用例（onAssistantDelta/approvalChannel/onTurnEnd 均缺省、memory/ledger 同一处组装）、`terminal-pipe.test.ts` ⑫c 改为同时检查 `chat-serve.ts` 与 `chat-main.ts`；terminal-pipe 15/15。
+
+- [x] **远端 `/accept` 学习回写真机复测 —— 2026-11-14 已验（Strata + 真 chat:serve）**：真机建冒烟任务 `task-3794f6d7-fe01-4ce4-a012-07b082b5f5d7`（标题带「冒烟：只验证验收回写链路」）→ 模型 `prts_task_list` + `prts_task_claim_done` → `/accept`。三条链路都落库，可逐条复查：
+  - `skills.sqlite` `skill_events` seq 53–55：`skill.offered` 带 `taskId=task-3794f6d7…`（三条 active 技能在真实回合里被注入并记账，DESIGN-04 连接键成立）；
+  - `emotion.sqlite` seq 55：`actor={component:'skill-outcome'}`、`payload={label:'欣慰',valence:0.5,arousal:0.35,reason:'任务 task-3794f6d7… 验收通过；在场技能：sk-6eada982-、sk-9a4d0782-、sk-30157493-'}`（DESIGN-05）；
+  - `memory.sqlite` `memory_events` seq 1266：`fact.asserted`，`fact-cace207a`，`subject=我 / predicate=做过 / confirmation_basis=verifier / provenance=inferred / slot=任务标题 / derived_from_task_id=task-3794f6d7…`（DESIGN-08；经验事实在**远端 serve 进程**里写出，正是上一轮缺 `memory` 接线时被跳过的那一步）。
+  即上一轮挂账的「接线已通、行为未验收」由此核销；也顺带修正上一轮的口径：serve 缺 `memory` 时被跳过的是**经验事实**，`skill-outcome` 情绪当时仍会写（它只依赖 emotion 库）。
+
+- [ ] **挂账（session O 收口，未做）**：以下都不在本会话做，写明归属避免被当成新发现——
+  - §B 盲评（V1-03/04/05）：博士 2026-11-14 决定暂缓，解冻由博士重提；
+  - §F 四项外部条件：V1-07 7 天试用、V1-13 连续 7 日、V1-12 停机权误报率、V1-16 费用分账；
+  - V1-08② 跨天说出未完成事项（脚本无判据）；
+  - §C 本条的「模型后端不可达」后半段：启动时对 `baseUrl` 探 `/models` 仍未做（只有 20s `PRTS_TURN_PROGRESS_MS` 提示与 `probeConsolidateBackend` 的巩固后端自检）；「中途挂掉」的独立检测同样未做；
+  - §D V1-18 扩样 100+（NInfer 崩溃，冻结）。
 
 - [x] **appcontainer 三档端到端 —— 全段已验（2026-11-09）**：**confine 层已有真机证据**——`mode: 'read-only'` 下 pwsh 写工作区被 OS 拒（`test\sandbox\live-wiring.test.ts` 新增 pwsh 用例；pwsh 7.6.9 实测：版本可读、workspace-write 能写、越界写与读密钥 denied）。
   新增 `test\runtime\sandbox-mode-live.test.ts`（live）：SM1 部署默认档位可 resolve 出（不是 undefined）；SM2 写 `sandbox/mode` 事件后 `sandboxModeFor` 立即跟上、**第二次切换覆盖第一次**；SM3 档位 per-session 不串。
