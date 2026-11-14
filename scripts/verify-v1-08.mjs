@@ -29,7 +29,23 @@ import { startRuntime } from 'file:///C:/prts-system/src/runtime/start.ts'
 import { runChat } from 'file:///C:/prts-system/src/cli/chat.ts'
 
 const WINDOW = Number(process.env.V108_WINDOW ?? '8000')
-const MAX_OUT = Number(process.env.V108_MAX_OUTPUT ?? '4096')
+/**
+ * 预算参数按窗口分档（2026-11-14 审计后加）。
+ *
+ * 原实现无条件把 `maxTokens` 压到 4096、`headroomTokens` 压到 1024——那是为了在
+ * 8000 窗口下让 `contextWindow − maxTokens − headroom` 为正（否则压缩永不触发，
+ * 见下方 patches 的注释）。但**大窗口上继续用这套小预算就测的不是产品路径**：
+ *   产品：262144 − 16384（config/prts.yml）− 65536（dsh 默认 headroom）= 180224
+ *   小预算：262144 − 4096 − 1024 = 257024
+ * 也就是说「验收通过」只说明把上下文逼到 257k 时压缩还能工作，不说明部署配置
+ * 在 180k 那条路径上工作。所以 ≥65536 的窗口默认改用产品参数；
+ * 小窗口仍用小预算（那是脚手架，结果里必须标明）。
+ */
+const PRODUCT_MAX_TOKENS = 16_384
+const PRODUCT_HEADROOM = 65_536
+const SMALL_BUDGETS = WINDOW < 65_536 || process.env.V108_SMALL_BUDGETS === '1'
+const MAX_OUT = Number(process.env.V108_MAX_OUTPUT ?? (SMALL_BUDGETS ? '4096' : String(PRODUCT_MAX_TOKENS)))
+const HEADROOM = Number(process.env.V108_HEADROOM ?? (SMALL_BUDGETS ? '1024' : String(PRODUCT_HEADROOM)))
 const MAX_FILL_ROUNDS = Number(process.env.V108_MAX_ROUNDS ?? '60')
 const FILL_CHARS = Number(process.env.V108_FILL_CHARS ?? '2000')
 const SID = `v108-${Date.now()}`
@@ -63,7 +79,12 @@ if (LOCAL) {
 process.env.DSH_CONTEXT_WINDOW = String(WINDOW)
 
 const dataRoot = mkdtempSync(join(tmpdir(), 'v108-'))
+const roundsNeeded = Math.ceil((3 * WINDOW) / Math.max(1, Math.floor(FILL_CHARS / 2)))
 console.log(`窗口 ${WINDOW}，目标 ≥ ${3 * WINDOW} token；dataRoot=${dataRoot}`)
+console.log(`预算档：${SMALL_BUDGETS ? '小窗口脚手架' : '产品参数'}` 
+  + `（maxTokens=${MAX_OUT}、headroom=${HEADROOM}、压缩压力预算=${WINDOW - MAX_OUT - HEADROOM}）`)
+console.log(`按 FILL_CHARS=${FILL_CHARS}（约 ${Math.floor(FILL_CHARS / 2)} token/轮）需 ≥ ${roundsNeeded} 轮填充；MAX_FILL_ROUNDS=${MAX_FILL_ROUNDS}`
+  + (roundsNeeded > MAX_FILL_ROUNDS ? ' —— 轮数不够，本次必然 FAIL，请调大 V108_MAX_ROUNDS 或 V108_FILL_CHARS' : ''))
 
 const app = await startRuntime({
   configPath: `${PROJECT}/config/prts.yml`,
@@ -103,8 +124,31 @@ const app = await startRuntime({
         streamIdleTimeoutMs: 172800000,
       },
     },
-    { id: 'compaction-basic', config: { headroomTokens: 1024 } },
+    { id: 'compaction-basic', config: { headroomTokens: HEADROOM } },
   ],
+})
+
+/**
+ * 实测 token 用量：订阅 `agent/assistant-stream` 的 usage chunk——与
+ * `src/runtime/start.ts` 计费读的是同一个字段（`frame.chunk.type === 'usage'`）。
+ *
+ * 原 A1 的第二个合取项用「每轮 current 上下文累加」当吞吐：那是**重放量**——
+ * 同一段上下文每轮请求都算一遍，随轮数线性膨胀，任何窗口都能被它「超过 3 倍」。
+ * 这里改为两个实测口径：
+ * - `providerTokens`：所有请求的 input+output+cache 之和（记账口径，诊断用）；
+ * - `assistantOutTokens`：模型真正产出的 token（新内容的一半）。
+ * A1 用「新内容量 = 注入估算 + 模型输出实测」判定，重放量只作诊断。
+ */
+let providerTokens = 0
+let assistantOutTokens = 0
+const offUsage = app.ctx.events?.on('agent/assistant-stream', (payload) => {
+  const p = payload
+  if (p?.frame?.type !== 'chunk' || p?.frame?.chunk?.type !== 'usage') return
+  const u = p.frame.chunk.usage
+  if (u === undefined) return
+  providerTokens += (u.inputTokens ?? 0) + (u.outputTokens ?? 0)
+    + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0)
+  assistantOutTokens += u.outputTokens ?? 0
 })
 
 /** 跑一轮并返回模型回复正文。 */
@@ -145,8 +189,8 @@ function measure() {
   }
 }
 
-/** 会话日志里是否出现过压缩事件。 */
-function compactionHappened() {
+/** 枚举本会话的 session.v4.jsonl（可能跨多个 workspace 前缀目录）。 */
+function sessionFiles() {
   const found = []
   const walk = (dir) => {
     let entries
@@ -155,14 +199,45 @@ function compactionHappened() {
       const p = join(dir, name)
       try {
         if (statSync(p).isDirectory()) walk(p)
-        else if (name === 'session.v4.jsonl') {
-          const text = readFileSync(p, 'utf8')
-          if (text.includes('compaction/summary')) found.push(p)
-        }
+        else if (name === 'session.v4.jsonl' && readFileSync(p, 'utf8').includes(SID)) found.push(p)
       } catch { /* 遍历间隙 */ }
     }
   }
   walk(join(dataRoot, 'dsh-home', 'sessions'))
+  return found
+}
+
+/**
+ * 会话日志里是否出现过压缩事件，**以及是否发生在最后一次提问之前**。
+ *
+ * 原实现只查「文件里出现过 compaction/summary」——如果压缩只被最后那个问题
+ * 撑爆而触发，结论轮其实没经历压缩，A2 仍然 PASS。标准要求的顺序是
+ * 「先压缩、后提问仍答对」，所以要按行号切一刀：取提问前的行数，只在那之前的
+ * 行里找压缩标记。
+ */
+function compactionBefore(lineCounts) {
+  const hit = []
+  for (const { path, lines } of lineCounts) {
+    let text
+    try { text = readFileSync(path, 'utf8') } catch { continue }
+    if (text.split('\n').slice(0, lines).some((l) => l.includes('compaction/summary'))) hit.push(path)
+  }
+  return hit
+}
+
+/** 每个会话文件当前的行数（提问前拍快照用）。 */
+function sessionLineCounts() {
+  return sessionFiles().map((path) => ({ path, lines: readFileSync(path, 'utf8').split('\n').length }))
+}
+
+/** 会话日志里是否出现过压缩事件（不区分先后，作诊断计数）。 */
+function compactionHappened() {
+  const found = []
+  for (const p of sessionFiles()) {
+    try {
+      if (readFileSync(p, 'utf8').includes('compaction/summary')) found.push(p)
+    } catch { /* 遍历间隙 */ }
+  }
   return found
 }
 
@@ -173,47 +248,58 @@ const ack = await turn(
 console.log(`确认轮回复：${ack.slice(0, 80) || '（空）'}`)
 
 // ---------- 2) 填充到 3 倍窗口 ----------
-// A1 的口径（2026-11-12 定）：压缩真正生效后，任何「当前上下文」型指标都到不了 3 倍窗口——
-// 压缩的职责就是把上下文压回阈值附近。前两版口径均被实测推翻：`totalTokens` 停在 ~10150；
-// `baseline.usage.totalTokens` 只是最近一次请求的 usage 快照（探针实测一轮后 = 当前上下文），
-// 不是累计。所以 A1 用两个与压缩无关的量**同时**成立：
-//   ① 净灌入的无关材料（每轮字符数累加，中文保守按 2 字符/token 估）；
-//   ② 累计处理吞吐（每轮请求实际带上的上下文长度之和，账单口径）。
+// A1 的口径（2026-11-14 审计后修订）：需求原文是「单次对话超过模型窗口 3 倍长度」，
+// 指的是**对话内容量**，不是当前上下文（压缩的职责就是把它压回窗口内），
+// 也不是重放吞吐（同一段上下文每轮都算一遍，随轮数膨胀，任何窗口都能「超过 3 倍」）。
+//   ① 注入估算：净灌入的无关材料，中文保守按 2 字符/token；
+//   ② 模型输出实测：assistant-stream 的 usage.outputTokens 累加。
+// 两者相加 = 这段对话新增的内容量；重放吞吐（providerTokens）只打印作诊断。
 let measured = measure()
-let processed = 0
 let injectedChars = 0
 let fillRounds = 0
 for (; fillRounds < MAX_FILL_ROUNDS; fillRounds += 1) {
-  if (processed >= 3 * WINDOW && Math.ceil(injectedChars / 2) >= 3 * WINDOW) break
+  if (Math.ceil(injectedChars / 2) + assistantOutTokens >= 3 * WINDOW) break
   const fillText = `以下是无关材料，请只回复「收到」：${'材料'.repeat(Math.ceil(FILL_CHARS / 2))}`
   injectedChars += fillText.length
   await turn(fillText)
   measured = measure()
-  processed += measured.current
   if (fillRounds % 5 === 0) {
-    console.log(`  填充 ${fillRounds + 1} 轮，吞吐累计 ${processed} token，注入 ${Math.ceil(injectedChars / 2)} token（按 2 字符/token），当前上下文 ${measured.current}`)
+    console.log(`  填充 ${fillRounds + 1} 轮，新增 ${Math.ceil(injectedChars / 2) + assistantOutTokens} token`
+      + `（注入估算 ${Math.ceil(injectedChars / 2)} + 模型输出实测 ${assistantOutTokens}），`
+      + `重放吞吐 ${providerTokens}，当前上下文 ${measured.current}`)
   }
 }
-console.log(`填充结束：${fillRounds} 轮，吞吐累计 ${processed} token、注入 ${Math.ceil(injectedChars / 2)} token（目标各 ≥ ${3 * WINDOW}），当前上下文 ${measured.current}`)
+const distinctTokens = Math.ceil(injectedChars / 2) + assistantOutTokens
+console.log(`填充结束：${fillRounds} 轮，新增内容 ${distinctTokens} token（目标 ≥ ${3 * WINDOW}），`
+  + `重放吞吐 ${providerTokens}（诊断），当前上下文 ${measured.current}`)
 
 // ---------- 3) 考 5 个约束 ----------
+// 压缩必须发生在这次提问**之前**才算数：若压缩是被这个问题本身撑爆触发的，
+// 结论轮并没有经历压缩，那就没验到「压缩之后还记得」。
+const lineCountsBeforeFinal = sessionLineCounts()
 const answer = await turn('开头我让你记住的 5 个约束，请逐条列出，只列内容，不要解释。')
 const missing = NEEDLES.filter((n) => !answer.includes(n))
 const compaction = compactionHappened()
+const compactionBeforeFinal = compactionBefore(lineCountsBeforeFinal)
 
-const A1 = processed >= 3 * WINDOW && Math.ceil(injectedChars / 2) >= 3 * WINDOW
-const A2 = compaction.length > 0
+const A1 = distinctTokens >= 3 * WINDOW
+const A2 = compactionBeforeFinal.length > 0
 const A3 = missing.length === 0
 
 console.log('\n=== 答案 ===')
 console.log(answer.slice(0, 800) || '（空）')
 console.log('\n=== 判据 ===')
-console.log(`A1 超 3 倍窗口：${A1 ? 'PASS' : 'FAIL'}（吞吐 ${processed}、注入 ${Math.ceil(injectedChars / 2)} / 各 ≥ ${3 * WINDOW}；当前上下文 ${measured.current}）`)
-console.log(`A2 发生过压缩：${A2 ? 'PASS' : 'FAIL'}（命中 ${compaction.length} 个会话文件）`)
+console.log(`A1 超 3 倍窗口：${A1 ? 'PASS' : 'FAIL'}（新增内容 ${distinctTokens} / ≥ ${3 * WINDOW}；`
+  + `注入估算 ${Math.ceil(injectedChars / 2)} + 模型输出实测 ${assistantOutTokens}；`
+  + `重放吞吐 ${providerTokens} 仅诊断；当前上下文 ${measured.current}）`)
+console.log(`A2 提问前发生过压缩：${A2 ? 'PASS' : 'FAIL'}`
+  + `（提问前命中 ${compactionBeforeFinal.length} 个会话文件；全会话命中 ${compaction.length} 个——`
+  + '若后者多于前者，说明有压缩是被最后这个问题撑爆触发的，不计入）')
 console.log(`A3 5 个约束全答出：${A3 ? 'PASS' : 'FAIL'}（缺 ${missing.join(', ') || '无'}）`)
 
 const passed = A1 && A2 && A3
-console.log(`\nV1-08 ${passed ? 'PASS' : 'FAIL'}`)
+console.log(`\nV1-08 ${passed ? 'PASS' : 'FAIL'}（窗口 ${WINDOW}，预算档 ${SMALL_BUDGETS ? '小窗口脚手架' : '产品参数'}）`)
 
+try { offUsage?.() } catch { /* 退订失败不影响结论 */ }
 try { await app.ctx.get('root')?.dispose?.() } catch { /* 收尾失败不影响结论 */ }
 process.exit(passed ? 0 : 1)
