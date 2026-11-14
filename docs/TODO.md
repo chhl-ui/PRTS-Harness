@@ -114,6 +114,8 @@
 
 - [x] **模型 profile 两个入口统一（2026-11-14 审计修正）**：此前只有 `chat-serve.ts` 读 `<dataRoot>/model-profile.json`；而 `prts-chat.cmd` 跑的是 `npm run chat`（`chat-main.ts`），所以桌面端或 `/model` 切到 Strata 后，用 .cmd 启动仍打官方端点——切换看起来「没生效」。**修法**：`src/runtime/model-profile.ts` 抽 `applyProfileEnv(dataRoot, env?)`（文件不存在返回 undefined、不接管；`undefined` 值用于清 `DEEPSEEK_BASE_URL`/`PRTS_LLM_MODEL`），`chat-serve` 与 `chat-main` 共用；`/model` 的提示文案改为「重启当前入口」。回归 `test/runtime/model-profile-apply.test.ts` MP1—MP4（strata 四项 env、无文件不接管、切回官方清变量、源码守卫两个入口都必须调）。全量 **1235 pass / 0 fail**（103.7s，230 个测试文件）、`tsc -p .` exit 0。
 
+- [x] **巩固费用计量（V1-16 的另一半，2026-11-14）**：`cost.record` 此前只由对话 usage chunk 调用，`cost.summary().consolidation` 恒 0。**修法**：`TextGenerator` 加可选 `generateWithUsage`——Ollama 读 `prompt_eval_count`/`eval_count`，OpenAI 兼容读 `usage.prompt_tokens`/`completion_tokens`；后端不给就不记，**不估算**。新增 `withGenerationCost`（`src/cost/meter-generation.ts`），`start.ts` 的两处生成器（摘要工具、巩固调度器）都经 `meterGeneration` 包一层，记 `kind:'consolidation'`，单价用独立的 `PRTS_PRICE_CONSOLIDATION_INPUT_PER_M` / `..._OUTPUT_PER_M`（未配为 0，不拿模型价冒充）；记账失败只打日志，不改变生成结果。回归 `test/memory/generate-usage.test.ts` GU1—GU4、`test/cost/meter-generation.test.ts` CG1—CG5（含源码守卫两处都包）。全量 **1244 pass / 0 fail**（101.3s，232 个测试文件）、`tsc -p .` exit 0。**仍未做**：费用配额闸门（`cost.summary({capUsd})` 无消费方）与 owner 侧查看入口。
+
 - [ ] **挂账（session O 收口，未做）**：以下都不在本会话做，写明归属避免被当成新发现——
   - §B 盲评（V1-03/04/05）：博士 2026-11-14 决定暂缓，解冻由博士重提；
   - §F 四项外部条件：V1-07 7 天试用、V1-13 连续 7 日、V1-12 停机权误报率、V1-16 费用分账；

@@ -147,7 +147,18 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   `costUsd` = 该回合每个 `agent/assistant-stream` usage chunk 经 `priceOf` 折算后累加（单价未配时为 0，与 cost.sqlite 同口径）。
   只为 `ledger.taskForSession(sessionId)` 有绑定的会话计费（时钟 `prts-clock-*` 与子任务会话不绑定）；写失败只打日志，不改回合结果。
   回归 `test/runtime/task-usage-charging.test.ts`：U1 rounds/ms/costUsd、U2 未绑定不计、U3 `maxRounds=0` → blocked（by=system）。
-  **仍未做**：consolidation 侧费用（`cost.record` 只记 `kind:'model'`）；`PRTS_PRICE_*` 未配时 usd 恒 0。
+  **仍未做**：费用配额（`cost.summary({capUsd})` 无生产消费方）；单价未配时 usd 恒 0。
+- **费用两个账户（V1-16，2026-11-14 补齐巩固侧）**：`cost.sqlite` 分 `model` / `consolidation` 两本账。
+  - `model`：运行时订阅 `agent/assistant-stream` 的 usage chunk 记（`PRTS_PRICE_*` 计价）。
+  - `consolidation`：`withGenerationCost`（`src/cost/meter-generation.ts`）包住**摘要工具**与
+    **巩固调度器**的 `TextGenerator`（`start.ts` 的两处 `meterGeneration(...)`），在
+    `generateWithUsage` 返回后记；单价用 `PRTS_PRICE_CONSOLIDATION_INPUT_PER_M` /
+    `..._OUTPUT_PER_M`（未配为 0）——本地巩固与 API 对话不同账本，不拿模型单价冒充。
+  - **不估算 token**：生成器响应没给 usage 就不记账（`TextGenerator.generateWithUsage` 是可选方法，
+    测试替身/旧适配器自动跳过）；记账抛错只打日志，不改变生成结果。
+  - 回归：`test/memory/generate-usage.test.ts`（GU1—GU4 响应字段映射）、
+    `test/cost/meter-generation.test.ts`（CG1—CG5 记账/失败隔离/单价隔离/源码守卫）。
+  - **仍未做**：费用配额闸门（`cost.summary({capUsd})` 的消费方）与 owner 侧查看入口。
 
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
