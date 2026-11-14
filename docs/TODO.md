@@ -42,6 +42,9 @@
     `PRTS_CLOCK_MODEL` 仍显式优先）、`chat-serve.ts`（/dispatch）。
   - 用户 env 已设 `PRTS_CONSOLIDATE_BACKEND=openai`、`PRTS_CONSOLIDATE_MODEL=qwen3.8-flash-next-iq3_xxs`、
     `PRTS_CONSOLIDATE_TIMEOUT_MS=180000`。
+    **2026-11-14 实测更正**：Git Bash 进程环境里这三个**是空的**（`echo $PRTS_CONSOLIDATE_BACKEND` → 空），
+    serve 于是走默认 Ollama 后端、事实抽取被静默跳过（`fact_cursor_turn_rowid` 停在 256）。
+    跑 serve 时必须显式带上这三个 env，见 §H「记忆/学习/情感三链路联调」。
   - **实测**：serve + Strata 端到端，`mem_facts` 28→41 行，含「user|使用|Devin Desktop」等真实抽取。
   - Ollama 现在只剩 `bge-m3` 嵌入一个职责（~1GB，可与 Strata 共存；没起时语义路自动降级字面检索）。
   - **Strata 上下文已核实 = 262144**：`AppData\Local\Strata\launch\iq3_xxs-256k.json` 传 `--max-context 262144`
@@ -546,6 +549,19 @@
     draft/active/paused/blocked）；`/skill` 补五个动作的相位前提与「`rejected` 是终态」。
   - **环境事实（新）**：默认 `node --test` 在本沙箱报 `spawn EPERM`，加
     `--experimental-test-isolation=none` 才能跑（PRTS 在任务里自己撞到并绕开）。
+
+- [x] **巩固后端启动自检（2026-11-14，`ad22675`）**
+  上一条「事实抽取静默跳过」的直接补救：新增 `probeConsolidateBackend`（`memory-scheduler.ts`），
+  启动时探一次后端（ollama → `/api/version`，openai → `/models`），不可达返回一行含「后果 + 修复方式」
+  的中文警告，`start.ts:1360` 调用、`warning` 非空即 `console.error`。
+  三条硬约束各有测试：绝不 reject；`withDeadline` 硬截止（不理会 signal 的 fetch 也放行）；
+  超时归一化含 **2^31-1 上限**（`3e9` 会被 `setTimeout` 压成 1ms，自检就变成每天误报）。
+  - **真实环境实测**（无 `PRTS_CONSOLIDATE_BACKEND`、Ollama 未起）：
+    `backend=ollama url=http://127.0.0.1:11434/api/version ok=false`，warning 完整给出后果与修复方式。
+  - 验证：`consolidate-probe` CP1—CP5 + boundaries/hardening + `memory-scheduler` 23 pass / 0 fail；
+    `tsc -p .` 未报告错误。
+  - **偏离记录**：搜索候选新建了两个测试文件（boundaries/hardening），与工单「只改 src/」不符；
+    核实内容为独立边界用例、未动验收测试，予以接受并一并提交。
 
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
