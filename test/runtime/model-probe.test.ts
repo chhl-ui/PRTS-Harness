@@ -12,7 +12,8 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { runChat } from '../../src/cli/chat.ts'
 import {
-  modelBackendBaseUrl, probeModelBackend, stallProbeMessage, startupProbeWarning,
+  clampContextWindow, modelBackendBaseUrl, parseBackendMaxContext, probeModelBackend, stallProbeMessage,
+  startupProbeWarning,
 } from '../../src/runtime/model-probe.ts'
 import { makeTmp } from '../support/tmp.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -229,4 +230,107 @@ test('MP7 运行时启动时探一次并暴露同一个探针（源码守卫）'
   assert.match(start, /await modelProbe\(\)/, '启动必须真的探一次')
   assert.match(start, /if \(probeWarning !== null\) console\.error\(probeWarning\)/)
   assert.match(start, /probeModelBackend: modelProbe/, 'chat 的停滞提示要复用同一个探针')
+})
+
+/**
+ * 以下三条（MP8—MP10）钉「配置窗口不得超过后端真实上限」。
+ *
+ * 背景（2026-11-14 排查本机 Strata）：PRTS 的装配窗口来自 `DSH_CONTEXT_WINDOW`
+ * （profile 里的一个数），后端的真实上限是引擎启动参数 `--max-context`，两者此前
+ * 没有任何对照——profile 写 262144 而引擎按 65536 起时，超出的请求只会在后端被拒。
+ * 架构需求 §5.3 的预算式是 `min(配置上限, 模型窗口 − 输出预留 − 安全余量)`：
+ * 「模型窗口」必须取后端实报值，而不是把配置值当成模型窗口。
+ */
+const STRATA_MODELS_BODY = JSON.stringify({
+  object: 'list',
+  data: [
+    {
+      id: 'qwen3.8-flash-next-iq3_xxs', object: 'model', status: { value: 'loaded' },
+      meta: { n_ctx: 65536 },
+      architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+    },
+  ],
+})
+
+test('MP8 探针顺带读出后端上报的上下文上限；读不出不影响可达结论', async () => {
+  // Strata 的 /models 形状（serve/server.py：meta.n_ctx = 引擎 --max-context）。
+  assert.equal(parseBackendMaxContext(STRATA_MODELS_BODY), 65536)
+  // 多个条目时按模型名取，取不到再退第一条。
+  const two = JSON.stringify({ data: [{ id: 'a', meta: { n_ctx: 4096 } }, { id: 'b', meta: { n_ctx: 32768 } }] })
+  assert.equal(parseBackendMaxContext(two, 'b'), 32768)
+  assert.equal(parseBackendMaxContext(two, 'missing'), 4096)
+  // 另一种已见过的形状（NInfer）：context_length 在条目顶层。
+  assert.equal(parseBackendMaxContext(JSON.stringify({ data: [{ id: 'm', context_length: 262144 }] })), 262144)
+  // 读不出就是 undefined：坏 JSON、没有 data、非正数、非数字都不许抛、不许编一个数。
+  for (const body of ['{ not json', '{}', '{"data":[]}', '{"data":[{"id":"m"}]}',
+    '{"data":[{"id":"m","meta":{"n_ctx":0}}]}', '{"data":[{"id":"m","meta":{"n_ctx":"65536"}}]}', '{"data":"x"}']) {
+    assert.equal(parseBackendMaxContext(body), undefined, body)
+  }
+
+  const okFetch: typeof fetch = async () => new Response(STRATA_MODELS_BODY, { status: 200 })
+  const status = await probeModelBackend({
+    env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:8080', PRTS_LLM_MODEL: 'qwen3.8-flash-next-iq3_xxs' },
+    fetchImpl: okFetch,
+  })
+  assert.equal(status.ok, true)
+  assert.equal(status.maxContext, 65536)
+
+  // 响应头 200 之后读正文失败：端点是活的，结论仍是可达，只是拿不到上限。
+  const brokenBody: typeof fetch = async () => ({
+    ok: true, status: 200,
+    text: async () => { throw new Error('socket hang up') },
+  }) as unknown as Response
+  const partial = await probeModelBackend({
+    env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:8080' },
+    fetchImpl: brokenBody,
+  })
+  assert.equal(partial.ok, true, '正文读不出不能把一个活着的端点判成不可达')
+  assert.equal(partial.maxContext, undefined)
+})
+
+test('MP9 装配窗口取 min(配置窗口, 后端上限)：超了就收紧并说明，其余情况不动', () => {
+  const reachable = (maxContext?: number): Parameters<typeof clampContextWindow>[1] => ({
+    baseUrl: 'http://127.0.0.1:8080', url: 'http://127.0.0.1:8080/models',
+    ok: true, skipped: false, detail: 'HTTP 200',
+    ...(maxContext === undefined ? {} : { maxContext }),
+  })
+
+  const over = clampContextWindow(262_144, reachable(65_536))
+  assert.equal(over.window, 65_536, '配置比后端大：按后端上限装配')
+  assert.ok(over.note !== null)
+  assert.match(over.note!, /262144/)
+  assert.match(over.note!, /65536/)
+  assert.match(over.note!, /http:\/\/127\.0\.0\.1:8080/)
+  assert.match(over.note!, /model-profile\.json|--max-context/, '要说清去哪里把两边对齐')
+
+  // 后端更大或相等：配置值就是博士选的工作窗口，不放大、不打扰。
+  assert.deepEqual(clampContextWindow(65_536, reachable(262_144)), { window: 65_536, note: null })
+  assert.deepEqual(clampContextWindow(65_536, reachable(65_536)), { window: 65_536, note: null })
+  // 后端没报上限 / 官方端点没探 / 不可达：没有依据就不改。
+  assert.deepEqual(clampContextWindow(262_144, reachable()), { window: 262_144, note: null })
+  assert.deepEqual(
+    clampContextWindow(1_000_000, { ok: true, skipped: true, detail: '官方端点：不探测' }),
+    { window: 1_000_000, note: null },
+  )
+  assert.deepEqual(
+    clampContextWindow(262_144, { ...reachable(65_536), ok: false, detail: 'ECONNREFUSED' }),
+    { window: 262_144, note: null },
+    '不可达时的 maxContext 不可信',
+  )
+  // 配置值本身非法：交回原有解析去处理，这里不替它决定。
+  for (const bad of [Number.NaN, 0, -1, Number.POSITIVE_INFINITY]) {
+    const r = clampContextWindow(bad, reachable(65_536))
+    assert.equal(r.note, null)
+    assert.ok(Object.is(r.window, bad))
+  }
+})
+
+test('MP10 运行时在 boot 之前按后端上限收紧窗口（源码守卫）', () => {
+  const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
+  const clampAt = start.indexOf('clampContextWindow(')
+  const bootAt = start.indexOf('bootWithDiagnostics(')
+  assert.ok(clampAt !== -1, '启动路径必须调用 clampContextWindow')
+  assert.ok(bootAt !== -1)
+  assert.ok(clampAt < bootAt, 'config/prts.yml 在 boot 时求值 DSH_CONTEXT_WINDOW，收紧必须发生在 boot 之前')
+  assert.match(start, /process\.env\.DSH_CONTEXT_WINDOW = String\(/, '收紧结果要落回 DSH_CONTEXT_WINDOW，三处预算才同源')
 })

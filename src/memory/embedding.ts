@@ -26,8 +26,36 @@ export interface OllamaEmbedderOptions {
   model?: string
   /** 单次请求超时，默认 30s。**超时要抛错**，不能静默返回零向量。 */
   timeoutMs?: number
+  /**
+   * 放到显卡上的层数（Ollama 的 `options.num_gpu`）。**默认 0 = 只用 CPU**。
+   *
+   * 为什么默认不碰显卡（2026-11-14，日志在 `C:\local-llm\ollama-serve*.log`）：
+   * **已核实**：Ollama 报 `gpu memory … free="14.4 GiB"` 之后照样 `offloaded 25/25 layers to GPU`，
+   * 把 bge-m3 整个放上卡——WDDM 下 CUDA 的显存可见性按进程统计，它看不到别的进程占了多少。
+   * **推算**（未隔离验证）：同机再跑 Strata（16 GB 卡上约占 15 GiB）时两者叠加会超额分配，
+   * 驱动把显存换进内存，生成端停滞，最坏是显示驱动复位失败；那份日志里 Ollama 同时载过
+   * 第二个生成模型，账目混在一起，不能把某一次冻结直接归因给它。
+   * bge-m3 在 CPU 上约 20ms/条，本来就不需要显卡，所以默认不抢。
+   *
+   * `'auto'` = 不带 `options`，交给 Ollama 自行决定（仅在确认显卡没有别的模型时用）。
+   * 非法层数（负数、小数、NaN）按 0 处理。
+   */
+  gpuLayers?: number | 'auto'
   /** 便于测试注入。 */
   fetchImpl?: typeof fetch
+}
+
+/**
+ * 解析 `PRTS_EMBED_GPU_LAYERS`：`'auto'` 原样透传，其余按非负整数；
+ * 0 合法（= 只用 CPU，也是默认），非法值同样落到 0 —— 与本类默认同一侧。
+ */
+export function resolveEmbedGpuLayers(raw: string | undefined): number | 'auto' {
+  const text = (raw ?? '').trim().toLowerCase()
+  if (text === 'auto') return 'auto'
+  // 只认十进制数字：`Number('0x10')` 会得到 16，这种写法没人真的想要。
+  if (!/^\d+$/.test(text)) return 0
+  const n = Number(text)
+  return Number.isSafeInteger(n) ? n : 0
 }
 
 /**
@@ -41,6 +69,8 @@ export class OllamaEmbedder implements Embedder {
   private readonly baseUrl: string
   private readonly timeoutMs: number
   private readonly fetchImpl: typeof fetch
+  /** `undefined` = 不带 `options`（`gpuLayers: 'auto'`）。 */
+  private readonly numGpu: number | undefined
 
   constructor(opts: OllamaEmbedderOptions = {}) {
     // 不用参数属性：项目只允许可擦除语法（AGENTS.md「语法约束」）。
@@ -48,6 +78,8 @@ export class OllamaEmbedder implements Embedder {
     this.baseUrl = (opts.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, '')
     this.timeoutMs = opts.timeoutMs ?? 30_000
     this.fetchImpl = opts.fetchImpl ?? fetch
+    const layers = opts.gpuLayers ?? 0
+    this.numGpu = layers === 'auto' ? undefined : (Number.isInteger(layers) && layers >= 0 ? layers : 0)
   }
 
   /**
@@ -62,7 +94,11 @@ export class OllamaEmbedder implements Embedder {
       const res = await this.fetchImpl(`${this.baseUrl}/api/embed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: this.model, input: texts }),
+        body: JSON.stringify({
+          model: this.model,
+          input: texts,
+          ...(this.numGpu === undefined ? {} : { options: { num_gpu: this.numGpu } }),
+        }),
         signal: ctrl.signal,
       })
       if (!res.ok) {

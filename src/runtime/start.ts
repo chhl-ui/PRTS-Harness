@@ -57,12 +57,12 @@ import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import { openCostStore, consolidationPriceFromEnv, priceFromEnv, priceOf, withGenerationCost, type CostStore } from '../cost/index.ts'
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
-import { probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
+import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { initCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
-import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveFactMinImportance } from '../memory/index.ts'
+import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
 import type { TextGenerator } from '../memory/index.ts'
 import { SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
@@ -387,6 +387,14 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   const startupProbe = await modelProbe()
   const probeWarning = startupProbeWarning(startupProbe)
   if (probeWarning !== null) console.error(probeWarning)
+  // 装配窗口不得超过后端真实上限（架构需求 §5.3：min(配置上限, 模型窗口 − …)）。
+  // 必须在 boot 之前落回环境变量：`config/prts.yml` 的 defaultContextWindow / headroomTokens
+  // 与下面的注入预算都从 DSH_CONTEXT_WINDOW 求值，只改一处就又是两套预算。
+  const windowClamp = clampContextWindow(Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000'), startupProbe)
+  if (windowClamp.note !== null) {
+    console.error(windowClamp.note)
+    process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
+  }
   const appReady = createAppReady()
   const ctx = await bootWithDiagnostics(() => boot('prts', o.configPath, bootPatches as never, async (hostCtx: Context) => {
     provideCmdline(hostCtx as never, {
@@ -1072,8 +1080,17 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       if (embedBackend === 'openai') {
         return new OpenAiCompatibleEmbedder({ baseUrl: embedUrl, model: embedModel })
       }
+      // 嵌入默认只用 CPU（`gpuLayers` 默认 0）：Windows/WDDM 下 CUDA 的显存可见性按进程
+      // 统计，日志实测 Ollama 在报 `free="14.4 GiB"` 后照样把 bge-m3 25/25 层放上卡
+      // （`C:\local-llm\ollama-serve*.log`）。同机再跑 Strata 会叠加超额——这条是**推算**
+      // （日志里还混着第二个生成模型，未隔离验证），但 bge-m3 在 CPU 上约 20ms/条，
+      // 默认不抢卡是零代价的降风险。`PRTS_EMBED_GPU_LAYERS=<n|auto>` 可显式放开。
       return (await ollamaProbe())
-        ? new OllamaEmbedder({ baseUrl: ollamaUrl, model: embedModel })
+        ? new OllamaEmbedder({
+          baseUrl: ollamaUrl,
+          model: embedModel,
+          gpuLayers: resolveEmbedGpuLayers(process.env.PRTS_EMBED_GPU_LAYERS),
+        })
         : undefined
     }
 

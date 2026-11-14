@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import { MemoryStore, findForOwner, forgetFlow, correctFlow, type VectorOwnerKind } from '../memory/index.ts'
 import { probeSessions, purgeSessions } from '../memory/session-purge.ts'
 import { AuditLog } from '../audit/audit.ts'
-import { OllamaEmbedder } from '../memory/embedding.ts'
+import { OllamaEmbedder, resolveEmbedGpuLayers } from '../memory/embedding.ts'
 import { OllamaGenerator, OpenAIGenerator } from '../memory/generate.ts'
 import { summarizeSession } from '../memory/summarize.ts'
 
@@ -320,6 +320,8 @@ export async function memoryEmbedVectors(args: string[]): Promise<number> {
     const embedder = new OllamaEmbedder({
       ...(model === undefined ? {} : { model }),
       ...(baseUrl === undefined ? {} : { baseUrl }),
+      // 与运行时同一默认：只上 CPU。补向量是离线批处理，慢一点也不该去抢 Strata 的显存。
+      gpuLayers: resolveEmbedGpuLayers(process.env.PRTS_EMBED_GPU_LAYERS),
     })
     if (!apply) {
       console.log(`将给最多 ${limit} 条 ${kinds.join(',')} 补向量，模型 ${embedder.model}`)

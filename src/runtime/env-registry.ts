@@ -88,6 +88,15 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '每轮补向量的条数上限；0 会让向量路空转（看着开着、实际一条不补），要么不配 PRTS_EMBED 要么给正数。',
   },
   {
+    name: 'PRTS_EMBED_GPU_LAYERS',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '嵌入模型放到显卡上的层数。0 是合法默认值（只用 CPU，bge-m3 约 20ms/条）：'
+      + 'Windows/WDDM 下 Strata 已占约 15 GiB 时，Ollama 仍报「14.4 GiB free」，再把 bge-m3 整个放上卡就是显存超额分配。'
+      + '另接受 `auto`（不带 options，交给 Ollama 自行决定，只能在确认卡上没有别的模型时用）；非法值按 0，解析在 `resolveEmbedGpuLayers`。',
+    resolver: 'src/memory/embedding.ts:resolveEmbedGpuLayers',
+  },
+  {
     name: 'PRTS_CONSOLIDATE_IDLE_MS',
     source: 'envNum',
     zero: 'invalid',
@@ -223,6 +232,8 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_CONSOLIDATE_FACTS_MAX',
   // 2026-11-14：/clock 与时钟判定共用同一个阈值解析（`resolveFactMinImportance`）。
   'PRTS_CLOCK_FACT_MIN_IMPORTANCE',
+  // 2026-11-14：嵌入默认只用 CPU（`resolveEmbedGpuLayers`），0 = 不上显卡，是合法值。
+  'PRTS_EMBED_GPU_LAYERS',
   // 2026-11-14：压缩预算与 dsh-compaction-basic 同源（`resolveCompactionBudget`）。
   'PRTS_COMPACT_MAX_TOKENS',
   'PRTS_COMPACT_HEADROOM_TOKENS',

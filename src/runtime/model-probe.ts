@@ -23,6 +23,14 @@
  * - **绝不 reject、绝不挂住**：探活失败只是「不知道」，不能把启动或回合拖下去。
  *   外层`Promise.race` 硬截止，防不理会 `AbortSignal` 的实现。
  * - **不改行为**：启动探测只打一行警告，不阻断启动（本地端点可能正准备起）。
+ *
+ * ## 顺带读出后端的上下文上限（2026-11-14）
+ *
+ * `GET /models` 的正文里就有后端的真实上限（Strata：`data[].meta.n_ctx`，等于引擎的
+ * `--max-context`）。PRTS 的装配窗口此前只认 `DSH_CONTEXT_WINDOW` 这一个配置数，
+ * 与后端没有任何对照：profile 写 262144、引擎按 65536 起时，超出的请求只会在后端被拒。
+ * 架构需求 §5.3 的预算式是 `min(配置上限, 模型窗口 − 输出预留 − 安全余量)`——
+ * 「模型窗口」取后端实报值（`clampContextWindow`），配置值只当上限用。
  */
 /** 默认探测超时：本机端点毫秒级可达，1.5s 已是「明显没起」的判据。 */
 export const DEFAULT_MODEL_PROBE_TIMEOUT_MS = 1500
@@ -37,6 +45,8 @@ export interface ModelBackendStatus {
   skipped: boolean
   /** 失败细节（`ECONNREFUSED` / `HTTP 500` / 超时名）。 */
   detail: string
+  /** 后端上报的上下文上限（token）。后端没报、正文读不出时缺省——不编数。 */
+  maxContext?: number
 }
 
 /** 后端 base URL：只认显式配置的那个，不猜官方默认。 */
@@ -111,32 +121,84 @@ export async function probeModelBackend(opts: {
   const url = `${baseUrl}/models`
   const timeoutMs = resolveTimeoutMs(opts.timeoutMs)
   const fetchImpl = opts.fetchImpl ?? fetch
-  const result = await probeOnce(url, timeoutMs, fetchImpl)
-  return { baseUrl, url, ok: result.ok, skipped: false, detail: result.detail }
+  const result = await probeOnce(url, timeoutMs, fetchImpl, env.PRTS_LLM_MODEL)
+  return {
+    baseUrl, url, ok: result.ok, skipped: false, detail: result.detail,
+    ...(result.maxContext === undefined ? {} : { maxContext: result.maxContext }),
+  }
 }
 
-/** 单次 GET：超时、非 2xx、抛错都折算成 `ok:false` + 一句原因。 */
+/**
+ * 从 `/models` 正文里取后端的上下文上限；取不到返回 `undefined`，**绝不抛、绝不猜**。
+ *
+ * 只认实测见过的两种形状：
+ * - Strata（`serve/server.py` 的 `/v1/models`）：`data[].meta.n_ctx`；
+ * - NInfer：`data[].context_length`。
+ *
+ * 多个条目时按 `modelId`（`PRTS_LLM_MODEL`）取，取不到退第一条——Strata 一个服务只载
+ * 一个模型，别名条目的 `n_ctx` 与本体相同。
+ */
+export function parseBackendMaxContext(body: string, modelId?: string): number | undefined {
+  let json: unknown
+  try {
+    json = JSON.parse(body)
+  } catch {
+    return undefined
+  }
+  if (typeof json !== 'object' || json === null) return undefined
+  const data = (json as { data?: unknown }).data
+  if (!Array.isArray(data)) return undefined
+  const entries = data.filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+  const picked = entries.find((e) => modelId !== undefined && modelId !== '' && e.id === modelId) ?? entries[0]
+  if (picked === undefined) return undefined
+  const meta = picked.meta
+  const candidates: unknown[] = [
+    typeof meta === 'object' && meta !== null ? (meta as { n_ctx?: unknown }).n_ctx : undefined,
+    picked.context_length,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) return Math.floor(c)
+  }
+  return undefined
+}
+
+/**
+ * 单次 GET：超时、非 2xx、抛错都折算成 `ok:false` + 一句原因。
+ *
+ * 可达与否只看响应头（2xx 即可达）。正文是顺带读的：读不出、读超时都**不改变**
+ * 可达结论，只是拿不到 `maxContext`——一个活着的端点不能因为正文慢被判成没起。
+ */
 async function probeOnce(
   url: string,
   timeoutMs: number,
   fetchImpl: typeof fetch,
-): Promise<{ ok: boolean; detail: string }> {
+  modelId: string | undefined,
+): Promise<{ ok: boolean; detail: string; maxContext?: number }> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   let hardTimer: ReturnType<typeof setTimeout> | undefined
+  /** 响应头已是 2xx：此后任何失败都只影响 `maxContext`。 */
+  let reachable = false
   try {
     // 硬截止：不理会 `AbortSignal` 的实现（自定义 fetchImpl、某些代理）会让
     // `await` 永久挂住，而这是启动路径与回合路径上的调用。
     return await Promise.race([
       (async () => {
         const res = await fetchImpl(url, { signal: ctrl.signal })
-        return { ok: res.ok, detail: res.ok ? 'HTTP 200' : `HTTP ${res.status}` }
+        if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` }
+        reachable = true
+        const maxContext = parseBackendMaxContext(await res.text(), modelId)
+        return { ok: true, detail: 'HTTP 200', ...(maxContext === undefined ? {} : { maxContext }) }
       })(),
       new Promise<{ ok: boolean; detail: string }>((resolve) => {
-        hardTimer = setTimeout(() => resolve({ ok: false, detail: '超时未响应' }), timeoutMs + 100)
+        hardTimer = setTimeout(
+          () => resolve(reachable ? { ok: true, detail: 'HTTP 200' } : { ok: false, detail: '超时未响应' }),
+          timeoutMs + 100,
+        )
       }),
     ])
   } catch (error) {
+    if (reachable) return { ok: true, detail: 'HTTP 200' }
     return { ok: false, detail: describeError(error) }
   } finally {
     clearTimeout(timer)
@@ -153,6 +215,37 @@ export function startupProbeWarning(status: ModelBackendStatus): string | null {
   return `[prts] 模型后端不可达（${status.baseUrl}，探测 ${status.url} 失败：${status.detail}）——`
     + '发消息会一直等到回合超时（默认 120s）才报错。修复：启动该端点（GET /models 返回 200），'
     + '或用 /model 切回官方后端。'
+}
+
+/**
+ * 装配窗口 = min(配置窗口, 后端上报的上限)。
+ *
+ * 只在「配置比后端大」时收紧，并给出一行说明；其余情况原样返回、不打扰：
+ * - 后端更大或相等：配置值是博士选定的工作窗口（本机 Strata 就是有意取小），不放大；
+ * - 后端没报上限 / 官方端点没探 / 不可达：没有依据，不改；
+ * - 配置值本身非法：交回各处原有的解析去回落，这里不替它们决定。
+ *
+ * 调用方必须在 `boot()` **之前**把结果落回 `DSH_CONTEXT_WINDOW`：`config/prts.yml`
+ * 的 `defaultContextWindow` / `headroomTokens` 与 `start.ts` 的注入预算都从这一个变量
+ * 求值，只改其中一处就又是两套预算。
+ */
+export function clampContextWindow(
+  configured: number,
+  status: ModelBackendStatus,
+): { window: number; note: string | null } {
+  if (!Number.isFinite(configured) || configured <= 0) return { window: configured, note: null }
+  const limit = status.maxContext
+  if (status.skipped || !status.ok || limit === undefined || !Number.isFinite(limit) || limit <= 0) {
+    return { window: configured, note: null }
+  }
+  if (configured <= limit) return { window: configured, note: null }
+  return {
+    window: limit,
+    note: `[prts] 配置窗口 ${configured} 大于后端 ${status.baseUrl} 上报的上下文上限 ${limit}：`
+      + `本次按 ${limit} 装配（否则超出的请求会被后端拒绝）。`
+      + '要两边一致：把 model-profile.json 的 contextWindow 调到不超过该上限，'
+      + '或用更大的 --max-context 重启后端。',
+  }
 }
 
 /**
