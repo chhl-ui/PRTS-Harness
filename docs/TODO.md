@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；§C 余项继续挂账）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；session P/Q：压缩余量改为窗口比例、接本地 Strata 的装配窗口 clamp 与嵌入默认 CPU；§C 余项继续挂账）
 
 ## 0. 初版范围变更
 
@@ -47,9 +47,11 @@
     跑 serve 时必须显式带上这三个 env，见 §H「记忆/学习/情感三链路联调」。
   - **实测**：serve + Strata 端到端，`mem_facts` 28→41 行，含「user|使用|Devin Desktop」等真实抽取。
   - Ollama 现在只剩 `bge-m3` 嵌入一个职责（~1GB，可与 Strata 共存；没起时语义路自动降级字面检索）。
-  - **Strata 上下文已核实 = 262144**：`AppData\Local\Strata\launch\iq3_xxs-256k.json` 传 `--max-context 262144`
-    （KV int8、resident 32768、expert-cache auto 占 8.11GB VRAM），health 端点同值——
-    profile 的 `contextWindow: 262144` 不再是「来自口述」，是实测值。
+  - **Strata 引擎配置容量 = 262144（不等于本机稳定工作窗口）**：`AppData\Local\Strata\launch\iq3_xxs-256k.json` 传 `--max-context 262144`
+    （KV int8、resident 32768、expert-cache auto 占 8.11GB VRAM），`/health` 与 `/v1/models` 的 `meta.n_ctx` 同值——
+    所以 profile 里的 `262144` 是**容量实测值**，不是「本机多轮可用窗口」：同一台机器多轮在 66K 级 prompt 上停滞，
+    2026-11-14 三次 `0x116`（证据与判据见 `docs/strata-local-integration-2026-11-14.md`）。
+    工作窗口取多少仍未定；启动时按后端上报的 `n_ctx` 收紧，配置只当上限用。
   - **启动与日志（2026-11-14 固化）**：用 `C:\local-llm\start-strata.cmd` 起服务，
   日志追加到 `C:\local-llm\logs\strata-serve.log`（带起止时间戳与退出码）。
   背景：此前用临时命令起 serve、stdout 重定向到 `.rivet\scratch\...`——那个目录按项目规矩
@@ -119,6 +121,21 @@
 - [x] **上下文/压缩预算与 dsh-compaction-basic 同源（2026-11-14 只读核验后修）**：核验发现 PRTS 的压缩决策层拿装配层的 8192/2048 算阈值，而 DSH 实际用 maxTokens 16384 + headroom 65536 —— 1M 窗口下两者恰好一致（都 800k），窗口一小就分叉：131072 档 PRTS 阈值 104,857 vs DSH 49,152（2.1 倍）。后果不只是日志对不上：策略永不判 `compact`，而压缩后记忆回填开关（`compactPressure`）只在判 compact 时置位，于是**回填通道从未启用**（两轮验收日志各只有一行 `undetermined`，此后全是静默 skip）。**修法**：新增 `src/runtime/compaction-budget.ts`（maxTokens/headroom 与 DSH 同源，env 可覆盖、非法值报出），`start.ts` 用它；skip 决策改为「每会话变化时打一次」不再全静默；首次拿到窗口时按压力预算占比告警（131072 档 37.5% 触发）；`compactPressure` 全局布尔改为按会话 `Set`，`includeOwnSession(sessionId)` 按会话生效。回归：`test/runtime/compaction-budget.test.ts` CB1—CB6（含 `config/prts.yml` 与 DSH 源文件的双重源文件守卫、131072 下 66,660 判 compact 且旧算法对照判 skip）、`memory-inject-own-session.test.ts` MI-OS5（别的会话压缩不得放开本会话）。核验全文见 `docs/context-compaction-audit-2026-11-14.md`。
   **同日第二次修（博士指令「压缩改成按比例触发」）**：把固定 `headroomTokens=65536` 换成**窗口比例 1/16**（`DEFAULT_COMPACT_HEADROOM_RATIO`，可用 `PRTS_COMPACT_HEADROOM_RATIO` 覆盖；`PRTS_COMPACT_HEADROOM_TOKENS` 保留为显式固定值）。`config/prts.yml` 的 `compaction-basic.headroomTokens` 改成 `!!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)`，与常量同源，CB1 用源文件守卫钉住。数值：1M → 65,536（**与上游默认完全一致，大窗口行为不变**）、262K → 16,384、131K → 8,192；131072 档压力预算从 49,152（37.5%）变成 106,496（81.3%），压缩阈值从 49,152 抬到 104,857.6。**推算**（未实测）：同一份 27 轮填充的压缩次数应从 19 次降到 4–6 次、前缀缓存与成本随之改善——要实测必须重跑一轮，本轮按要求只改不跑。
   **仍未做**：262144 档验收、运行时对照两套阈值、比例余量对 API 成本的实测收益。
+
+- [x] **接本地 Strata：装配窗口与后端上限不一致、嵌入默认抢显卡（2026-11-14 排查后修）**：
+  现场证据与「已核实 / 推算 / 未知」全文见 `docs/strata-local-integration-2026-11-14.md`。两条改动：
+  1. **探针读后端真实上限，启动前收紧装配窗口**：`GET /models` 正文里的 `data[].meta.n_ctx`（Strata `serve/server.py:7770-7787`，
+     等于引擎 `--max-context`）此前没人读；装配窗口只认 `DSH_CONTEXT_WINDOW`——profile 写 262144、引擎按 65536 起时，
+     超出的请求只在后端被拒。新增 `parseBackendMaxContext` / `clampContextWindow`（`src/runtime/model-probe.ts`），
+     `start.ts` 在 `boot()` **之前**把 `min(配置, 后端上限)` 写回 `DSH_CONTEXT_WINDOW`——`config/prts.yml` 的
+     `defaultContextWindow` 与 `headroomTokens` 都从这一个变量求值，只改一处就又是两套预算。只在「配置 > 后端」时收紧并打一行说明；
+     后端更大/相等、没报上限、不可达一律不动（活着的端点不因正文读不出被判成没起）。回归 MP8—MP10。
+  2. **嵌入默认只用 CPU**：`OllamaEmbedder` 新增 `gpuLayers`（Ollama `options.num_gpu`），默认 0；`PRTS_EMBED_GPU_LAYERS=<n|auto>`
+     显式放开（`env-registry` 登记为 `means-off`，0 是合法值）。理由：bge-m3 在 CPU 上约 20ms/条，而 Ollama 会在报
+     `free="14.4 GiB"` 之后把 25/25 层放上卡（`C:\local-llm\ollama-serve.log:230,691`）——WDDM 下它看不到 Strata 已占的约 15 GiB。
+     运行时与 `prts memory embed` 共用这条默认。回归 OE1—OE4。
+  **仍未做**：工作窗口取值（32K/64K/128K 需分级实测，等博士确认再动 Strata）、profile 的 `maxContextWindow`/`workingContextWindow` 拆分、
+  桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、页面文件 3.9 GB → 32 GB（需重启）、0x116 的 WinDbg 根因。
 
 - [x] **挂账收口（2026-11-14 session P：先起 Strata 再按序解决）**：本会话按顺序逐条处理，证据逐条附下。
   1. **费用配额闸门 + owner 查看入口（已做，V1-16 闭环）**：新增 `src/cost/gate.ts`（`checkCostGate` / `resolveCostCap` / `renderCostReport`）。

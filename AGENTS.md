@@ -216,6 +216,14 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **观测不再全静默**：`record` 按会话记住上一次决策，只在**变化时**打印（`skip` 的首次出现与「skip → compact」都会留痕）。`compactPressure` 已由全局布尔改为按会话 `Set`，`includeOwnSession(sessionId)` 按会话生效——否则任一会话压过之后，时钟离屏会话与子任务会话也会被顺带放开。
 - **口径提醒**：`attachCompactionPolicy` 仍是**只观测不动作**，真正压缩由 DSH 执行。所以 `V1-08` 验的是 DSH 的压缩与摘要保真，不是 PRTS 的策略；要验后者得先把策略接成实际决策。核验全文：`docs/context-compaction-audit-2026-11-14.md`。
 
+### 本地后端（Strata）接线：容量 ≠ 工作窗口，窗口上限以后端上报为准（2026-11-14）
+
+- **262144 是引擎容量，不是本机可用工作窗口**：引擎按 `--max-context 262144` 起，`/health` 与 `/v1/models` 的 `meta.n_ctx` 同值；但同一台机器多轮在 66K 级 prompt 上停滞（`C:\local-llm\logs\strata-serve.log:1063-1068` 停在 46,616/66,838，之后日志中断），2026-11-14 三次 `0x116`（BugCheck 1001 于 13:24:55 / 13:42:27 / 14:02:24，dump `111426-11703-01` / `-11171-01` / `-11609-01`）。单次 257,073 token 能跑通，**推不出多轮稳定**；也不要把 API 档 V1-08 PASS 写成 Strata PASS。
+- **装配窗口取 `min(配置, 后端上报 n_ctx)`**：`parseBackendMaxContext`（`src/runtime/model-probe.ts`）读 `GET /models` 正文（Strata：`data[].meta.n_ctx`，源码 `AppData\Local\Strata\terminal\current\serve\server.py:7770-7787`；NInfer：`data[].context_length`）；`clampContextWindow` 只在「配置 > 后端」时收紧并打一行说明，`start.ts` 在 `boot()` **之前**把结果写回 `DSH_CONTEXT_WINDOW`——`config/prts.yml` 的 `defaultContextWindow` 与 `headroomTokens` 都从这一个变量求值，**只改一处就又是两套预算**。后端没报、正文读不出、不可达一律不动（活着的端点不能因为正文慢被判成没起）。回归 MP8—MP10。
+- **profile 里的 262144 只是上限**：`src/runtime/model-profile.ts` 的标签仍写「本地 Strata（256K 上下文）」，工作窗口取多少**未定**（32K/64K/128K 需分级实测；Strata 启动有蓝屏风险，要先得到博士确认）。改标签或默认值之前先读 `docs/strata-local-integration-2026-11-14.md`。
+- **嵌入默认只用 CPU**：`OllamaEmbedder` 的 `gpuLayers` 默认 0（= Ollama `options.num_gpu: 0`），`PRTS_EMBED_GPU_LAYERS=<n|auto>` 才放开。bge-m3 在 CPU 上约 20ms/条；日志实测 Ollama 在报 `free="14.4 GiB"` 后照样 `offloaded 25/25 layers to GPU`（WDDM 下显存可见性按进程统计，看不到别的进程），**推算**同机再跑 Strata 会叠加超额——那份日志里混着第二个生成模型，未隔离验证，所以别把某次冻结直接归因给它。默认不抢卡是零代价的降风险。`prts memory embed` 用同一条默认。回归 OE1—OE4。
+- **Strata 没有 `/v1/embeddings`**：向量路只能是 Ollama（`PRTS_EMBED_BACKEND=ollama`，默认）或独立的 OpenAI 兼容端点（`llama-server --embedding`），两者职责别混。现场证据与三类标注全文：`docs/strata-local-integration-2026-11-14.md`。
+
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
 三件是同一处设计的三面：自动记账钩子（`tools\execute` → `beginStep`）与模型侧任务工具写的是同一张 `task_steps`，发号与记账必须各自只有一个决定点。
