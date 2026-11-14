@@ -135,7 +135,9 @@
      `free="14.4 GiB"` 之后把 25/25 层放上卡（`C:\local-llm\ollama-serve.log:230,691`）——WDDM 下它看不到 Strata 已占的约 15 GiB。
      运行时与 `prts memory embed` 共用这条默认。回归 OE1—OE4。
   **仍未做**：profile 的 `maxContextWindow`/`workingContextWindow` 拆分、冷启动 120k 一次性预填、
-  桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、页面文件 3.9 GB → 32 GB（需重启）、0x116 的 WinDbg 根因。
+  桌面磁贴文案（`C:\prts-desktop` 有未提交 UI 改动，不碰）、0x116 的 WinDbg 根因。
+  **页面文件（2026-11-14 晚）**：博士已把虚拟内存改为「自动管理所有驱动器的分页文件大小」（`AutomaticManagedPagefile=True`），
+  但重启前实测仍是 3968 MB / commit 上限 65.5 GiB——**生效需重启**；重启后先量 commit 上限再谈长跑。
   **2026-11-14 晚追加（工作窗口定为 128K）**：博士决定「取 128K，仅试一次，失败就停下」。按此做了唯一一次真机试用：
   `strata-iq3_xxs-128k.json`（safe 副本只改 `--max-context 131072`）经 `start-strata.cmd`（新增两个可选参数：配置/日志）启动，
   短请求 + 44,856 token 冷预填 + 多轮从 44k 涨到 127,188 token，**10 次请求全过**、每轮答对开头 `Line 00001`、引擎无重启、

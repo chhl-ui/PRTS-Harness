@@ -223,6 +223,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **工作窗口 = 128K（2026-11-14 博士决定，一次性真机试用通过）**：`src/runtime/model-profile.ts` 的 Strata 预设是 `contextWindow: 131072`、标签「本地 Strata（128K 工作窗口）」。试用内容：短请求、44.8k 冷预填、多轮从 44k 涨到 127,188 token（每轮都要答对开头 `Line 00001`），10 次请求全过、引擎无重启、日志无 WARNING、GPU 余量 960–1013 MiB、commit 余量 0.7–1.07 GiB；证据 `C:\local-llm\logs\strata-serve-128k.log` 与 `C:\prts-ops\strata-128k-trial-1705.log`。**这是工作窗口不是引擎上限**：启动探针仍按后端 `meta.n_ctx` 兜底；256K 档不因这次通过而恢复（那三次 0x116 在多轮 KV 路径）。
 - **嵌入默认只用 CPU**：`OllamaEmbedder` 的 `gpuLayers` 默认 0（= Ollama `options.num_gpu: 0`），`PRTS_EMBED_GPU_LAYERS=<n|auto>` 才放开。bge-m3 在 CPU 上约 20ms/条；日志实测 Ollama 在报 `free="14.4 GiB"` 后照样 `offloaded 25/25 layers to GPU`（WDDM 下显存可见性按进程统计，看不到别的进程），**推算**同机再跑 Strata 会叠加超额——那份日志里混着第二个生成模型，未隔离验证，所以别把某次冻结直接归因给它。默认不抢卡是零代价的降风险。`prts memory embed` 用同一条默认。回归 OE1—OE4。
 - **Strata 没有 `/v1/embeddings`**：向量路只能是 Ollama（`PRTS_EMBED_BACKEND=ollama`，默认）或独立的 OpenAI 兼容端点（`llama-server --embedding`），两者职责别混。现场证据与三类标注全文：`docs/strata-local-integration-2026-11-14.md`。
+- **页面文件（2026-11-14 晚）**：虚拟内存已设为「自动管理所有驱动器的分页文件大小」（`AutomaticManagedPagefile=True`），但重启前 `AllocatedBaseSize` 仍是 3968 MB、commit 上限仍是 65.5 GiB——Windows 重启时才按内存重算。**重启后先量 commit 上限再跑长跑**，别把「已改设置」当成「已生效」。
 
 ### stepNo 单一分配器 / 账本工具排除名单 / active 相位门
 
