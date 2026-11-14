@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { loadApiKey } from './secret.ts'
 import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
+import { buildOwnerChatDeps } from './owner-chat-deps.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
 const workspace = process.env.PRTS_WORKSPACE
@@ -82,28 +83,21 @@ const openTasksHint = describeOpenTasks(app.ledger)
 if (openTasksHint !== '') process.stdout.write(openTasksHint + '\n')
 process.stdout.write('prts chat — 输入消息开始对话，/exit 退出，Ctrl-C 中断\nprts> ')
 try {
-  const result = await runChat({
-    ctx: app.ctx,
-    lines,
-    // out 只写原文：增量输出时每片都是半句，换行由回合边界（onIdle）负责。
+  const result = await runChat(buildOwnerChatDeps({
+    app,
+    // 本地入口：宿主回显与模型增量都写 stdout。不传 term——chat.ts 在
+    // onAssistantDelta 缺省时把增量落到 out，审批也回到本地 [y/N] 交互。
     out: (text) => process.stdout.write(text),
-    cwd: workspace,
+    lines,
+    // 不传 sessionId：与改造前一致，每次启动开一个新会话。
+    workspace,
     dataRoot,
-    // 账本句柄来自 startRuntime（W0）。不传的话 /task 系列命令会在终端里报不可用。
-    ledger: app.ledger,
-    // §G2 时钟（未启用时为 undefined）：`/clock` 的观察位靠它；不传则命令报不可用。
-    clock: app.clock,
-    // P0-2a：所有者记忆命令（/memory /forget /correct）——同库同句柄，不再开第二个 store。
-    memory: app.memory,
-    dbPath: app.dbPath,
-    // E3 审批：授权句柄 + 能力桥都来自 startRuntime；缺任一则越界操作 fail-closed。
-    authority: app.authority,
-    approvalBridge: app.approvalBridge,
-    // 无参 /task-approve 的寻址：draft 不绑定会话，只能靠这条进程内指针。
-    draftTaskForSession: app.draftTaskForSession,
+    // `/dispatch` 的分派参数与 chat-serve 同一取法：跟随 PRTS_LLM_MODEL。
+    provider: 'deepseek-official',
+    model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
     // 回合结束先换行再打提示符，保证提示符另起一行（流式文本本身不带尾换行）。
     onIdle: () => process.stdout.write('\nprts> '),
-  })
+  }))
   process.stdout.write(`\n[prts] 共 ${result.turns} 轮\n`)
 } finally {
   rl.close()

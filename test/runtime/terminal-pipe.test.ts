@@ -86,6 +86,8 @@ async function rig(dataRoot: string, ws: string, script: ScriptedStep[]): Promis
     return runChat(buildOwnerChatDeps({
       app,
       term,
+      // 与 chat-serve 同构：宿主回显显式接管道。
+      out: (text) => term.pushHostOutput(text),
       lines,
       sessionId: currentSessionId.value,
       workspace: ws,
@@ -589,14 +591,16 @@ test('⑫b 入口文本守卫：chat-serve.ts 经 console.error(serveBanner(pipe
   )
 })
 
-test('⑫c 入口接线守卫：chat-serve.ts 的 runChat 走共享 builder（memory 不再漏接）', () => {
-  const source = readFileSync(
-    fileURLToPath(new URL('../../src/cli/chat-serve.ts', import.meta.url)),
-    'utf8',
-  )
-  assert.match(
-    source,
-    /runChat\(\s*buildOwnerChatDeps\(/,
-    'chat-serve.ts 的 runChat 应走 buildOwnerChatDeps，避免 deps 与测试/本地 REPL 分叉',
-  )
+test('⑫c 入口接线守卫：两个入口的 runChat 都走共享 builder（memory 不再漏接）', () => {
+  for (const entry of ['chat-serve.ts', 'chat-main.ts']) {
+    const source = readFileSync(
+      fileURLToPath(new URL(`../../src/cli/${entry}`, import.meta.url)),
+      'utf8',
+    )
+    assert.match(
+      source,
+      /runChat\(\s*buildOwnerChatDeps\(/,
+      `${entry} 的 runChat 应走 buildOwnerChatDeps，避免两个入口的 deps 再次分叉`,
+    )
+  }
 })

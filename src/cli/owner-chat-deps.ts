@@ -10,8 +10,17 @@
  * 也因此在远端被跳过。`test/runtime/terminal-pipe.test.ts` 的 rig 与入口「同构」
  * 曾是口头约定，两边一起漏接就谁也不红。
  *
- * 现在入口与测试 rig 都调这个 builder：字段只在一处决定，漏一个会被
- * 「⑥b /intent list 不报未配置」抓住。
+ * 2026-11-14 第二次收口：本地 REPL 也改走这里。此前它自己拼的 deps 比 serve 少
+ * `dispatch`，于是 `/dispatch` 只在远端可用；两边字段再次分叉只是时间问题。
+ *
+ * ## 两种接线形态（字段集合仍只在这一处决定）
+ *
+ * - 远端（chat-serve / terminal-pipe rig）：传 `term`，于是模型增量、审批通道、
+ *   回合结束推送都接到管道上；`out` 也由调用方接到 `term.pushHostOutput`。
+ * - 本地 REPL（chat-main）：不传 `term`。`onAssistantDelta` 保持缺省，chat.ts 会把
+ *   增量直接写 `out`（见 chat.ts 的 `else deps.out(delta)`）；`approvalChannel`
+ *   保持缺省，审批回到本地的 `[y/N]` 交互——**不要给本地硬塞一个假通道**，
+ *   那会把交互审批挤掉。
  *
  * ## 边界
  *
@@ -48,22 +57,28 @@ export interface OwnerChatTerm {
 
 export interface OwnerChatDepsInput {
   app: OwnerChatApp
-  term: OwnerChatTerm
+  /** 宿主回显出口：本地 REPL 写 stdout，远端接管道。必填——不做隐含推导。 */
+  out: (text: string) => void
+  /** 远端终端；提供时补模型增量/审批通道/回合结束推送，本地 REPL 不传。 */
+  term?: OwnerChatTerm
   lines: AsyncIterable<string>
-  sessionId: string
+  /** 会话 id；本地 REPL 不传（每次启动新会话，chat.ts 自己生成 id），serve 传服务端 id。 */
+  sessionId?: string
   workspace: string
   dataRoot: string
   provider: string
   model: string
+  /** 每轮结束后的提示符回调（本地 REPL 用）。 */
+  onIdle?: () => void
   onSessionChange?: (sessionId: string) => void
 }
 
 export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
-  const { app, term, lines, sessionId, workspace, dataRoot, provider, model, onSessionChange } = input
-  return {
+  const { app, out, term, lines, sessionId, workspace, dataRoot, provider, model, onIdle, onSessionChange } = input
+  const deps: ChatDeps = {
     ctx: app.ctx,
     lines,
-    out: (text) => term.pushHostOutput(text),
+    out,
     cwd: workspace,
     dataRoot,
     sessionId,
@@ -75,10 +90,15 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     authority: app.authority,
     approvalBridge: app.approvalBridge,
     draftTaskForSession: app.draftTaskForSession,
+    onIdle,
     onSessionChange,
     dispatch: { workspace, provider, model },
-    onAssistantDelta: (text) => term.pushModelDelta(text),
-    approvalChannel: { ask: (info) => term.requestApproval(info) },
-    onTurnEnd: (info) => term.pushTurnEnd(info.text ?? ''),
   }
+  // 远端形态才接的通道：本地缺省即「增量走 out、审批走 [y/N]」（见文件头）。
+  if (term !== undefined) {
+    deps.onAssistantDelta = (text) => term.pushModelDelta(text)
+    deps.approvalChannel = { ask: (info) => term.requestApproval(info) }
+    deps.onTurnEnd = (info) => term.pushTurnEnd(info.text ?? '')
+  }
+  return deps
 }

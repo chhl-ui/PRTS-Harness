@@ -127,6 +127,8 @@ try {
     const result = await runChat(buildOwnerChatDeps({
       app,
       term,
+      // 宿主回显接到管道（显式传，不在 builder 里由 term 反推）。
+      out: (text) => term.pushHostOutput(text),
       lines,
       sessionId: serveSessionId,
       workspace,

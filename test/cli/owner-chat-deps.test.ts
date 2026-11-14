@@ -36,6 +36,7 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
       draftTaskForSession,
     } as never,
     term: term as never,
+    out: (text: string) => term.pushHostOutput(text),
     lines: lines(),
     sessionId: 's1',
     workspace: 'C:/ws',
@@ -75,4 +76,41 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
   assert.deepEqual(events.at(-1), ['ask', asked])
   deps.onSessionChange?.('s2')
   assert.deepEqual(events.at(-1), ['session', 's2'])
+})
+
+/**
+ * 本地 REPL 形态：没有远端终端。这里断言的「缺省」是有意的——
+ * 补上 onAssistantDelta 会让增量绕过 out；补上 approvalChannel 会把
+ * 本地 `[y/N]` 交互审批顶掉（chat.ts 只在通道缺省时才走交互分支）。
+ */
+test('builder：本地形态不接远端通道，out 与 onIdle 直接透传', async () => {
+  const writes: string[] = []
+  const idle: string[] = []
+  const ledger = { tag: 'ledger' }
+  const memory = { tag: 'memory' }
+  async function* lines(): AsyncGenerator<string> { /* 本用例不消费 */ }
+
+  const deps = buildOwnerChatDeps({
+    app: { ctx: {}, ledger, memory, dbPath: 'C:/data/core.sqlite' } as never,
+    out: (text) => writes.push(text),
+    lines: lines(),
+    sessionId: 's1',
+    workspace: 'C:/ws',
+    dataRoot: 'C:/data',
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    onIdle: () => idle.push('idle'),
+  })
+
+  assert.equal(deps.approvalChannel, undefined, '本地必须保留 [y/N] 交互审批')
+  assert.equal(deps.onAssistantDelta, undefined, '本地增量走 out，不设远端分流口')
+  assert.equal(deps.onTurnEnd, undefined)
+  assert.equal(deps.ledger, ledger)
+  assert.equal(deps.memory, memory, '本地接入与远端同一处组装，memory 不能漏')
+  assert.deepEqual(deps.dispatch, { workspace: 'C:/ws', provider: 'deepseek-official', model: 'deepseek-chat' })
+
+  deps.out('回显')
+  deps.onIdle?.()
+  assert.deepEqual(writes, ['回显'])
+  assert.deepEqual(idle, ['idle'])
 })
