@@ -250,6 +250,124 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
 }
 
 /**
+ * 事实抽取后端的一次启动自检结果。
+ *
+ * 三个字段要能直接照着动作：`url` 是**实际探测的**那一串（配置原样回显不算），
+ * `warning` 里点名同一串，照着 curl 复现不需要二次推断。
+ */
+export interface ConsolidateBackendProbe {
+  /** 本次实际选用的后端：只有 `PRTS_CONSOLIDATE_BACKEND === 'openai'` 才走 openai。 */
+  backend: 'ollama' | 'openai'
+  /** 实际探测的完整 URL——警告里点名同一串，便于直接 curl 复现。 */
+  url: string
+  ok: boolean
+  /** 可达时 `null`；不可达时是一行可操作的中文警告。 */
+  warning: string | null
+}
+
+/**
+ * 事实抽取后端的启动自检（2026-11-14 联调漏检的补丁）。
+ *
+ * 为什么需要单独探一次：`memory-scheduler` 的模型阶段失败是**静默降级**
+ * （`modelSkips++`，事实抽取跳过，规则巩固照跑）。Ollama 没起时前台一切正常，
+ * 只有 `fact_cursor_turn_rowid` 停在旧位置——现象是「记忆永远不变事实」，
+ * 不探就只能靠手查水位线才发现（2026-11-14 就是这么漏的）。
+ *
+ * 地址与 `start.ts` 的 `consolidateProbe` 同源（同一组 env、同一组默认值，见
+ * `src/runtime/start.ts`「P1-3 后台巩固调度」那段的选后端逻辑）：恰好
+ * `PRTS_CONSOLIDATE_BACKEND === 'openai'` 才走 OpenAI 兼容端点（探 `${base}/models`），
+ * 其余一律按 Ollama 探 `${PRTS_OLLAMA_URL ?? 'http://127.0.0.1:11434'}/api/version`。
+ * 两处默认 base 也对得上 `OpenAIGenerator` / `OllamaGenerator` 的默认值——
+ * 探错地址等于不探，所以这里不另立一套默认值。
+ *
+ * 本函数**绝不 reject、也绝不挂住**：探活是启动路径上的自检，拖垮启动比漏检更糟。
+ * 任何 throw / 超时（默认 1500ms：`AbortController` 通知 fetch，外层再加一层硬截止，
+ * 防住不理会 signal 的实现）/ 非 2xx 都折算成 `ok: false` + 一行警告。
+ * 不接 `start.ts`——接线由主控另做，这里只交付可测的纯函数。
+ */
+export async function probeConsolidateBackend(opts: {
+  env?: Record<string, string | undefined>
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+} = {}): Promise<ConsolidateBackendProbe> {
+  const env = opts.env ?? process.env
+  const backend: ConsolidateBackendProbe['backend'] =
+    env.PRTS_CONSOLIDATE_BACKEND === 'openai' ? 'openai' : 'ollama'
+  const rawBase = backend === 'openai'
+    ? env.PRTS_CONSOLIDATE_BASE ?? 'http://127.0.0.1:8080/v1'
+    : env.PRTS_OLLAMA_URL ?? 'http://127.0.0.1:11434'
+  const baseUrl = rawBase.replace(/\/+$/, '')
+  const path = backend === 'openai' ? '/models' : '/api/version'
+  const url = `${baseUrl}${path}`
+  const timeoutMs = resolveProbeTimeoutMs(opts.timeoutMs)
+  const probe = createOllamaProbe({
+    baseUrl,
+    path,
+    timeoutMs,
+    // 自检只探一次；缓存是给「每轮巩固都探」的调用点用的，这里关掉以免
+    // 同一进程内两次自检拿到同一份陈旧结论。
+    cacheMs: 0,
+    ...(opts.fetchImpl === undefined ? {} : { fetchImpl: opts.fetchImpl }),
+  })
+  let ok = false
+  try {
+    // `AbortController` 只是「通知」：不理会 signal 的 fetchImpl 能让 `await probe()`
+    // 永久挂住，而这是启动路径。外层再压一层硬截止。
+    ok = await withDeadline(probe(), timeoutMs)
+  } catch {
+    // createOllamaProbe 内部已 catch，这一层只为「绝不 reject」留成硬保证。
+    ok = false
+  }
+  return {
+    backend,
+    url,
+    ok,
+    warning: ok ? null : formatConsolidateWarning(backend, url),
+  }
+}
+
+/** 不可达警告的措辞：URL、后果、修复方式三样缺一不可（否则又回到静默跳过）。 */
+function formatConsolidateWarning(backend: ConsolidateBackendProbe['backend'], url: string): string {
+  const fix = backend === 'openai'
+    ? '启动该端点（OpenAI 兼容服务的 GET /models 应返回 200）'
+    : '启动 Ollama（默认 http://127.0.0.1:11434，或用 PRTS_OLLAMA_URL 指向别处）'
+  return `[prts] 事实抽取后端不可达（${backend} @ ${url}）：事实抽取会在后台静默跳过，检索仍可用；修复：${fix}，或设 PRTS_CONSOLIDATE_BACKEND=openai 并把 PRTS_CONSOLIDATE_BASE 指向本地端点。`
+}
+
+/** 启动自检的默认超时：本机端点毫秒级可达，1.5 s 已是「明显没起」的判据。 */
+export const DEFAULT_CONSOLIDATE_PROBE_TIMEOUT_MS = 1500
+
+/**
+ * 超时归一化。`setTimeout(fn, 0 | NaN | 负数)` 会被当成「立即到期」，把自检变成
+ * 「必然不可达」——启动时天天误报比漏检更糟，非法值一律回落默认值。
+ */
+/** `setTimeout` 的上限（2^31-1 ms）。超过它的值会被 Node 压成 1 ms —— 又一个「必然不可达」。 */
+const MAX_PROBE_TIMEOUT_MS = 2_147_483_647
+
+function resolveProbeTimeoutMs(requested: number | undefined): number {
+  if (requested === undefined || !Number.isFinite(requested) || requested <= 0) {
+    return DEFAULT_CONSOLIDATE_PROBE_TIMEOUT_MS
+  }
+  // 3e9 这类值能通过 isFinite/正数检查，却被 setTimeout 压成 1 ms——与「传 0」同一个坑。
+  return requested > MAX_PROBE_TIMEOUT_MS ? MAX_PROBE_TIMEOUT_MS : requested
+}
+
+/** 硬截止：`AbortController` 只是通知，不理会 signal 的 fetch 仍会挂住调用方。 */
+async function withDeadline(pending: Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
  * 本地生成端点探活器：可用性的带缓存判定。
  *
  * 探活本身是一次 GET，毫秒级；缓存 60 s 让「服务没起」期间的每轮巩固
@@ -260,7 +378,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
 export function createOllamaProbe(opts: { baseUrl: string; path?: string; timeoutMs?: number; cacheMs?: number; fetchImpl?: typeof fetch }): () => Promise<boolean> {
   const baseUrl = opts.baseUrl.replace(/\/+$/, '')
   const path = opts.path ?? '/api/version'
-  const timeoutMs = opts.timeoutMs ?? 1500
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CONSOLIDATE_PROBE_TIMEOUT_MS
   const cacheMs = opts.cacheMs ?? 60_000
   const fetchImpl = opts.fetchImpl ?? fetch
   let cached: { up: boolean; at: number } | undefined

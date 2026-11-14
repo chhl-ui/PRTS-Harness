@@ -38,6 +38,7 @@ import { attachToolLoopAudit } from './tool-loop-audit.ts'
 import { isSandboxDenial } from './tool-denial.ts'
 import {
   attachMemoryScheduler, createOllamaProbe, parseFactsLimit, parseRulesMaxTurns,
+  probeConsolidateBackend,
   type MemoryScheduler,
 } from './memory-scheduler.ts'
 import {
@@ -1350,6 +1351,15 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     // `get()` 返回的是**已按半衰期衰减**的当前状态——情绪本来就会淡，这正是要的语义。
     ...(emotion === undefined ? {} : { currentValence: () => emotion?.get()?.valence }),
   })
+
+  // 巩固后端启动自检（2026-11-14 联调实测）：`PRTS_CONSOLIDATE_BACKEND` 留空时走默认
+  // Ollama（:11434），Ollama 没起时事实抽取被 `modelSkips++` **静默跳过**——mem_turns
+  // 照常涨、规则巩固照常跑，只有 `fact_cursor_turn_rowid` 停在旧位置能看出来。上一轮
+  // 就是这样漏掉的（事实库一条不增，靠手查水位线才发现）。
+  // 探一次、不可达打一行可操作警告；自检绝不阻塞或拖垮启动（函数本身不 reject）。
+  void probeConsolidateBackend()
+    .then((probe) => { if (probe.warning !== null) console.error(probe.warning) })
+    .catch(() => { /* 自检失败不改变启动结论 */ })
 
   // §G2 ① 时钟（方案 B：离屏自主）。`PRTS_CLOCK=off` 整体关闭。
   //
