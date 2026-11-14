@@ -563,6 +563,18 @@
   - **偏离记录**：搜索候选新建了两个测试文件（boundaries/hardening），与工单「只改 src/」不符；
     核实内容为独立边界用例、未动验收测试，予以接受并一并提交。
 
+- [x] **遗留三条的收口（2026-11-14）**
+  1. **自检接线的真实启动实证**：不带 `PRTS_CONSOLIDATE_BACKEND` 起 serve，stderr 确实打出
+     「[prts] 事实抽取后端不可达（ollama @ http://127.0.0.1:11434/api/version）…」——
+     `ad22675` 的最后一跳验证完毕。
+  2. **`step_begin` 的 `idempotent`**：不做「按工具名/步骤名自动推断」——那会削弱
+     「非幂等步骤只有 owner 可重试」这条 L4 不变量（`pwsh` 里可能包着 `Remove-Item`，系统判不准）。
+     改为在工具说明里给出可判断依据（读取/核对 → true；写/删改/副作用 → false；省略 = false 的后果），
+     `test/runtime/task-step-begin-guide.test.ts` 钉住这四个要素。
+  3. **技能停用词 / IDF：不采纳**。依据：库只有 6 条技能，IDF 样本不足；而「任务/核对/文档」
+     这类词正是 `sk-6eada982`（文档↔代码核对）的 trigger 核心词，停用它们会把真技能废掉。
+     `minScore=2` + 任务上下文已能把噪声挡在单 token 之外。等库上到几十条再谈。
+
 - [x] **时钟（§G2 ①）落地**（2026-11-10，方案 B 离屏自主）：`src\runtime\wake-clock.ts`
   + `start.ts` 接线 + K4 事件 `clock.fired`/`clock.stopped`。live 测试证明**模型真被调用**
   （不只是消息入队——`inbox.append` 不唤醒，只有 `agent.followup` 唤醒）。

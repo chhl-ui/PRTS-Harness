@@ -679,7 +679,11 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
   writeTool(
     'prts_task_step_begin',
     '声明一个执行步骤并开始。步骤编号由运行时统一发号，不要自己指定；'
-    + '返回的 stepNo 在 step_end 时原样传回。',
+    + '返回的 stepNo 在 step_end 时原样传回。'
+    + 'idempotent 表示「这一步重跑是否安全」：纯读取 / 核对 / 查询类传 true——'
+    + '进程中断被标 unknown 后，你（或博士）能把它重开接着做；'
+    + '写文件、删改、发外部请求这类有副作用的保持 false——重跑可能重复副作用，只有博士能重开。'
+    + '别一律省略（省略 = false），也别一律传 true。',
     {
       type: 'object',
       properties: {
