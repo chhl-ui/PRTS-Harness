@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，164 个测试文件
+npm test               # node --test，226 个测试文件
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
 ```
@@ -77,7 +77,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码，不要抄文档：`grep -rn "name: 'prts_" src`。
 
-- **PRTS 自有工具**（当前 13 个 `prts_*`）：任务（`prts_task_create` / `prts_task_list`）、记忆（`prts_memory_recall` / `prts_memory_summarize`）、会话（`prts_session_recall` / `prts_session_archive`）、意图（`prts_intent_create` / `prts_intent_list`）、技能（`prts_skill_propose` / `prts_skill_list`）、分派（`prts_subtask`）、联网（`prts_web_search` / `prts_web_fetch`）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
+- **PRTS 自有工具**（当前 30 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，需 `PRTS_WEB_SEARCH` 才挂载）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
 - **DSH 插件工具**（`config\prts.yml`）：`read` / `read_image` / `write` / `edit`（经 K2a 守卫）、`glob` / `grep`（ripgrep 后端）、`working_directory`（只切会话 cwd，不产生能力）、`pwsh`（win32）/ `bash`（非 win32，互斥）。
 - **写前必读**：`write` 新建放行；覆盖会话从未接触过的已存在文件被拒（`FS_NOT_OBSERVED`）；`edit` 必须先读，读过后文件被外部改动会报 `FS_STALE_VERSION`。回归见 `test\runtime\fs-tools.test.ts`。
 - **模型侧不接受 actor 入参**：actor 在工具内部写死为 `{ kind: 'model', sessionId }`；属于 owner/system 的固定通道没有任何工具封装。
@@ -128,7 +128,7 @@ src\
                 terminal-server、owner-protocol、各 *-tools、tool-loop-guard
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           164 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           226 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -161,8 +161,8 @@ test\           164 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`npm test` 本机实测 **888 passed / 0 failed**，98s（2026-11-07，164 个测试文件）。
-- **实现 vs 验收**：初版 17 项全部有实现；验收完成 9 项、部分 2 项、待博士盲评或外部条件 6 项。逐项判据与证据见 `docs\TODO.md` §A。
+- **测试**：`npm test` 本机实测 **1221 passed / 0 failed**，102.6s（2026-11-14，226 个测试文件）。
+- **实现 vs 验收**：初版 17 项全部有实现；验收全过 8 项、机制级 1 项（V1-05）、部分 2 项、未验 6 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
 
@@ -182,5 +182,5 @@ test\           164 个测试文件；test\support\ 是驱动、脚本化模型�
 | 改代码前先认规则 | `AGENTS.md`——工具层接线事实、沙箱、所有者通道、K6 组合、外部参考与选型规则 |
 | 实现到验收的差距 | `docs\TODO.md`（§A 对照表）、`docs\PENDING-2026-11-05.md` |
 | 产品目标与第一版范围 | `docs\reference\` 两份原文 |
-| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261106-session-h.md`） |
+| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261114-session-n.md`） |
 | 设计与专项调查 | `docs\` 下的 `design-*` / `memory-*` / `v1-*` |
