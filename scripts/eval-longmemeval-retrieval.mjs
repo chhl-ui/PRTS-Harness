@@ -33,6 +33,10 @@ const turnId = (qid, sid, ti) =>
 const pct = (x, n) => `${((100 * x) / n).toFixed(1)}%`
 
 const data = JSON.parse(readFileSync(SRC, 'utf8'))
+/** `TYPE=multi-session`：只跑某个题型（C 第二步的小样本对比用；空 = 全部）。 */
+const TYPE = process.env.TYPE ?? ''
+const picked = TYPE === '' ? data : data.filter((q) => q.question_type === TYPE)
+if (TYPE !== '') console.log(`题型过滤：${TYPE} → ${picked.length} 题`)
 const store = MemoryStore.open(DB)
 
 /** `EMBED=1`：用 llama.cpp 的 OpenAI 兼容端点算查询向量；默认 null = 纯字面。 */
@@ -50,7 +54,7 @@ let n = 0
 let skipped = 0
 const t0 = Date.now()
 
-for (const q of data) {
+for (const q of picked) {
   if (LIMIT_Q > 0 && n >= LIMIT_Q) break
   const gold = []
   ;(q.haystack_sessions ?? []).forEach((list, si) => {
@@ -75,11 +79,15 @@ for (const q of data) {
     : undefined
   const diversityCap = Number(process.env.DIVERSITY_CAP ?? '0')
   const spreadHops = process.env.SPREAD_HOPS === '1' ? 1 : 0
+  // C 第二步：把摘要路打开（`SUMMARY_QUOTA>0`），看「摘要命中→回表展开」是否抬 any@8。
+  // 默认 0 = 关闭，与 bench/memory-baseline.json 的口径一致。
+  const summaryQuota = Number(process.env.SUMMARY_QUOTA ?? '0')
   const hits = store.search({
     text: q.question, includeOrigin: ['benchmark'], limit: K2,
     ...(hintAnchorMs === undefined ? {} : { hintAnchorMs }),
     ...(diversityCap > 0 ? { diversityCap } : {}),
     ...(spreadHops === 1 ? { spreadHops } : {}),
+    ...(summaryQuota > 0 ? { summaryQuota } : {}),
     ...(queryVector === undefined ? {} : { queryVector, semanticTopK: K2, semanticMinSim: 0.25 }),
   })
     .filter((h) => h.kind === 'turn')
