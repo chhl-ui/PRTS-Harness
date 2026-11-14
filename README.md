@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，229 个测试文件
+npm test               # node --test，230 个测试文件
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
 ```
@@ -97,7 +97,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
 | `/persona [预设名]` | 人格预设；切换后需重启 `prts chat`（人格在启动时装配） |
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
-| `/model <预设名>` | 模型后端；切换后需重启 `chat:serve`（窗口在启动期定） |
+| `/model <预设名>` | 模型后端；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
 | `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话 |
 | `/task-bind <taskId>` | 把**未结且未完成**的任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft）。`verifying`（已声明完成待裁决）**不接回**——用 `/accept` 或 `/reject` 处理（`ledger.ts:474` 只放行 draft/active/paused/blocked） |
@@ -128,7 +128,7 @@ src\
                 terminal-server、owner-protocol、各 *-tools、tool-loop-guard
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           229 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           230 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -141,7 +141,7 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 | `memory.sqlite` | 长期记忆：片段、事实、向量索引、巩固与纠正记录 |
 | `persona.sqlite` | 人格预设与当前 active |
 | `skills.sqlite` · `emotion.sqlite` · `proactive.sqlite` · `reminders.sqlite` · `cost.sqlite` | 各机制自己的库 |
-| `model-profile.json` | `/model` 写入的后端预设，`chat:serve` 启动时读并覆盖 env |
+| `model-profile.json` | `/model` 写入的后端预设；两个入口（`chat:serve` / `prts chat`）启动时读并覆盖 env |
 | `terminal.endpoint` | 所有者通道的管道名（listen 成功之后才原子发布） |
 | `secrets\deepseek.key` · `secrets\firecrawl.key` | 兜底明文密钥（读到即告警） |
 | `dsh-home\sessions\**` | DSH 会话日志（jsonl）：`/sessions`、回放、流式兜底都读它 |
@@ -161,7 +161,7 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`npm test` 本机实测 **1231 passed / 0 failed**，101.7s（2026-11-14，229 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。
+- **测试**：`npm test` 本机实测 **1235 passed / 0 failed**，103.7s（2026-11-14，230 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 8 项、机制级 1 项（V1-05）、部分 2 项、未验 6 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。

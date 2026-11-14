@@ -112,6 +112,8 @@
 
 - [x] **`chargeUsage` 接线：预算开始真的生效（D5，2026-11-14）**：此前 `ledger.chargeUsage` 在 `src/` 零调用点，usage 恒 0，`/budget` 设了也不会有任何效果。现在 `start.ts` 在**回合边界**（`agent/turn-stopping`）把本回合用量写进绑定任务：`rounds` +1（一次回合，不是一次模型调用——工具循环一回合可能多次调模型）、`ms` = `agent/inbox/claimed` → turn-stopping 的墙钟、`costUsd` = 该回合每个 `agent/assistant-stream` usage chunk 经 `priceOf` 折算后累加（与 cost.sqlite 同一价表；单价未配为 0）。只为 `taskForSession(sessionId)` 有绑定的会话计费（时钟/子任务会话不绑定），写失败只打日志、不改回合结果。回归 `test/runtime/task-usage-charging.test.ts` U1（rounds/ms/costUsd）/ U2（未绑定不计）/ U3（`maxRounds=0` → blocked，by=system）；`task-loop` 负向⑥改为查 `task.noted` 事件正文（不再钉 revision 差值——每回合会多一条 `usage.charged`）。全量 **1231 pass / 0 fail**（101.7s，229 个测试文件）、`tsc -p .` exit 0。**真机冒烟（同日晚）**：真 `chat:serve` + Strata，`/task 用量计费真机冒烟（D5）` → 一句「好了」的回合结束后账本 usage = `{"costUsd":0,"rounds":1,"ms":3031}`（task-f8f9a908，随后 `/cancel`，costUsd 0 因单价未配）；即真实入口的回合边界计费成立。**仍未做**：consolidation 侧费用（`cost.record` 只记 `kind:'model'`）；`PRTS_PRICE_*` 未配时 usd 恒 0。
 
+- [x] **模型 profile 两个入口统一（2026-11-14 审计修正）**：此前只有 `chat-serve.ts` 读 `<dataRoot>/model-profile.json`；而 `prts-chat.cmd` 跑的是 `npm run chat`（`chat-main.ts`），所以桌面端或 `/model` 切到 Strata 后，用 .cmd 启动仍打官方端点——切换看起来「没生效」。**修法**：`src/runtime/model-profile.ts` 抽 `applyProfileEnv(dataRoot, env?)`（文件不存在返回 undefined、不接管；`undefined` 值用于清 `DEEPSEEK_BASE_URL`/`PRTS_LLM_MODEL`），`chat-serve` 与 `chat-main` 共用；`/model` 的提示文案改为「重启当前入口」。回归 `test/runtime/model-profile-apply.test.ts` MP1—MP4（strata 四项 env、无文件不接管、切回官方清变量、源码守卫两个入口都必须调）。全量 **1235 pass / 0 fail**（103.7s，230 个测试文件）、`tsc -p .` exit 0。
+
 - [ ] **挂账（session O 收口，未做）**：以下都不在本会话做，写明归属避免被当成新发现——
   - §B 盲评（V1-03/04/05）：博士 2026-11-14 决定暂缓，解冻由博士重提；
   - §F 四项外部条件：V1-07 7 天试用、V1-13 连续 7 日、V1-12 停机权误报率、V1-16 费用分账；
