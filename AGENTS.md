@@ -136,7 +136,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 ### 账本工具集（D2 落地）与两处未接/取舍
 
-- **工具面**：`src\runtime\task-tools.ts` 的 `createTaskTools()` 注册 13 个 `prts_task_*` 工具（create / list / get / note / set_resume / step_begin / step_end / add_evidence / claim_done / block / unblock / pause / resume）。返回的 `names` 是**注册回执**，`startRuntime()` 以 `toolNames` 透出——工具面清单不手抄常量，避免与注册漂移。
+- **工具面**：`src\runtime\task-tools.ts` 的 `createTaskTools()` 注册 14 个 `prts_task_*` 工具（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）。返回的 `names` 是**注册回执**，`startRuntime()` 以 `toolNames` 透出——工具面清单不手抄常量，避免与注册漂移。**每个工具集都要进 toolNames**：2026-11-14 审计发现 `prts_subtask` 注册了却漏在回执里（29 vs 30），回归 `test/runtime/tool-surface.test.ts`。
 - **draft 指针**：`draftTaskForSession(sessionId)` 是进程内易失提示（`Map`），只为无参 `/task-approve` 寻址。**它不是绑定**：draft 仍不属于任何会话（`task-tool.test.ts:70` 钉住这条）。重启丢指针只影响便利性，显式 id 路径仍可用。
 - **会话绑定的唯一入口是 owner 通道**：`/task <目标>`（开即绑），或 `/task-approve` 批准模型 draft 时的 `bindSession → activate`。顺序不能反：`bindSession` 允许 draft，失败时任务停在 draft、无半途副作用；反序会在 bind 失败时留下「已 active 但无人推进」，而 `activate` 要求 draft、无法回退。
 - **归属校验在工具层**：`ledger.perm` 只判 `actor.kind`，不判「这个任务是不是你的」（`ledger.ts:303-312`）。`taskIdOf()` 要求显式 `taskId` 必须等于 `taskForSession(sessionId)`，否则拒——没有这一步，模型拿到任意 taskId 就能改写别人的任务。
@@ -233,7 +233,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 | 强制点 | DSH `tools.guard`（唯一强制点）；`tools\pre-execute` 只决定「问不问人」 | 工具内部，失败直接 `raise` |
 | 拒绝什么 | 一次调用 | 一次入参 |
 
-**中间有一条旁路，它是叠加结果、不是设计**：`classify`（`src\authority\classify.ts`）对未登记的工具名走 `default`，返回 `tool:<name>`；而 `start.ts` 给 `guard` 与 `pre-execute` 的过滤只认 `fs.read:` / `fs.write:` / `fs.delete:` 前缀。两者叠加 → 任何带文件路径参数但不叫 `read`/`write`/`edit` 的工具，capability 被整体丢弃，guard 与 E3 都不碰它。**「账本工具不走 guard」不代表「被授权豁免」，它只是没被分类覆盖 + 过滤没命中。**
+**中间有一条旁路，它是叠加结果、不是设计**：`classify`（`src\authority\classify.ts`）对未登记的工具名走 `default`，返回 `tool:<name>`；而 `start.ts` 给 `guard` 与 `pre-execute` 的过滤只认 `fs.read:` / `fs.write:` / `fs.delete:` / `net:` 前缀。两者叠加 → 任何带文件路径参数但不叫 `read`/`write`/`edit` 的工具，capability 被整体丢弃，guard 与 E3 都不碰它。**「账本工具不走 guard」不代表「被授权豁免」，它只是没被分类覆盖 + 过滤没命中。**
 
 所以路径域收敛必须由工具自己承担：D2 的 `prts_task_add_evidence` 用 `isWithin(realpathBestEffort(...))` 做「工作区包含 + dataRoot 排除」的双重硬判（`realpathBestEffort` / `isWithin` 在 `src\authority\paths.ts`；规范化必须与 authority 同源，否则比较域不一致会产生假阴性）。库侧 `ledger.addEvidence` 只校验「非空 + 绝对路径 + 文件存在」，**不做域判定**——库不持有 workspace/dataRoot 配置，那是运行时的知识。
 
@@ -255,7 +255,8 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   `startupCheck` 返回 `read-only`（断链或缺表）时不得调用 `initCoreDb`——
   `startRuntime` 经 `assertStartupSafe` 直接拒绝启动（运行时没有只读模式，
   降级只读会等到第一轮写操作才抛 `READ_ONLY`，故障信息离根因太远）；
-  需要只读查看时走 `prts verify` 的只读连接。
+  需要只读查看时**没有专用 CLI**（`prts` 只有 upgrade / memory / archive / emotion，`prts verify` 不存在）：
+  以 `{ readOnly: true }` 打开 Ledger/AuditLog（写方法一律抛 `READ_ONLY`），两条链的校验由启动时 `startupCheck` 承担。
 - K2a 授权（`src/authority/`）：`Authority.guard(call)` 与 DSH `tools.guard` 同签名（同步、
   返回理由串即拒绝）——**守卫是唯一强制点**，pre-execute 瀑布与审批应答可被前置插件伪造；
   decide 每次直查 SQLite（无进程内缓存），跨进程撤销即时生效。
@@ -294,7 +295,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   **不要用递归白名单「猜」payload 形状**：`src/cli/chat.ts` 曾因白名单只含 `chunks/delta/message/content`、不含 `frame`/`chunk`，导致 7 个事件全部提取为空、终端只能等回合结束走日志兜底；而一旦放宽到能命中 `frame`，同一次回复又会被 `block-end` 的 `block: {type:'text',text}` 重复计入。按契约精确取 `text-delta`，日志兜底只在没收到任何 delta 时启用。
 - `prts chat` 的 readline 必须在 `startRuntime()` 之前建立并立即开始收集行（`src/cli/chat-main.ts` 的 `lineSource`）。`startRuntime` 要几秒，这期间 stdin 无消费者会丢行：`printf 'hi\n/exit\n' | node src/cli/chat-main.ts` 曾出现只收到 `/exit`、`hi` 静默丢失，表现为「共 0 轮」且无报错。
 - **K2a 已挂到 DSH 唯一强制点 `tools.guard`**（`src/runtime/start.ts`）。挂载点是 **boot() 返回之后**——`prepare` 在 config-tree 挂载前执行（`dsh-app-boot/lib/types/index.d.ts:335`），那时 `tools` 服务还不存在。库路径与守护进程一致：`dbPath ?? PRTS_DB ?? <dataRoot>/core.sqlite`（`supervisor.ts:62`、`:158`），open 前 `initCoreDb` 幂等建表（全是 `CREATE TABLE IF NOT EXISTS`）。sessionId 取 `exec.agent?.session?.id`；`classify` 抛错转成拒绝理由（DSH 对抛异常 guard 的行为未核实，不依赖）；`tools` 服务缺失或 `Authority.open` 失败即 **throw**，不允许以无守卫状态启动；`dispose()` 里必须先 `authority.close()` 再销毁 ctx，否则 Windows 上 sqlite 文件被锁、临时目录清理报 EPERM。
-  **当前只覆盖 `fs.read` / `fs.write` / `fs.delete`**：三类命中 `protectedRoots` 一律 deny（`fs.read` 此前是无条件 allow，等于 `<dataRoot>/secrets/*.key` 对模型 shell 敞开——`dsh-sandbox-windows-acl` 只做写限制，读侧原本无人管）。范围到此为止——`exec` / `net` / `system` / `tool` 未受管辖，归 K2b。原因——K2a 对 pwsh 只能整体放行或整体拒绝（命令体内的写/删识别不了，见 `src/authority/index.ts` 头注释），整体拒绝会让 `test/runtime/runtime.test.ts` 的 R2（pwsh 写区内文件并断言存在）必红，而且那不是真正的安全边界。
+  **当前覆盖 `fs.read` / `fs.write` / `fs.delete` / `net`**：fs 三类命中 `protectedRoots` 一律 deny（`fs.read` 此前是无条件 allow，等于 `<dataRoot>/secrets/*.key` 对模型 shell 敞开——`dsh-sandbox-windows-acl` 只做写限制，读侧原本无人管）；net 在 2026-11-14 前已纳入（`classify` 的代理映射 + 白名单/审批，回归 `test/authority/net-guard.test.ts`）。**仍未受管辖的是 `exec` / `system` / `tool`**，归 K2b。原因——K2a 对 pwsh 只能整体放行或整体拒绝（命令体内的写/删识别不了，见 `src/authority/index.ts` 头注释），整体拒绝会让 `test/runtime/runtime.test.ts` 的 R2（pwsh 写区内文件并断言存在）必红，而且那不是真正的安全边界。
 - `ctx.jobs` 作业接口：`start(spec)` 需先 `attachController(name)`；`JobSpec={kind,label,owner?,run(job):JobHooks}`，`JobHooks={cancel(reason?),done:Promise<JobOutcome>}`（done 必须 resolve 不能 reject）；`kill(id,caller?,reason?)`、`wait(id,ms)` 按 JobId 操作，`list()` 返回视图（无 kill 方法）。
 - `agent.cancel({kind:'user'})` 同步方法；`agent.whenIdle()` 等回合收敛；回合内错误只经 `throwError()`（`dsh-agent-loop` 0.2.1-rc.2 `lib/index.js:877-886`：先 `emit('agent/error')`（:880）再 `throw`）上报；`kick()`（:887）的 `catch {}` 随后吞掉异常，所以不经 `throwError` 的抛出既无 emit 也无外部迹象（`unhandledRejection` 也不会响）。要拿错误**必须订阅 `agent/error`**，不能依赖异常传播。
 - `agent.followup/steer/inject` 的入参必须是 `createUserMessage()` 等 `createMessage` 系列的结果（`dsh-llm` 0.2.1-rc.2 `lib/index.js:37-43` 补 `id`，`:59-64` 补 `role:'user'`）；三者本身不归一化入参（`dsh-agent-loop/lib/index.js:803` 原样 `inbox.splice`，:806/:809/:812 只转 target+wakeup）。传裸 `{content,source}` 缺 `role`/`id` → `serialize()`（`dsh-llm-deepseek/lib/index.js:1590`，由 `request()` :2190 调用）抛 TypeError，被 `generate()` 的 catch 包成 `LlmError(code:'TRANSPORT')`（:2156）——报错码指向传输，实为入参结构不合法。
@@ -304,7 +305,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 ### 记忆的所有者删除与纠正（P0-2a）
 
-`MemoryStore.planForget / forget / correctFact` + `forget-flow.ts` 编排：turn/fact 级联删除（含 vectors/mentions/孤儿实体/sessions 重算 + FTS optimize + wal_checkpoint 物理收口），fact 可纠正（`superseded_by` 可逆）；turn 只能删不能改。入口：`prts memory find/forget/correct` 与 chat 的 `/memory /forget /correct`——全是所有者通道，模型面零工具。设计与边界（含 P0-2b 会话日志未做的原因）见 `docs/design-memory-forget.md`。
+`MemoryStore.planForget / forget / correctFact` + `forget-flow.ts` 编排：turn/fact 级联删除（含 vectors/mentions/孤儿实体/sessions 重算 + FTS optimize + wal_checkpoint 物理收口），fact 可纠正（`superseded_by` 可逆）；turn 只能删不能改。入口：`prts memory find/forget/correct` 与 chat 的 `/memory /forget /correct`——全是所有者通道，模型面零工具。设计与边界见 `docs/design-memory-forget.md`；P0-2b 会话日志删除另起 `src/memory/session-purge.ts`（`/forget-session`：按 DSH 写租约判在用、整目录删、进 K4）。
 
 ## 外部参考与选型
 

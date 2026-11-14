@@ -108,11 +108,16 @@
   - `memory.sqlite` `memory_events` seq 1266：`fact.asserted`，`fact-cace207a`，`subject=我 / predicate=做过 / confirmation_basis=verifier / provenance=inferred / slot=任务标题 / derived_from_task_id=task-3794f6d7…`（DESIGN-08；经验事实在**远端 serve 进程**里写出，正是上一轮缺 `memory` 接线时被跳过的那一步）。
   即上一轮挂账的「接线已通、行为未验收」由此核销；也顺带修正上一轮的口径：serve 缺 `memory` 时被跳过的是**经验事实**，`skill-outcome` 情绪当时仍会写（它只依赖 emotion 库）。
 
+- [x] **默认沙箱的风险可见化 + 工具面清单自证 + 文档失真题（2026-11-14 审计后修）**：审计实测默认 `local` 后端**没有读隔离**——模型 shell 能读 `C:\prts-data\secrets\deepseek.key`（`READ_OK len=35`），Low IL 只挡它连所有者管道，不挡读文件。默认值按 §E 的决定维持 local，因此只在启动时把风险说出来：新增 `src/sandbox/backend-warning.ts` 的纯函数 `readIsolationWarning`（local 返回一行含数据根与 appcontainer 出口的 `console.warn`，appcontainer 返回 undefined），`startRuntime` 在解析后端后调用。同轮修 `toolNames` 漏 `prts_subtask`（注册回执 29 vs 实际 30，与 `start.ts` 自己的「漏一个工具集断言就静默变绿」注释冲突）：`createSubtaskTool` 补 `names`，`start.ts` 的 `toolNames` 汇入。回归：`test/sandbox/backend-warning.test.ts` BW1—BW3、`test/runtime/tool-surface.test.ts` TS1（均先红后绿）。**文档失真四条同轮修正**：README 的「local 写不了工作区」（实测可写，真正的差异是无读隔离）与「联网工具需 `PRTS_WEB_SEARCH` 挂载」（实际按 `secrets/firecrawl.key` 挂载）；AGENTS 的 `prts verify`（无此命令）与 P0-2b「未做」（已在 `src/memory/session-purge.ts` + `/forget-session`）；另修 AGENTS 的 K2a 覆盖范围（net 早已纳入，只有 exec/system/tool 未管）与任务工具数 13→14。**同轮测试稳定性**：全量首跑暴露 `emotion-memory.test.ts` ME7 用真实时钟测 50ms 冷却——并发负载下两次 fire 间隔被拉长，冷却内也写了第二条（假红）；`attachMemoryInjection` 增可选 `now` 注入（缺省 `Date.now`），ME7 改为逐毫秒推进（40ms 内不写 / 60ms 写），确定性通过。修后全量 **1228 pass / 0 fail**（103.5s，228 个测试文件）、`tsc -p .` exit 0。
+
 - [ ] **挂账（session O 收口，未做）**：以下都不在本会话做，写明归属避免被当成新发现——
   - §B 盲评（V1-03/04/05）：博士 2026-11-14 决定暂缓，解冻由博士重提；
   - §F 四项外部条件：V1-07 7 天试用、V1-13 连续 7 日、V1-12 停机权误报率、V1-16 费用分账；
-  - V1-08② 跨天说出未完成事项（脚本无判据）；
+  - **预算与费用闭环未接**：`chargeUsage` 零调用 → usage 恒 0 → `/budget` 设了不生效；`cost.record` 只记 `kind:'model'`、consolidation 从未记；`PRTS_PRICE_*` 未配时生产 698 条 cost 记录 usd 全 0；
+  - **K5/K3 未进生产入口**：无 manifest、`integrity.*` 事件 0；`Supervisor.start` 只被测试调用，`StopController` 只挂在 `src/runtime/main.ts`——`prts chat` 没有完整停机权链路（V1-12 的根因）；
+  - V1-08② 跨天说出未完成事项（脚本无判据）；V1-08① 只在 8000 窗口压测（262144 真实窗口未测）；
   - §C 本条的「模型后端不可达」后半段：启动时对 `baseUrl` 探 `/models` 仍未做（只有 20s `PRTS_TURN_PROGRESS_MS` 提示与 `probeConsolidateBackend` 的巩固后端自检）；「中途挂掉」的独立检测同样未做；
+  - 记忆质量与运行面：LongMemEval any8 45.09%、bge-m3 不在线时 `mem_vectors` 301/310、lonely-facts 阈值 0.6 高于生产事实最高 importance 0.542；技能 candidate 3 条无评估；会话日志无保留策略；
   - §D V1-18 扩样 100+（NInfer 崩溃，冻结）。
 
 - [x] **appcontainer 三档端到端 —— 全段已验（2026-11-09）**：**confine 层已有真机证据**——`mode: 'read-only'` 下 pwsh 写工作区被 OS 拒（`test\sandbox\live-wiring.test.ts` 新增 pwsh 用例；pwsh 7.6.9 实测：版本可读、workspace-write 能写、越界写与读密钥 denied）。

@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，226 个测试文件
+npm test               # node --test，228 个测试文件
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
 ```
@@ -77,7 +77,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码，不要抄文档：`grep -rn "name: 'prts_" src`。
 
-- **PRTS 自有工具**（当前 30 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，需 `PRTS_WEB_SEARCH` 才挂载）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
+- **PRTS 自有工具**（当前 30 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载；`PRTS_WEB_SEARCH` 控的是 DSH 侧 server-side search，不是这两个工具）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
 - **DSH 插件工具**（`config\prts.yml`）：`read` / `read_image` / `write` / `edit`（经 K2a 守卫）、`glob` / `grep`（ripgrep 后端）、`working_directory`（只切会话 cwd，不产生能力）、`pwsh`（win32）/ `bash`（非 win32，互斥）。
 - **写前必读**：`write` 新建放行；覆盖会话从未接触过的已存在文件被拒（`FS_NOT_OBSERVED`）；`edit` 必须先读，读过后文件被外部改动会报 `FS_STALE_VERSION`。回归见 `test\runtime\fs-tools.test.ts`。
 - **模型侧不接受 actor 入参**：actor 在工具内部写死为 `{ kind: 'model', sessionId }`；属于 owner/system 的固定通道没有任何工具封装。
@@ -128,7 +128,7 @@ src\
                 terminal-server、owner-protocol、各 *-tools、tool-loop-guard
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           226 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           228 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -161,7 +161,7 @@ test\           226 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`npm test` 本机实测 **1224 passed / 0 failed**，101.9s（2026-11-14，226 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。
+- **测试**：`npm test` 本机实测 **1228 passed / 0 failed**，103.5s（2026-11-14，228 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 8 项、机制级 1 项（V1-05）、部分 2 项、未验 6 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
@@ -169,7 +169,7 @@ test\           226 个测试文件；test\support\ 是驱动、脚本化模型�
 ## 边界（实测结果，不是待办）
 
 - **沙箱三档**：`/sandbox view|edit|full` → `read-only` / `workspace-write` / `danger-full-access`，写 `sandbox/mode` 会话事件（per-session，随会话日志回放重建）。切档会先 kill 活 PTY——持久 shell 只在起 shell 时 confine 一次。`view` 档下 fs 写/删由 `src\runtime\start.ts` 直接拒：本地 fs 后端不消费 `sandboxPolicy`，不在这里拦就名不副实（实测过：切 view 后 `write` 照写不误）。
-- **后端差异是真实的**：`local` 走 `dsh-sandbox-windows-acl` 的 WRITE_RESTRICTED token，本机实测**连 `C:\prts-workspace` 都写不了**；`appcontainer` 下真机三臂通过——工作区内写成功、工作区外写失败且文件未创建、读密钥被拦（`test\sandbox\live-wiring.test.ts`）。要能写工作区就用 appcontainer。
+- **后端差异是真实的**：`local`（`dsh-sandbox-windows-acl` 的 WRITE_RESTRICTED token）**只限写、不限读**——WO 自动授权后能写工作区（2026-11-14 实测 `wrote:true`），但模型 shell 能读数据根下的文件，包括 `secrets/deepseek.key`（实测 `READ_OK len=35`；shell 是 Low IL，只挡它连所有者管道）。`appcontainer` 下真机三臂通过——工作区内写成功、工作区外写失败且文件未创建、读密钥被拦（`test\sandbox\live-wiring.test.ts`）。代码默认 local，两个部署入口都设 `appcontainer`；直接 `npm run chat` / `npm run chat:serve` 会走 local，启动时会打一行「没有读隔离」警告。
 - **`pwsh` 的命令体不归 K2a**。守卫识别不了命令体内的写删，对 `exec` / `net` / `system` 只能整体放行或整体拒绝；判定分工放在 OS 层（沙箱）。`src\runtime\start.ts` 里显式过滤 `exec` / `tool` / `system` 是分工，不是遗漏。设计见 `docs\k2b-exec-boundary-design-2026-11-05.md`。
 - **E3 审批覆盖 `fs.*` 与 `net`**，不覆盖 `exec` / `system` / `tool`——pwsh 命令体内的写删识别不了，整体拒绝会切掉现有能力。只有 `decide()` 返 `ask` 才问人：`allow` 原样放行，`deny`（如 `protectedRoots`）不可审批，交回同步守卫去拒并落 `tool.denied`。三层授权语义：`protectedRoots` 内恒 `deny`，工作区外且非 protected 为 `ask`，工作区内 `allow`；优先级 `deny > ask > allow`。
 - **请求重试会重复输出片段**：失败重试会起新 attempt 从头重发 delta，已经写进终端的片段撤不回来。正常对话（无错误、无工具重试）不触发。
