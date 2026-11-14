@@ -132,7 +132,7 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 | 阶段 | 内容 | 依赖 | 状态 |
 |---|---|---|---|
 | P0 | 本设计稿 | — | 定稿（2026-11-14 复核） |
-| P1 | temporal + multi-session 检索（时间线索解析、session/entity 聚合、时间窗） | P0 | 进行中（P1a 时间线索 → P1b 多会话聚合） |
+| P1 | temporal + multi-session 检索（时间线索解析、session/entity 聚合、时间窗） | P0 | **负结果收口（2026-11-14，§11.5/§11.6）**：四条路线全无效，检索层不是这 64% 漏检的解法 |
 | P2 | 纸带扩展：`pinned` / `last_used` + `summaryQuota` 接入 + 压缩摘要宿主桥 | P0、P1 | 冻结 |
 | P3 | 50 题 QA 基线 | P2 | 冻结 |
 | P4 | 情绪 → 记忆调制（importance/检索权重） | P2、P3 | 冻结 |
