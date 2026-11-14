@@ -1266,9 +1266,9 @@ export class MemoryStore {
     // ---- 摘要路（Wave B）：情景大意 ----
     // 与画像路同构：独立表、独立 FTS、独立名额。默认 0，保证不开摘要路时基线一字不变。
     const summaryQuota = q.summaryQuota ?? 0
-    const summaryHits: MemoryHit[] = summaryQuota <= 0 || ftsMatch === null ? [] : (
-      this.db.prepare(
-        `SELECT s.summary_id, b.body
+    const summaryRows: Array<{ summary_id: string; body: string | null; source_turn_ids: string | null }> =
+      summaryQuota <= 0 || ftsMatch === null ? [] : this.db.prepare(
+        `SELECT s.summary_id, b.body, s.source_turn_ids
            FROM mem_fts_summaries
            JOIN mem_summaries s ON s.rowid = mem_fts_summaries.rowid
            LEFT JOIN mem_bodies b ON b.body_ref = s.body_ref
@@ -1277,8 +1277,8 @@ export class MemoryStore {
             AND s.origin IN (${originSlots})
           ORDER BY bm25(mem_fts_summaries)
           LIMIT ?`,
-      ).all(ftsMatch, scope, ...origins, summaryQuota * 4) as unknown as Array<{ summary_id: string; body: string | null }>
-    ).map((r) => ({
+      ).all(ftsMatch, scope, ...origins, summaryQuota * 4) as never
+    const summaryHits: MemoryHit[] = summaryRows.map((r) => ({
       kind: 'summary' as const,
       // 命名空间前缀：fused 是按 id 合并的 Map，与 fact 同 id 时 kind 会被吞
       id: `summary-${r.summary_id}`,
@@ -1288,10 +1288,64 @@ export class MemoryStore {
       recallPath: 'fts-trigram' as RecallPath,
     }))
 
+    // ---- 摘要回表（C，2026-11-14）：摘要只是入口，答案在原文 ----
+    // 此前摘要命中只产出 `kind:'summary'`，而门禁脚本只统计 `kind === 'turn'`
+    // （`scripts/eval-longmemeval-retrieval.mjs`），于是这条路的 any@8 贡献**恒为 0**——
+    // 生成再多摘要也测不出来。设计稿 §流式窗口 写的「命中摘要回表取原文」就是这条桥。
+    // 权重显著低于直接命中：摘要有损，它是「指路牌」不是「证据本身」
+    // （同 spread 的教训——扩散候选与直接命中同权时 any@8 掉 31pp）。
+    // 注：基准库 `mem_summaries=0`，本条对 479 题**当前零影响**，G1 不可能因它退化。
+    const SUMMARY_EXPAND_WEIGHT = 0.5
+    const expandIds = new Set<string>()
+    for (const r of summaryRows) {
+      if (r.source_turn_ids === null) continue
+      try {
+        const parsed: unknown = JSON.parse(r.source_turn_ids)
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) if (typeof id === 'string' && id !== '') expandIds.add(id)
+        }
+      } catch { /* 坏 JSON 当「没有来源」——不让一条脏摘要炸掉整次检索 */ }
+    }
+    const expandedTurns: MemoryHit[] = expandIds.size === 0 ? [] : (
+      this.db.prepare(
+        `SELECT t.turn_id, t.session_id, t.turn_index, t.external_id, t.origin,
+                t.occurred_at_ms, t.occurred_raw, b.body
+           FROM mem_turns t
+           LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
+          WHERE t.turn_id IN (${[...expandIds].map(() => '?').join(',')})
+            AND t.scope = ? AND t.deleted_at_ms IS NULL
+            AND t.origin IN (${originSlots})`,
+      ).all(...[...expandIds], scope, ...origins) as unknown as Array<{
+        turn_id: string
+        session_id: string
+        turn_index: number
+        external_id: string | null
+        origin: Origin
+        occurred_at_ms: number | null
+        occurred_raw: string | null
+        body: string | null
+      }>
+    ).map((r) => ({
+      kind: 'turn' as const,
+      id: r.turn_id,
+      score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)))
+        * temporalBoostFor(r.occurred_at_ms),
+      origin: r.origin,
+      sessionId: r.session_id,
+      turnIndex: r.turn_index,
+      ...(r.external_id === null ? {} : { externalId: r.external_id }),
+      occurredAtMs: r.occurred_at_ms,
+      ...(r.occurred_raw === null ? {} : { occurredRaw: r.occurred_raw }),
+      text: r.body ?? '',
+      recallPath: 'summary-expand' as RecallPath,
+    }))
+
     rank(ftsFacts, 'fts-trigram')
     rank(ftsTurns, 'fts-trigram')
     rank(profileHits, 'profile')
     rank(summaryHits, 'fts-trigram')
+    // 回表候选排在摘要之后、权重更低：它们是摘要指向的原文，不是直接命中。
+    rank(expandedTurns, 'summary-expand', SUMMARY_EXPAND_WEIGHT)
 
     // ---- 路 3：向量语义近邻（v2.17）----
     // 只覆盖派生项（fact / profile）：turn 是 24.6 万级，全量余弦不划算，且 turn 的
