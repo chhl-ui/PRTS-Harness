@@ -99,7 +99,7 @@ headroom       = floor(window / 16)        // 262144 → 16384；131072 → 8192
 | 参数 | 语义 | 对应漏检 |
 |---|---|---|
 | `temporal?: { fromMs?, toMs?, order? }` | 时间窗/先后 | temporal-reasoning |
-| `groupBy?: 'session' \| 'entity'` | 先聚合再排序 | multi-session |
+| `groupBy?: 'session' \| 'entity'` | **排序后的多样性约束**（每会话/每实体最多 N 条），不是已有的 `sessionLimit` 两阶段粗筛——那个打开后 any@8 从 38.8% 掉到 34.0%，已默认关闭 | multi-session |
 | `summaryQuota?: number`（已有，默认 0） | 摘要名额；P2 调默认或按需打开 | 长跨度问题 |
 
 模型面保持 `prts_memory_recall`，不新增工具；默认注入 = pinned + 最近 N 条事实，其余按需。
