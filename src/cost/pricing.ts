@@ -39,16 +39,37 @@ export function priceOf(usage: UsageLike, price: PriceTable): number {
 
 /** 从环境变量读单价表。非法值（空串 / NaN / 负数）一律回落 0。 */
 export function priceFromEnv(env: Record<string, string | undefined> = process.env): PriceTable {
-  const read = (name: string): number => {
-    const raw = env[name]
-    if (raw === undefined || raw.trim() === '') return 0
-    const n = Number(raw)
-    return Number.isFinite(n) && n > 0 ? n : 0
-  }
+  const read = (name: string): number => readPrice(env, name)
   return {
     inputPerM: read('PRTS_PRICE_INPUT_PER_M'),
     outputPerM: read('PRTS_PRICE_OUTPUT_PER_M'),
     cacheReadPerM: read('PRTS_PRICE_CACHE_READ_PER_M'),
     cacheWritePerM: read('PRTS_PRICE_CACHE_WRITE_PER_M'),
   }
+}
+
+/**
+ * 巩固侧单价（V1-16 分账）：`PRTS_PRICE_CONSOLIDATION_INPUT_PER_M` /
+ * `PRTS_PRICE_CONSOLIDATION_OUTPUT_PER_M`。未配置为 0。
+ *
+ * 为什么不复用模型价表：对话与巩固是两台后端（DeepSeek API vs 本地 Strata/Ollama），
+ * 单价不同；把模型价套到本地巩固上会把「算力成本」算成「API 账单」，两本账又混了。
+ * 本地后端通常没有 API 账单，配不配都只影响 usd 列，token 数照记。
+ */
+export function consolidationPriceFromEnv(env: Record<string, string | undefined> = process.env): PriceTable {
+  const read = (name: string): number => readPrice(env, name)
+  return {
+    inputPerM: read('PRTS_PRICE_CONSOLIDATION_INPUT_PER_M'),
+    outputPerM: read('PRTS_PRICE_CONSOLIDATION_OUTPUT_PER_M'),
+    cacheReadPerM: 0,
+    cacheWritePerM: 0,
+  }
+}
+
+/** 有限正数原样返回，其余（负数 / NaN / Infinity / undefined）按 0。 */
+function readPrice(env: Record<string, string | undefined>, name: string): number {
+  const raw = env[name]
+  if (raw === undefined || raw.trim() === '') return 0
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : 0
 }

@@ -5,9 +5,23 @@
  * 测试注入假实现——否则每个巩固用例都要起一个 27B 模型，测试会变成不可跑。
  */
 
+/** 生成调用实际消耗的 token（由后端响应给出，不是本地估算）。 */
+export interface GeneratorUsage {
+  inputTokens: number
+  outputTokens: number
+}
+
 export interface TextGenerator {
   readonly model: string
   generate(prompt: string): Promise<string>
+  /**
+   * 与 `generate` 同一次调用，额外把后端上报的 usage 带回来（V1-16 巩固费用分账）。
+   *
+   * **后端没给 usage 时返回 `undefined`，不要本地估算**：估算值写进费用库会让
+   * 「用了多少钱」变成不可信数字，违反「只记 token、不编造金额」的既有口径。
+   * 旧实现（测试替身、第三方适配器）不实现这个方法也能用——调用方按可选处理。
+   */
+  generateWithUsage?(prompt: string): Promise<{ text: string; usage?: GeneratorUsage }>
 }
 
 export interface OllamaGeneratorOptions {
@@ -57,6 +71,10 @@ export class OllamaGenerator implements TextGenerator {
   }
 
   async generate(prompt: string): Promise<string> {
+    return (await this.generateWithUsage(prompt)).text
+  }
+
+  async generateWithUsage(prompt: string): Promise<{ text: string; usage?: GeneratorUsage }> {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs)
     try {
@@ -81,13 +99,27 @@ export class OllamaGenerator implements TextGenerator {
         )
       }
       if (!res.ok) throw new Error(`memory: generate HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-      const j = await res.json() as { response?: unknown }
+      const j = await res.json() as {
+        response?: unknown
+        prompt_eval_count?: unknown
+        eval_count?: unknown
+      }
       if (typeof j.response !== 'string') throw new Error('memory: generate 返回缺 response 字段')
-      return j.response
+      const usage = ollamaUsage(j)
+      return usage === undefined ? { text: j.response } : { text: j.response, usage }
     } finally {
       clearTimeout(timer)
     }
   }
+}
+
+/** Ollama `/api/generate` 的 usage：`prompt_eval_count` / `eval_count`，缺任一按无。 */
+function ollamaUsage(j: { prompt_eval_count?: unknown; eval_count?: unknown }): GeneratorUsage | undefined {
+  const i = j.prompt_eval_count
+  const o = j.eval_count
+  if (typeof i !== 'number' || typeof o !== 'number') return undefined
+  if (!Number.isFinite(i) || !Number.isFinite(o) || i < 0 || o < 0) return undefined
+  return { inputTokens: i, outputTokens: o }
 }
 
 export interface OpenAIGeneratorOptions {
@@ -125,6 +157,10 @@ export class OpenAIGenerator implements TextGenerator {
   }
 
   async generate(prompt: string): Promise<string> {
+    return (await this.generateWithUsage(prompt)).text
+  }
+
+  async generateWithUsage(prompt: string): Promise<{ text: string; usage?: GeneratorUsage }> {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs)
     try {
@@ -159,14 +195,30 @@ export class OpenAIGenerator implements TextGenerator {
         )
       }
       if (!res.ok) throw new Error(`memory: openai generate HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-      const j = await res.json() as { choices?: Array<{ message?: { content?: unknown } }> }
+      const j = await res.json() as {
+        choices?: Array<{ message?: { content?: unknown } }>
+        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }
+      }
       const content = j.choices?.[0]?.message?.content
       if (typeof content !== 'string') throw new Error('memory: openai generate 返回缺 choices[0].message.content')
-      return content
+      const usage = openAiUsage(j.usage)
+      return usage === undefined ? { text: content } : { text: content, usage }
     } finally {
       clearTimeout(timer)
     }
   }
+}
+
+/** OpenAI 兼容响应的 usage：`prompt_tokens` / `completion_tokens`，缺任一按无。 */
+function openAiUsage(
+  u: { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined,
+): GeneratorUsage | undefined {
+  if (u === undefined) return undefined
+  const i = u.prompt_tokens
+  const o = u.completion_tokens
+  if (typeof i !== 'number' || typeof o !== 'number') return undefined
+  if (!Number.isFinite(i) || !Number.isFinite(o) || i < 0 || o < 0) return undefined
+  return { inputTokens: i, outputTokens: o }
 }
 
 /**

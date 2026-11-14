@@ -52,12 +52,13 @@ import { createMemoryRecallSignal, attachFailureMention } from './emotion-memory
 import { Authority, classify } from '../authority/index.ts'
 import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
-import { openCostStore, priceFromEnv, priceOf, type CostStore } from '../cost/index.ts'
+import { openCostStore, consolidationPriceFromEnv, priceFromEnv, priceOf, withGenerationCost, type CostStore } from '../cost/index.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { initCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
 import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator } from '../memory/index.ts'
+import type { TextGenerator } from '../memory/index.ts'
 import { SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
@@ -513,6 +514,13 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   } catch (error) {
     console.error(`[prts] cost store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
+  // 巩固侧计量（V1-16 的另一半）：事实抽取 / 会话摘要走 TextGenerator，
+  // 与对话模型的 usage chunk 是两条路。价格用独立的
+  // `PRTS_PRICE_CONSOLIDATION_*`（未配为 0）——本地巩固与 API 对话不同账本，
+  // 套模型单价会把算力成本算成 API 账单。cost 打不开时原样返回：费用是观测，不是闸门。
+  const consolidationPrice = consolidationPriceFromEnv()
+  const meterGeneration = (g: TextGenerator): TextGenerator =>
+    cost === undefined ? g : withGenerationCost(g, { cost, price: consolidationPrice })
   // 工具结果卸载的存储根：默认与 dataRoot 平级，**不嵌在受保护根里**——
   // 嵌进去会被 `fs.read` 的 protectedRoots 判定拒掉，卸载的内容模型就永远读不回来
   // （见 docs/design-tool-output-spill.md §5.1 与议事会指出的 v1 硬伤）。
@@ -1076,10 +1084,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     // 摘要工具用的生成器：惰性构造，默认 Strata（OpenAI 兼容 /v1/chat/completions）。
     // 不在这里探活——启动时连不上本地模型不该阻断 boot；工具调用时失败会明确报错，
     // 模型看得到「摘要不可用」而不是拿到一个空成功。
-    generator: async () => new OpenAIGenerator({
+    generator: async () => meterGeneration(new OpenAIGenerator({
       ...(process.env.PRTS_SUMMARY_BASE === undefined ? {} : { baseUrl: process.env.PRTS_SUMMARY_BASE }),
       ...(process.env.PRTS_SUMMARY_MODEL === undefined ? {} : { model: process.env.PRTS_SUMMARY_MODEL }),
-    }),
+    })),
   })
 
   // Firecrawl 联网工具：key 存在才挂。工具跑在**本进程**（有网络），不走 pwsh 沙箱
@@ -1385,7 +1393,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     events: events as { on(name: string, fn: (payload: unknown) => void): () => void } | undefined,
     ...(consolidateModel === undefined ? {} : {
       generator: async () => (await consolidateProbe())
-        ? (consolidateBackend === 'openai'
+        ? meterGeneration(consolidateBackend === 'openai'
           ? new OpenAIGenerator({
             ...(consolidateBase === undefined ? {} : { baseUrl: consolidateBase }),
             model: consolidateModel === '' ? 'qwen3.8-flash-next-iq3_xxs' : consolidateModel,
