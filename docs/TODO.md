@@ -122,6 +122,16 @@
   **同日第二次修（博士指令「压缩改成按比例触发」）**：把固定 `headroomTokens=65536` 换成**窗口比例 1/16**（`DEFAULT_COMPACT_HEADROOM_RATIO`，可用 `PRTS_COMPACT_HEADROOM_RATIO` 覆盖；`PRTS_COMPACT_HEADROOM_TOKENS` 保留为显式固定值）。`config/prts.yml` 的 `compaction-basic.headroomTokens` 改成 `!!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)`，与常量同源，CB1 用源文件守卫钉住。数值：1M → 65,536（**与上游默认完全一致，大窗口行为不变**）、262K → 16,384、131K → 8,192；131072 档压力预算从 49,152（37.5%）变成 106,496（81.3%），压缩阈值从 49,152 抬到 104,857.6。**推算**（未实测）：同一份 27 轮填充的压缩次数应从 19 次降到 4–6 次、前缀缓存与成本随之改善——要实测必须重跑一轮，本轮按要求只改不跑。
   **仍未做**：262144 档验收、运行时对照两套阈值、比例余量对 API 成本的实测收益。
 
+- [x] **退出竞态修复：记忆巩固调度器的 dispose 要等在飞的一轮（2026-11-14 晚，接线审计发现）**：
+  真机 `/exit` 后偶发两行噪声——`[prts] memory scheduler run failed: database is not open` 与
+  `[prts] consolidation cost record failed: statement has been finalized`。根因是 `dispose()` 只停定时器就返回，
+  在飞的一轮在库关闭之后继续访问 store / 计量包装仍写 cost。修法：`MemoryScheduler.dispose()` 改为
+  `Promise<void>`，abort 后**等在飞一轮收口**（上限 `DISPOSE_WAIT_MS=5s`，模型调用不能被无限等）；
+  `startRuntime` 的 dispose 改成 `await memoryScheduler?.dispose()` 再关库，并把 `cost.close()` 挪到最后（记忆库之后）。
+  dispose 之后残余失败不再打日志（预期行为，不是故障）。回归 `test/runtime/memory-scheduler.test.ts` **SCH9**
+  （先红后绿：dispose 不得提前返回、关库后不得再报 run failed）。真机对照：`verify:skill` / `verify:emotion`
+  修前各打两行噪声、修后 0 行；全量 **1294 pass / 0 fail**、`tsc` 0。
+
 - [x] **接本地 Strata：装配窗口与后端上限不一致、嵌入默认抢显卡（2026-11-14 排查后修）**：
   现场证据与「已核实 / 推算 / 未知」全文见 `docs/strata-local-integration-2026-11-14.md`。两条改动：
   1. **探针读后端真实上限，启动前收紧装配窗口**：`GET /models` 正文里的 `data[].meta.n_ctx`（Strata `serve/server.py:7770-7787`，
