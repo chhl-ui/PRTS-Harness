@@ -79,3 +79,23 @@ test('PV4 算术契约：峰值 0.5 能越过 0.6 门槛，残值 0.12 越不过
   // 负向峰值不能把事实压成 0：clamp 下界由 lifecycle 保证
   assert.ok(importanceFromValence(-1) >= 0, '负效价不得产生负重要性')
 })
+
+test('PV5 上界 untilMs：晚于 turn 发生时刻的情绪事件不得逆向污染更早的事实', () => {
+  const { store, tmp } = open()
+  try {
+    const t0 = 1_700_000_000_000
+    // t0 时刻没有情绪；4 小时后（t0 + 4h）发生一次正向「欣慰 +0.5」
+    store.update(owner, { valence: 0.5, arousal: 0.4, label: '欣慰', reason: 'later', atMs: t0 + 4 * HOUR })
+    // 查 [t0 - 6h, t0 + 60s]（t0 那条 turn 的编码窗口）：不应命中 4 小时后的情绪
+    assert.equal(
+      store.peakValenceSince(t0 - 6 * HOUR, t0 + 60_000),
+      undefined,
+      '晚于 turn 的正向情绪不得逆向污染早期事实',
+    )
+    // 查 [t0 - 2h, t0 + 5h]（涵盖 t0 + 4h 那条 turn 的编码窗口）：应命中 0.5
+    assert.equal(store.peakValenceSince(t0 - 2 * HOUR, t0 + 5 * HOUR), 0.5)
+  } finally {
+    store.close()
+    tmp.cleanup()
+  }
+})

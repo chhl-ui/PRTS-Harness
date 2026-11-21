@@ -285,14 +285,23 @@ export class EmotionStore {
    *
    * 事实来源是链不是投影：重建、重启后判定不变（同 `lastEventAtMs` 的理由）。
    * 没有事件返回 undefined，**不编 0**——0 是「平静」，不是「没有情绪」。
+   * 可选 `untilMs` 限定时间窗上界（`[sinceMs, untilMs]`），防止晚于对话发生时刻的
+   * 后续情绪事件逆向污染更早的事实。
    */
-  peakValenceSince(sinceMs: number): number | undefined {
-    const row = this.db.prepare(
-      `SELECT MAX(json_extract(payload_json, '$.valence')) AS peak
-         FROM emotion_events
-        WHERE kind = 'emotion.updated' AND ts >= ?
-          AND json_extract(payload_json, '$.valence') IS NOT NULL`,
-    ).get(sinceMs) as { peak: number | null } | undefined
+  peakValenceSince(sinceMs: number, untilMs?: number): number | undefined {
+    const row = (untilMs === undefined
+      ? this.db.prepare(
+        `SELECT MAX(json_extract(payload_json, '$.valence')) AS peak
+           FROM emotion_events
+          WHERE kind = 'emotion.updated' AND ts >= ?
+            AND json_extract(payload_json, '$.valence') IS NOT NULL`,
+      ).get(sinceMs)
+      : this.db.prepare(
+        `SELECT MAX(json_extract(payload_json, '$.valence')) AS peak
+           FROM emotion_events
+          WHERE kind = 'emotion.updated' AND ts >= ? AND ts <= ?
+            AND json_extract(payload_json, '$.valence') IS NOT NULL`,
+      ).get(sinceMs, untilMs)) as { peak: number | null } | undefined
     const peak = row?.peak
     return typeof peak === 'number' && Number.isFinite(peak) ? peak : undefined
   }

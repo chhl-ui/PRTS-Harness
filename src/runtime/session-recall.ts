@@ -154,7 +154,12 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
       const next = resumeNext !== null && resumeNext.trim() !== ''
         ? resumeNext
         : lastStepName(ledger, t.id)
-      return next === null || next === '' ? `- ${t.title}` : `- ${t.title}｜下一步：${next}`
+      const openItems = (t.resume.open ?? [])
+        .map((item) => collapse(String(item)))
+        .filter((item) => item !== '')
+      const nextSuffix = next === null || next === '' ? '' : `｜下一步：${next}`
+      const openSuffix = openItems.length === 0 ? '' : `｜待办：${openItems.join('、')}`
+      return `- ${t.title}${nextSuffix}${openSuffix}`
     })
     return lines.length === 0 ? '' : `未结任务：\n${lines.join('\n')}`
   }

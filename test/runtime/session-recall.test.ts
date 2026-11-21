@@ -313,3 +313,25 @@ test('SR13 不给 ledger 也能工作：意图与近期对话是独立数据源'
     } finally { recall.dispose() }
   } finally { c.cleanup() }
 })
+
+test('SR14 未结任务的 resume.open（未关闭待办）进开场正文，支撑跨天说出未完成事项（V1-08②）', () => {
+  const c = openCtx()
+  try {
+    const created = c.ledger.create(owner, { title: '谐振子收敛性验证', objective: 'O', acceptance: { kind: 'owner-confirm' } })
+    const active = c.ledger.activate(owner, { id: created.id, revision: created.revision })
+    c.ledger.setResume(
+      owner,
+      { id: active.id, revision: active.revision },
+      { next: '跑 h/4 网格', open: ['核对边界截断误差', '导出收敛比表格'] },
+    )
+
+    const recall = attachSessionRecall(fakeHookCtx().ctx, { ledger: c.ledger, store: c.store })
+    try {
+      const text = recall.runOnce('s-next-day')
+      assert.ok(text.includes('谐振子收敛性验证'), `缺任务标题：\n${text}`)
+      assert.ok(text.includes('跑 h/4 网格'), `缺下一步：\n${text}`)
+      assert.ok(text.includes('核对边界截断误差'), `缺 resume.open 第一项待办：\n${text}`)
+      assert.ok(text.includes('导出收敛比表格'), `缺 resume.open 第二项待办：\n${text}`)
+    } finally { recall.dispose() }
+  } finally { c.cleanup() }
+})

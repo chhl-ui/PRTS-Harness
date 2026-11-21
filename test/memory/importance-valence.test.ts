@@ -131,3 +131,50 @@ test('E4 情绪读取抛错 → 巩固照常完成，事实落 0.5（情绪故�
   })
   assert.equal(none, 0.5, '读不到情绪不是失败，是「没有情绪知识」')
 })
+
+test('E5 按来源 turn 的 occurredAtMs 取效价：同批不同时段的事实各自对齐发生时刻，不把后续情绪扩散到早期事实', async () => {
+  const { store, dbPath, cleanup } = open('prts-imp-e5-')
+  try {
+    const tEarly = 1_700_000_000_000
+    const tLate = tEarly + 5 * 3_600_000
+    // 第一条 turn 发生在平静期（tEarly），第二条 turn 发生在 5 小时后欣慰期（tLate）
+    store.recordTurn({
+      actor: 'system', sessionId: 's1', turnIndex: 0, speaker: 'user',
+      text: '实验室在 B 楼 417 室', occurredAtMs: tEarly,
+    })
+    store.recordTurn({
+      actor: 'system', sessionId: 's1', turnIndex: 1, speaker: 'user',
+      text: '我偏好光学镜头设计', occurredAtMs: tLate,
+    })
+
+    const seenAtMs: Array<number | undefined> = []
+    await store.consolidateFacts({
+      generator: fakeGen([JSON.stringify([
+        { subject: '实验室', predicate: '位于', object: 'B 楼 417 室', source_index: 0 },
+        { subject: '博士', predicate: '偏好', object: '光学镜头设计', source_index: 1 },
+      ])]),
+      limit: 10,
+      batchSize: 5,
+      emotionValence: (atMs?: number) => {
+        seenAtMs.push(atMs)
+        if (atMs === undefined) return undefined
+        // 模拟 tLate 前后才有 +0.5 欣慰情绪，tEarly 时无情绪
+        return atMs >= tLate - 60_000 ? 0.5 : undefined
+      },
+    })
+
+    assert.deepEqual(seenAtMs, [tEarly, tLate], '应按每条事实来源 turn 的 occurredAtMs 查询效价')
+
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const earlyRow = db.prepare("SELECT importance FROM mem_facts WHERE predicate = '位于'").get() as { importance: number }
+      const lateRow = db.prepare("SELECT importance FROM mem_facts WHERE predicate = '偏好'").get() as { importance: number }
+      assert.equal(earlyRow.importance, 0.5, '平静期的早期 turn 不应被 5 小时后的正向情绪污染')
+      assert.ok(lateRow.importance >= 0.6, `欣慰期的 turn 折算重要性应 >= 0.6，实际 ${lateRow.importance}`)
+    } finally {
+      db.close()
+    }
+  } finally {
+    cleanup()
+  }
+})

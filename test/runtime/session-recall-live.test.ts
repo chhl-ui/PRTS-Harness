@@ -116,3 +116,66 @@ test('recall-live: 跨两次启动后，新会话开场带上个会话说过的�
     await app?.dispose()
   }
 })
+
+test('recall-live-v108-crossday: 跨天重启后新会话开场完整带出未结任务、下一步、待办（resume.open）与待触发意图', { skip: !WIN, timeout: 180000 }, async () => {
+  const t = makeTmp('prts-v108-crossday-')
+  const dataRoot = join(t.dir, 'data'); mkdirSync(dataRoot, { recursive: true })
+  const ws = join(t.dir, 'ws'); mkdirSync(ws, { recursive: true })
+  let app: Awaited<ReturnType<typeof startRuntime>> | undefined
+  try {
+    // ---- Day 1：建任务、激活、记步骤、登记 resume（next + open）、记一条跨日提醒与对话 ----
+    app = await startRuntime({
+      configPath: prtsYml, dataRoot, workspace: ws, mode: 'normal',
+      patches: [{ id: 'llm-deepseek', disabled: true }],
+    })
+    const owner = { kind: 'owner' } as const
+    const created = app.ledger.create(owner, {
+      title: '谐振子基态收敛性核查',
+      objective: '验证 h 与 h/2 网格能量收敛比',
+      acceptance: { kind: 'owner-confirm' },
+    })
+    const active = app.ledger.activate(owner, { id: created.id, revision: created.revision })
+    app.ledger.beginStep(owner, active.id, { stepNo: 1, name: '跑粗网格 h=0.1', idempotent: true })
+    app.ledger.endStep(owner, active.id, 1, { status: 'succeeded' })
+    const afterStep = app.ledger.get(active.id)
+    app.ledger.setResume(
+      owner,
+      { id: active.id, revision: afterStep.revision },
+      { next: '跑细网格 h=0.05', open: ['核对边界截断误差', '导出收敛比表格'] },
+    )
+    app.memory?.createIntent({
+      actor: 'owner',
+      conditionRaw: '明早开工时',
+      action: '复查基态波函数归一化',
+      fireAtMs: Date.now() + 36 * 3_600_000,
+    })
+    scriptedLlmPlugin([{ text: '好的，明天继续。' }]).apply(app.ctx as Context)
+    await say(app.ctx as Context, `day1-${randomUUID().slice(0, 8)}`, ws, '今天先算完粗网格，细网格明天接着跑')
+    await app.dispose(); app = undefined
+
+    // ---- Day 2：同一 dataRoot 重启，新会话询问「上次还有什么没做完？」 ----
+    app = await startRuntime({
+      configPath: prtsYml, dataRoot, workspace: ws, mode: 'normal',
+      patches: [{ id: 'llm-deepseek', disabled: true }],
+    })
+    const day2Captured = captureRequests(app.ctx as Context)
+    scriptedLlmPlugin([{
+      text: '上次未完成事项：任务「谐振子基态收敛性核查」（下一步：跑细网格 h=0.05；待办：核对边界截断误差、导出收敛比表格），另有一条提醒「复查基态波函数归一化」。',
+    }]).apply(app.ctx as Context)
+    await say(app.ctx as Context, `day2-${randomUUID().slice(0, 8)}`, ws, '上次还有什么没做完？')
+
+    const firstReq = day2Captured[0]
+    assert.ok(firstReq !== undefined, 'Day 2 新会话应发出请求')
+    const promptBody = firstReq.messages.join('\n')
+    assert.ok(promptBody.includes(HEAD), '应注入 [上次聊到哪里] 开场')
+    assert.ok(promptBody.includes('谐振子基态收敛性核查'), '开场应包含未结任务标题')
+    assert.ok(promptBody.includes('跑细网格 h=0.05'), '开场应包含 resume.next')
+    assert.ok(promptBody.includes('核对边界截断误差'), '开场应包含 resume.open 待办项 1')
+    assert.ok(promptBody.includes('导出收敛比表格'), '开场应包含 resume.open 待办项 2')
+    assert.ok(promptBody.includes('复查基态波函数归一化'), '开场应包含待触发意图')
+    assert.ok(promptBody.includes('今天先算完粗网格'), '开场应包含上一会话近期情景对话')
+  } finally {
+    await app?.dispose()
+    t.cleanup()
+  }
+})

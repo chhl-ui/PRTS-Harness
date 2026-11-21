@@ -39,10 +39,11 @@ export interface MemorySchedulerDeps {
    */
   embedder?: () => Promise<Embedder | undefined>
   /**
-   * 当前情绪效价（-1..1）提供者。**记忆库不 import 情感库**，所以由装配层接线；
-   * 缺席或返回 undefined 时事实落 0.5（旧行为）。见 `memory/lifecycle.ts:importanceFromValence`。
+   * 情绪效价（-1..1）提供者（可选接收来源 turn 的发生时刻 `atMs`）。
+   * **记忆库不 import 情感库**，所以由装配层接线；缺席或返回 undefined 时事实落 0.5（旧行为）。
+   * 见 `memory/lifecycle.ts:importanceFromValence`。
    */
-  currentValence?: () => number | undefined
+  currentValence?: (atMs?: number) => number | undefined
   /** 回合结束后多少毫秒视为空闲，默认 3000。 */
   idleMs?: number
   /**
