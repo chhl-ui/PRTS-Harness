@@ -32,6 +32,19 @@ import { parseTime } from './time.ts'
 import { parseTemporalHints } from './temporal-hints.ts'
 import { tokenize } from './tokenize.ts'
 import { looksLikeCorrection, normalizeSlotKey } from './correction.ts'
+import {
+  buildForgetPlan,
+  executeCorrectFact,
+  executeForget,
+  readBodyForForget,
+} from './forget-ops.ts'
+import { importLoCoMoData, importLongMemEvalData } from './benchmark-import.ts'
+import {
+  DEFAULT_FACT_MIN_IMPORTANCE,
+  queryFactImportanceStats,
+  queryInjectionRecords,
+  queryLonelyFacts,
+} from './observability-ops.ts'
 import type {
   ActorKind, AssertFactInput, CreateIntentInput, FactMeta, ImportStats, InjectionRecord, IntentRow,
   IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, RecallPath,
@@ -57,14 +70,7 @@ const TEMPORAL_HINT_BOOST = 1.5
  */
 export const BASELINE_FACT_IMPORTANCE = 0.5
 
-/**
- * 「惦记着的事」的默认重要性阈值：**高于基线**。
- *
- * 2026-11-14 核查（生产 59 条事实）：最高 0.542、无一条 ≥0.6 —— 这条路径在
- * 生产上当前不触发。判定为策略而非 bug，理由与解冻条件写在 `lonelyFacts` 的注释里；
- * 观测入口是 `factImportanceStats`（`/clock` 打出来）。
- */
-export const DEFAULT_FACT_MIN_IMPORTANCE = 0.6
+export { DEFAULT_FACT_MIN_IMPORTANCE } from './observability-ops.ts'
 
 /**
  * 解析 `PRTS_CLOCK_FACT_MIN_IMPORTANCE`。
@@ -729,8 +735,9 @@ export class MemoryStore {
      *
      * 缺席 / 读失败 → 事实落 0.5（旧行为不变）。有值时按
      * `lifecycle.ts:importanceFromValence` 折算，负效价下写入的事实更轻。
+     * 入参 `atMs` 为该事实来源 turn 的发生时刻（`occurred_at_ms`）；未记录时为 `undefined`。
      */
-    emotionValence?: () => number | undefined
+    emotionValence?: (atMs?: number) => number | undefined
   }): Promise<{
     turns: number
     extracted: number
@@ -745,12 +752,19 @@ export class MemoryStore {
     let cursor = this.factCursor()
     const before = this.countFacts()
     const rows = this.db.prepare(
-      `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker, b.body AS body
+      `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker,
+              t.occurred_at_ms AS occurred_at_ms, b.body AS body
          FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.rowid > ? AND t.deleted_at_ms IS NULL AND t.origin = 'live'
           AND b.body IS NOT NULL AND b.body <> ''
         ORDER BY t.rowid ASC LIMIT ?`,
-    ).all(cursor, limit) as Array<{ rid: number; tid: string; speaker: string; body: string }>
+    ).all(cursor, limit) as Array<{
+      rid: number
+      tid: string
+      speaker: string
+      occurred_at_ms: number | null
+      body: string
+    }>
 
     let turns = 0
     let extracted = 0
@@ -779,13 +793,31 @@ export class MemoryStore {
       const parsed = await extractFacts(opts.generator, promptTurns, existingSlots)
       skipped += parsed.skipped
       extracted += parsed.facts.length
-      // 每批取一次情绪：批次之间有 await，跨批可能隔了一段时间；同一批内不再重复读。
+      // 按来源 turn 的发生时刻（occurred_at_ms）查询当时的情绪效价，同批内相同时间戳缓存复用；
+      // 若模型未给有效 sourceIndex，回退到本批最后一条带时间戳的 turn（无则为 undefined）。
       // 读失败按「没有情绪」处理——情绪库打不开不该让巩固整批失败。
-      let batchValence: number | undefined
-      try { batchValence = opts.emotionValence?.() } catch { batchValence = undefined }
-      const batchImportance = importanceFromValence(batchValence)
+      let fallbackBatchAtMs: number | undefined
+      for (const r of batch) {
+        if (typeof r.occurred_at_ms === 'number' && Number.isFinite(r.occurred_at_ms)) {
+          fallbackBatchAtMs = r.occurred_at_ms
+        }
+      }
+      const importanceCache = new Map<number | undefined, number>()
+      const importanceForAt = (atMs: number | undefined): number => {
+        const hit = importanceCache.get(atMs)
+        if (hit !== undefined) return hit
+        let valence: number | undefined
+        try { valence = opts.emotionValence?.(atMs) } catch { valence = undefined }
+        const imp = importanceFromValence(valence)
+        importanceCache.set(atMs, imp)
+        return imp
+      }
       for (const f of parsed.facts) {
         const srcTurn = f.sourceIndex === null ? undefined : batch[f.sourceIndex]
+        const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
+          ? srcTurn.occurred_at_ms
+          : fallbackBatchAtMs
+        const factImportance = importanceForAt(turnAtMs)
         this.assertFact({
           actor,
           subject: f.subject,
@@ -794,7 +826,7 @@ export class MemoryStore {
           slot: f.slot,
           // 写入时的情绪决定这条事实有多重（§G2 ②）。负效价下提取的事实更轻，
           // 平静/正效价下更重——判据见 lifecycle.ts:importanceFromValence。
-          importance: batchImportance,
+          importance: factImportance,
           // 模型抽的不是主人明说的：库里的 CHECK 白名单禁止 stated + model-inferred
           provenance: 'inferred',
           confirmationBasis: 'model-inferred',
@@ -2008,67 +2040,18 @@ export class MemoryStore {
     /** 最多几条，默认 5。 */
     limit?: number
   }): Array<{ factId: string; text: string; importance: number; lastAccessMs: number | null }> {
-    const minImportance = opts.minImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
-    const minIdleMs = opts.minIdleMs ?? 14 * 86_400_000
-    const limit = Math.max(1, opts.limit ?? 5)
-    const idleBefore = opts.nowMs - minIdleMs
-    const rows = this.db.prepare(
-      `SELECT f.fact_id, b.body AS text, f.importance, f.last_access_ms
-         FROM mem_facts f JOIN mem_bodies b ON b.body_ref = f.body_ref
-        WHERE f.scope = ? AND f.deleted_at_ms IS NULL AND f.retired_at_ms IS NULL
-          AND f.importance >= ?
-          AND (f.last_access_ms IS NULL OR f.last_access_ms <= ?)
-        ORDER BY f.importance DESC, COALESCE(f.last_access_ms, 0) ASC
-        LIMIT ?`,
-    ).all(SCOPE, minImportance, idleBefore, limit) as Array<{
-      fact_id: string
-      text: string
-      importance: number
-      last_access_ms: number | null
-    }>
-    return rows.map((r) => ({
-      factId: r.fact_id,
-      text: r.text,
-      importance: r.importance,
-      lastAccessMs: r.last_access_ms,
-    }))
+    return queryLonelyFacts(this.db, SCOPE, opts)
   }
 
   /**
    * 惦记路径的可观测量（2026-11-14 挂账核查后补）。
-   *
-   * 为什么需要：`lonelyFacts` 返回空有两种完全不同的原因——「确实没有值得惦记的」
-   * 与「阈值定得根本够不着」。生产实测是后者（最高 0.542 < 阈值 0.6），
-   * 而两条路在终端上都表现成「时钟从没提过惦记的事」，无法区分。
-   * 这个只读查询把两个数字摆出来：有效事实数 + 当前最高重要性。
-   *
-   * 判定口径与 `lonelyFacts` 完全一致（`>=` 阈值、闲置够久、未删未退休），
-   * 只是不取正文、并额外给出全表最大值。
    */
   factImportanceStats(opts: {
     nowMs: number
     minImportance?: number
     minIdleMs?: number
   }): { active: number; maxImportance: number | null; eligible: number; minImportance: number } {
-    const minImportance = opts.minImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
-    const minIdleMs = opts.minIdleMs ?? 14 * 86_400_000
-    const idleBefore = opts.nowMs - minIdleMs
-    const base = `FROM mem_facts
-       WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL`
-    const all = this.db.prepare(
-      `SELECT COUNT(*) AS n, MAX(importance) AS mx ${base}`,
-    ).get(SCOPE) as { n: number | bigint; mx: number | null }
-    const ready = this.db.prepare(
-      `SELECT COUNT(*) AS n ${base}
-         AND importance >= ?
-         AND (last_access_ms IS NULL OR last_access_ms <= ?)`,
-    ).get(SCOPE, minImportance, idleBefore) as { n: number | bigint }
-    return {
-      active: Number(all.n ?? 0),
-      maxImportance: all.mx === null ? null : Number(all.mx),
-      eligible: Number(ready.n ?? 0),
-      minImportance,
-    }
+    return queryFactImportanceStats(this.db, SCOPE, opts)
   }
 
   vectorStats(): Array<{ ownerKind: string; model: string; count: number }> {
@@ -2280,399 +2263,42 @@ export class MemoryStore {
   }
 
   /**
-   * 按 seq 重放事件，重建全部投影。
-   *
-   * 与增量路径调用**同一个** `applyMemoryEvent`（`src/ledger/fold.ts:50-53` 的形态），
-   * 因此投影是事件序列的纯函数。`mem_bodies` 不在重建范内——它是链外正文，
-   * 不是投影（设计稿 §6.2）。
-   */
-  /**
    * 导入 LoCoMo 结构（`locomo10.json`）。
-   *
-   * 结构实测（2026-11-01）：每个 sample 有 `sample_id` 与 `conversation`；
-   * `conversation` 里 `session_<N>` 是 turn 数组，`session_<N>_date_time` 是
-   * **自由文本时间**（`"1:56 pm on 8 May, 2023"`），turn 有 `speaker` / `dia_id` / `text`。
-   *
-   * 导入的 turn 一律 `origin='benchmark'`——默认不进验收路径（设计稿 §6.4）。
-   * `dedupeKey` 让重复导入幂等。
    */
   importLoCoMo(data: unknown): ImportStats {
-    if (!Array.isArray(data)) throw new Error('memory: importLoCoMo 需要数组')
-    let sessions = 0
-    let turns = 0
-    let unparsedTime = 0
-
-    for (const raw of data) {
-      const sample = raw as { sample_id?: string; conversation?: Record<string, unknown> }
-      const sampleId = sample.sample_id ?? 'unknown'
-      const conv = sample.conversation ?? {}
-
-      for (const key of Object.keys(conv)) {
-        if (!/^session_\d+$/.test(key)) continue
-        const list = conv[key]
-        if (!Array.isArray(list)) continue
-
-        const dateRaw = conv[`${key}_date_time`]
-        const occurredRaw = typeof dateRaw === 'string' ? dateRaw : undefined
-        if (occurredRaw !== undefined && parseTime(occurredRaw) === null) unparsedTime++
-        sessions++
-
-        list.forEach((t, i) => {
-          const turn = t as { speaker?: string; dia_id?: string; text?: string }
-          this.recordTurn({
-            actor: 'system',
-            sessionId: `${sampleId}/${key}`,
-            turnIndex: i,
-            ...(turn.dia_id === undefined ? {} : { externalId: turn.dia_id }),
-            speaker: turn.speaker ?? 'unknown',
-            text: turn.text ?? '',
-            ...(occurredRaw === undefined ? {} : { occurredRaw }),
-            origin: 'benchmark',
-            dedupeKey: `${sampleId}|${key}|${i}`,
-          })
-          turns++
-        })
-      }
-    }
-    return { sessions, turns, evidence: 0, unparsedTime }
+    return importLoCoMoData((input) => this.recordTurn(input), data)
   }
 
   /**
    * 导入 LongMemEval 结构（`longmemeval_oracle.json` 等）。
-   *
-   * 实测字段：`question_id` / `haystack_session_ids` / `haystack_dates` /
-   * `haystack_sessions`（每会话是一个 turn 列表，turn 是 `{role, content}`，
-   * 证据 turn 额外带 `has_answer: true`）。
-   *
-   * `sessionId` 带 `question_id` 前缀——不同 question 的 `haystack_session_ids`
-   * 可能重名，不加前缀会撞车。
    */
   importLongMemEval(data: unknown): ImportStats {
-    if (!Array.isArray(data)) throw new Error('memory: importLongMemEval 需要数组')
-    let sessions = 0
-    let turns = 0
-    let evidence = 0
-    let unparsedTime = 0
-
-    for (const raw of data) {
-      const q = raw as {
-        question_id?: string
-        haystack_session_ids?: string[]
-        haystack_dates?: string[]
-        haystack_sessions?: Array<Array<{ role?: string; content?: string; has_answer?: boolean }>>
-      }
-      const qid = q.question_id ?? 'unknown'
-      const ids = q.haystack_session_ids ?? []
-      const dates = q.haystack_dates ?? []
-
-      ;(q.haystack_sessions ?? []).forEach((turnList, si) => {
-        const sid = ids[si] ?? `s${si}`
-        const dateRaw = dates[si]
-        if (typeof dateRaw === 'string' && parseTime(dateRaw) === null) unparsedTime++
-        sessions++
-
-        turnList.forEach((t, ti) => {
-          const isEvidence = t.has_answer === true
-          if (isEvidence) evidence++
-          this.recordTurn({
-            actor: 'system',
-            sessionId: `${qid}/${sid}`,
-            turnIndex: ti,
-            speaker: t.role ?? 'unknown',
-            text: t.content ?? '',
-            ...(typeof dateRaw === 'string' ? { occurredRaw: dateRaw } : {}),
-            origin: 'benchmark',
-            isEvidence,
-            dedupeKey: `${qid}|${sid}|${ti}`,
-          })
-          turns++
-        })
-      })
-    }
-    return { sessions, turns, evidence, unparsedTime }
+    return importLongMemEvalData((input) => this.recordTurn(input), data)
   }
 
   // ------------------------------------------------------------ P0-2a：所有者删除与纠正
 
-  /** id → 归属表。profile/summary 的 id 形如 profile-<uuid>/summary-<uuid>（与 search 命中同形）。 */
-  private resolveForgetTarget(id: string): { kind: 'turn' | 'fact' | 'profile' | 'summary'; row: { deleted: boolean } } | undefined {
-    const checks: Array<[string, string, 'turn' | 'fact' | 'profile' | 'summary']> = [
-      ['turn_id', 'mem_turns', 'turn'],
-      ['fact_id', 'mem_facts', 'fact'],
-      ['profile_id', 'mem_profiles', 'profile'],
-      ['summary_id', 'mem_summaries', 'summary'],
-    ]
-    for (const [col, table, kind] of checks) {
-      if (id.startsWith(kind + '-')) {
-        const row = this.db.prepare(`SELECT deleted_at_ms AS d FROM ${table} WHERE ${col} = ?`).get(id) as { d: number | null } | undefined
-        if (row === undefined) return undefined
-        return { kind, row: { deleted: row.d !== null } }
-      }
-    }
-    return undefined
-  }
-
-  /** planForget 与 forget 共用：只读，事务内重算以兜住 plan→forget 间的写入。 */
-  private buildForgetPlan(ids: string[]): ForgetPlan {
-    const plan: ForgetPlan = { turns: [], facts: [], profiles: [], summaries: [], vectors: 0, mentions: 0, orphanEntities: 0, sessionsToRebuild: [], notFound: [], causeOf: {} }
-    const turnSet = new Set<string>(); const factSet = new Set<string>()
-    const profSet = new Set<string>(); const sumSet = new Set<string>()
-    const tops = new Set<string>()
-    for (const id of ids) {
-      const t = this.resolveForgetTarget(id)
-      if (t === undefined || t.row.deleted) { plan.notFound.push(id); continue }
-      tops.add(id)
-      if (t.kind === 'turn') turnSet.add(id)
-      else if (t.kind === 'fact') factSet.add(id)
-      else if (t.kind === 'profile') profSet.add(id)
-      else sumSet.add(id)
-    }
-    // turn 级联：facts/summaries 的 source_turn_ids（JSON 数组文本）含该 turn_id。
-    // 每个级联项记 causeOf=触发它的顶层 turn；同时是顶层输入的项不记（仍按顶层处理）。
-    for (const turnId of turnSet) {
-      const like = `%"${turnId}"%`
-      for (const r of this.db.prepare(`SELECT fact_id FROM mem_facts WHERE source_turn_ids LIKE ? AND deleted_at_ms IS NULL`).all(like) as { fact_id: string }[]) {
-        if (!tops.has(r.fact_id) && !factSet.has(r.fact_id)) plan.causeOf[r.fact_id] = turnId
-        if (!tops.has(r.fact_id)) factSet.add(r.fact_id)
-      }
-      for (const r of this.db.prepare(`SELECT summary_id FROM mem_summaries WHERE source_turn_ids LIKE ? AND deleted_at_ms IS NULL`).all(like) as { summary_id: string }[]) {
-        if (!tops.has(r.summary_id) && !sumSet.has(r.summary_id)) plan.causeOf[r.summary_id] = turnId
-        if (!tops.has(r.summary_id)) sumSet.add(r.summary_id)
-      }
-    }
-    // fact 级联：profiles 的 evidence_fact_ids 含该 fact_id。
-    // 链式级联 turn→fact→profile：profile 的 cause 回溯到那个顶层 turn。
-    for (const factId of factSet) {
-      const cause = plan.causeOf[factId] ?? factId
-      const like = `%"${factId}"%`
-      for (const r of this.db.prepare(`SELECT profile_id FROM mem_profiles WHERE evidence_fact_ids LIKE ? AND deleted_at_ms IS NULL`).all(like) as { profile_id: string }[]) {
-        if (!tops.has(r.profile_id) && !profSet.has(r.profile_id)) plan.causeOf[r.profile_id] = cause
-        if (!tops.has(r.profile_id)) profSet.add(r.profile_id)
-      }
-    }
-    plan.turns = [...turnSet]; plan.facts = [...factSet]
-    plan.profiles = [...profSet]; plan.summaries = [...sumSet]
-    if (turnSet.size > 0) {
-      const slots = [...turnSet].map(() => '?').join(',')
-      plan.mentions = (this.db.prepare(`SELECT count(*) AS c FROM mem_mentions WHERE turn_id IN (${slots})`).get(...turnSet) as { c: number }).c
-      plan.orphanEntities = (this.db.prepare(
-        `SELECT count(*) AS c FROM mem_mentions m WHERE m.turn_id IN (${slots})
-           AND NOT EXISTS (SELECT 1 FROM mem_mentions m2 WHERE m2.entity_key = m.entity_key AND m2.turn_id NOT IN (${slots}))`,
-      ).get(...turnSet, ...turnSet) as { c: number }).c
-      plan.sessionsToRebuild = (this.db.prepare(`SELECT DISTINCT session_id AS s FROM mem_turns WHERE turn_id IN (${slots})`).all(...turnSet) as { s: string }[]).map(r => r.s)
-    }
-    // vectors：所有被删 owner（turn/fact/profile）各算一行
-    const owners: Array<[string, string]> = [
-      ...plan.turns.map((i): [string, string] => ['turn', i]),
-      ...plan.facts.map((i): [string, string] => ['fact', i]),
-      ...plan.profiles.map((i): [string, string] => ['profile', i]),
-    ]
-    for (const [k, i] of owners) {
-      plan.vectors += (this.db.prepare('SELECT count(*) AS c FROM mem_vectors WHERE owner_kind = ? AND owner_id = ?').get(k, i) as { c: number }).c
-    }
-    return plan
-  }
-
   /** 只读删除计划：级联见 docs/design-memory-forget.md §1。不存在/已删 → notFound，不报错。 */
-  planForget(ids: string[]): ForgetPlan { return this.buildForgetPlan(ids) }
+  planForget(ids: string[]): ForgetPlan {
+    return buildForgetPlan(this.db, ids)
+  }
 
   /** 供 forgetFlow 的会话日志扫描读正文——只在删除执行前有效。 */
   readBodyForForget(kind: 'turn' | 'fact' | 'summary' | 'profile', id: string): string | null {
-    if (kind === 'profile') {
-      return (this.db.prepare('SELECT profile_body AS b FROM mem_profiles WHERE profile_id = ?').get(id) as { b: string | null } | undefined)?.b ?? null
-    }
-    const table = kind === 'turn' ? 'mem_turns' : kind === 'fact' ? 'mem_facts' : 'mem_summaries'
-    const col = kind === 'turn' ? 'turn_id' : kind === 'fact' ? 'fact_id' : 'summary_id'
-    return (this.db.prepare(
-      `SELECT b.body AS b FROM ${table} t LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref WHERE t.${col} = ?`,
-    ).get(id) as { b: string | null } | undefined)?.b ?? null
+    return readBodyForForget(this.db, kind, id)
   }
 
   /**
    * 所有者删除：事务内重算 plan 后执行——plan→forget 间的写入（巩固、新 turn）
    * 会被重新级联进来，不会漏删。
-   * 存活实体的 mention_count / 边权不回调：那是统计量不是正文。
    */
   forget(ids: string[], actor: ActorKind = 'owner'): ForgetResult {
-    const now = Date.now()
-    this.db.exec('BEGIN IMMEDIATE')
-    let plan: ForgetPlan
-    try {
-      plan = this.buildForgetPlan(ids)
-      if (plan.turns.length === 0 && plan.facts.length === 0 && plan.profiles.length === 0 && plan.summaries.length === 0) {
-        this.db.exec('ROLLBACK')
-        return { ok: false, reason: 'plan 为空：全部 id 不存在或已删除' }
-      }
-      // memory.deleted 只认 turn/fact——链外派生项在下面直接 SQL 清。
-      // cascade_of 取 plan.causeOf（只记级联项）；derived_purged 只挂顶层目标、
-      // 且只含由该顶层目标引起的派生项——不把整份 plan 摊到每条事件上。
-      const tops2 = new Set(ids.filter(i => !plan.notFound.includes(i)))
-      const vectorsOf = (ownerPairs: Array<[string, string]>): number => {
-        let n = 0
-        for (const [k, i] of ownerPairs) n += (this.db.prepare('SELECT count(*) AS c FROM mem_vectors WHERE owner_kind = ? AND owner_id = ?').get(k, i) as { c: number }).c
-        return n
-      }
-      // 孤儿实体归属：归到第一个（plan.turns 顺序）提及它的被删 turn。
-      const orphanOwner = new Map<string, string>()
-      if (plan.turns.length > 0) {
-        const slots = plan.turns.map(() => '?').join(',')
-        const rows = this.db.prepare(
-          `SELECT m.entity_key AS k, m.turn_id AS t FROM mem_mentions m WHERE m.turn_id IN (${slots})`,
-        ).all(...plan.turns) as { k: string; t: string }[]
-        const hasOutside = (k: string) => (this.db.prepare(
-          `SELECT count(*) AS c FROM mem_mentions WHERE entity_key = ? AND turn_id NOT IN (${slots})`,
-        ).get(k, ...plan.turns) as { c: number }).c > 0
-        for (const t of plan.turns) {
-          for (const r of rows.filter(x => x.t === t)) {
-            if (!orphanOwner.has(r.k) && !hasOutside(r.k)) orphanOwner.set(r.k, t)
-          }
-        }
-      }
-      const derivedOf = (topId: string): Record<string, unknown> => {
-        const factsOf = plan.facts.filter(f => plan.causeOf[f] === topId)
-        const profilesOf = plan.profiles.filter(p => plan.causeOf[p] === topId)
-        const sumsOf = plan.summaries.filter(x => plan.causeOf[x] === topId)
-        const ownerPairs: Array<[string, string]> = [
-          [topId.startsWith('turn-') ? 'turn' : topId.startsWith('fact-') ? 'fact' : topId.startsWith('profile-') ? 'profile' : 'summary', topId],
-          ...factsOf.map((i): [string, string] => ['fact', i]),
-          ...profilesOf.map((i): [string, string] => ['profile', i]),
-        ]
-        return {
-          profiles: profilesOf, summaries: sumsOf,
-          vectors: vectorsOf(ownerPairs),
-          mentions: topId.startsWith('turn-')
-            ? (this.db.prepare('SELECT count(*) AS c FROM mem_mentions WHERE turn_id = ?').get(topId) as { c: number }).c : 0,
-          orphan_entities: [...orphanOwner.values()].filter(v => v === topId).length,
-        }
-      }
-      for (const [kind, list] of [['turn', plan.turns], ['fact', plan.facts]] as const) {
-        for (const id of list) {
-          const deletionId = `del-${randomUUID()}`
-          this.appendEvent({
-            kind: 'memory.deleted', actor, recordedAtMs: now,
-            payload: {
-              deletion_id: deletionId, target_kind: kind, target_id: id,
-              derivatives: ['body', 'projection', 'derived'],
-              ...(id in plan.causeOf ? { cascade_of: plan.causeOf[id] } : {}),
-              ...(tops2.has(id) ? { derived_purged: derivedOf(id) } : {}),
-            },
-          })
-          this.appendEvent({ kind: 'deletion.derivative-done', actor, recordedAtMs: now, payload: { deletion_id: deletionId } })
-        }
-      }
-      // profiles：删行 + FTS
-      for (const id of plan.profiles) {
-        const rid = (this.db.prepare('SELECT rowid AS r FROM mem_profiles WHERE profile_id = ?').get(id) as { r: number } | undefined)?.r
-        if (rid !== undefined) this.db.prepare('DELETE FROM mem_fts_profiles WHERE rowid = ?').run(rid)
-        this.db.prepare('DELETE FROM mem_profiles WHERE profile_id = ?').run(id)
-      }
-      // summaries：删行 + FTS + 清正文（summaries 的 body 在 mem_bodies）
-      for (const id of plan.summaries) {
-        const row = this.db.prepare('SELECT rowid AS r, body_ref FROM mem_summaries WHERE summary_id = ?').get(id) as { r: number; body_ref: string | null } | undefined
-        if (row?.body_ref) this.db.prepare('UPDATE mem_bodies SET body = NULL WHERE body_ref = ?').run(row.body_ref)
-        if (row) this.db.prepare('DELETE FROM mem_fts_summaries WHERE rowid = ?').run(row.r)
-        this.db.prepare('UPDATE mem_summaries SET body_ref = NULL, deleted_at_ms = ? WHERE summary_id = ?').run(now, id)
-      }
-      // vectors / mentions / 孤儿实体
-      for (const [k, i] of [
-        ...plan.turns.map((x): [string, string] => ['turn', x]),
-        ...plan.facts.map((x): [string, string] => ['fact', x]),
-        ...plan.profiles.map((x): [string, string] => ['profile', x]),
-      ]) this.db.prepare('DELETE FROM mem_vectors WHERE owner_kind = ? AND owner_id = ?').run(k, i)
-      // 删除是所有者低频操作（forget 流程），重建索引比维护删除墓碑简单且不会漏。
-      // 重建后 `search` 会先走 SQL 降级路径，直到下一次 `warmVectorIndex()`。
-      this.vecIndex.reset()
-      for (const t of plan.turns) this.db.prepare('DELETE FROM mem_mentions WHERE turn_id = ?').run(t)
-      const orphans = this.db.prepare(
-        `SELECT entity_key FROM mem_entities e
-          WHERE NOT EXISTS (SELECT 1 FROM mem_mentions m WHERE m.entity_key = e.entity_key)`,
-      ).all() as { entity_key: string }[]
-      for (const o of orphans) {
-        this.db.prepare('DELETE FROM mem_links WHERE from_key = ? OR to_key = ?').run(o.entity_key, o.entity_key)
-        // topic 主键就是 entity_key（consolidate.ts 的 upsertTopic 按同一 key 写）——
-        // 它是实体名的规范化形态，属于内容，必须随实体删。
-        this.db.prepare('DELETE FROM mem_topics WHERE topic = ?').run(o.entity_key)
-        this.db.prepare('DELETE FROM mem_entities WHERE entity_key = ?').run(o.entity_key)
-      }
-      // sessions：剩余 turn 重算 body；无剩余则删行
-      for (const sid of plan.sessionsToRebuild) {
-        const sess = this.db.prepare(
-          `SELECT group_concat(b2.body, ' ') AS body, count(*) AS n
-             FROM mem_turns t2 JOIN mem_bodies b2 ON b2.body_ref = t2.body_ref
-            WHERE t2.session_id = ? AND b2.body IS NOT NULL AND t2.deleted_at_ms IS NULL`,
-        ).get(sid) as { body: string | null; n: number } | undefined
-        const rid = (this.db.prepare('SELECT rowid AS r FROM mem_sessions WHERE session_id = ?').get(sid) as { r: number } | undefined)?.r
-        if (sess !== undefined && sess.body !== null && sess.body !== '') {
-          this.db.prepare('UPDATE mem_sessions SET body = ?, turn_count = ?, updated_at_ms = ? WHERE session_id = ?').run(sess.body, sess.n, now, sid)
-          if (rid !== undefined) {
-            this.db.prepare('DELETE FROM mem_fts_sessions WHERE rowid = ?').run(rid)
-            this.db.prepare('INSERT INTO mem_fts_sessions(rowid, body) VALUES (?,?)').run(rid, sess.body)
-          }
-        } else {
-          if (rid !== undefined) this.db.prepare('DELETE FROM mem_fts_sessions WHERE rowid = ?').run(rid)
-          this.db.prepare('DELETE FROM mem_sessions WHERE session_id = ?').run(sid)
-        }
-      }
-      this.db.exec('COMMIT')
-    } catch (e) {
-      this.db.exec('ROLLBACK')
-      throw e
-    }
-    // 提交后做物理层收口：FTS 段合并（旧 token 仍在段里）+ WAL 截断（旧页还在文件里）。
-    for (const t of ['mem_fts_turns', 'mem_fts_facts', 'mem_fts_sessions', 'mem_fts_profiles', 'mem_fts_summaries']) {
-      this.db.exec(`INSERT INTO ${t}(${t}) VALUES('optimize')`)
-    }
-    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-    return { ok: true, plan }
+    return executeForget(this.db, this.vecIndex, (e) => this.appendEvent(e), ids, actor)
   }
 
   /** 所有者纠正：新 fact 顶替旧值；旧行退役且记 superseded_by（可逆）。turn 只能删不能改。 */
   correctFact(input: { factId: string; object: string; actor?: ActorKind }): string {
-    const actor = input.actor ?? 'owner'
-    if (input.factId.startsWith('turn-')) {
-      throw new Error('对话原文（turn）只能删除，不能纠正——内容已发生，修改等于改写历史')
-    }
-    const old = this.db.prepare(
-      'SELECT fact_id, subject, predicate, identity_key, origin, retention_class, importance, deleted_at_ms, retired_at_ms, superseded_by, valid_from_ms, applicable_when, confidence, slot FROM mem_facts WHERE fact_id = ?',
-    ).get(input.factId) as {
-      fact_id: string; subject: string; predicate: string; identity_key: string; origin: string
-      retention_class: string; importance: number; deleted_at_ms: number | null; retired_at_ms: number | null
-      superseded_by: string | null; valid_from_ms: number | null; applicable_when: string | null; confidence: number | null
-      slot: string | null
-    } | undefined
-    if (old === undefined || old.deleted_at_ms !== null) throw new Error(`correctFact：${input.factId} 不存在或已删除`)
-    if (old.superseded_by !== null) throw new Error(`correctFact：${input.factId} 已被 ${old.superseded_by} 取代，改它没意义——纠正新行`)
-    const now = Date.now()
-    const newFactId = `fact-${randomUUID()}`
-    const bodyRef = `body-${randomUUID()}`
-    const bodySha = sha256hex(input.object)
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      this.db.prepare(
-        `INSERT INTO mem_bodies (body_ref, sha256, body, byte_length, written_at_ms) VALUES (?,?,?,?,?)`,
-      ).run(bodyRef, bodySha, input.object, Buffer.byteLength(input.object, 'utf8'), now)
-      this.appendEvent({
-        kind: 'fact.corrected', actor, recordedAtMs: now,
-        payload: {
-          fact_id: input.factId, new_fact_id: newFactId,
-          subject: old.subject, predicate: old.predicate,
-          identity_key: `${old.subject.trim().toLowerCase()}|${old.predicate.trim().toLowerCase()}|${bodySha}`,
-          body_ref: bodyRef, body_sha256: bodySha,
-          provenance: 'stated', confirmation_basis: 'owner-stated',
-          origin: old.origin, retention_class: old.retention_class,
-          importance: Math.max(old.importance, 0.8), source_turn_ids: [],
-          valid_from_ms: old.valid_from_ms, applicable_when: old.applicable_when, confidence: old.confidence,
-          // 继承旧行的 slot：纠正后的新值留在同一主题槽里，
-          // 之后的模型更正才能继续在同一槽位上取代。
-          slot: old.slot,
-        },
-      })
-      this.db.exec('COMMIT')
-      return newFactId
-    } catch (e) {
-      this.db.exec('ROLLBACK')
-      throw e
-    }
+    return executeCorrectFact(this.db, (e) => this.appendEvent(e), input)
   }
 
   rebuildProjections(): void {
@@ -2744,63 +2370,9 @@ export class MemoryStore {
 
   /**
    * 读回注入清单，用于事后解释「她当时为什么这么说」与将来的预算标定。
-   *
-   * 走 `json_extract` 而不是新表：清单的**唯一事实来源是事件链**，投影只由 `fold.ts` 更新，
-   * 而这里明确不为它建投影——另建一张表就等于把同一事实存两份。
    */
   injectionRecords(opts: { sessionId?: string; outcome?: 'injected' | 'skipped'; limit?: number } = {}): InjectionRecord[] {
-    const limit = opts.limit ?? 100
-    const clauses: string[] = []
-    const params: string[] = []
-    if (opts.sessionId !== undefined) {
-      clauses.push(`json_extract(payload_json, '$.session_id') = ?`)
-      params.push(opts.sessionId)
-    }
-    if (opts.outcome === 'skipped') {
-      clauses.push(`json_extract(payload_json, '$.outcome') = 'skipped'`)
-    } else if (opts.outcome === 'injected') {
-      // 2026-11-04 之前的事件没有 outcome 字段——那时只记成功路径，缺失即注入。
-      // 不做数据迁移：链是只追加的，改写历史比读时兼容危险得多。
-      clauses.push(`(json_extract(payload_json, '$.outcome') IS NULL OR json_extract(payload_json, '$.outcome') = 'injected')`)
-    }
-    const where = clauses.length === 0 ? '' : ` AND ${clauses.join(' AND ')}`
-    const rows = this.db.prepare(
-      `SELECT payload_json AS p, recorded_at_ms AS t FROM memory_events
-        WHERE kind = 'injection.recorded'${where} ORDER BY seq DESC LIMIT ?`,
-    ).all(...params, limit) as unknown as Array<{ p: string; t: number }>
-    return rows.map((row) => {
-      const p = JSON.parse(row.p) as {
-        session_id: string
-        turn: number
-        step: number
-        injected: number
-        hit_ids: string[]
-        kinds: Record<string, number>
-        used_chars: number
-        limit: number
-        outcome?: 'injected' | 'skipped'
-        reason?: string
-        chain?: string
-        chains?: string[]
-        dropped_chains?: string[]
-      }
-      return {
-        sessionId: p.session_id,
-        turn: p.turn,
-        step: p.step,
-        injected: p.injected,
-        hitIds: p.hit_ids,
-        kinds: p.kinds,
-        usedChars: p.used_chars,
-        limit: p.limit,
-        outcome: p.outcome === 'skipped' ? 'skipped' : 'injected',
-        ...(p.reason === undefined ? {} : { reason: p.reason }),
-        ...(p.chain === undefined ? {} : { chain: p.chain }),
-        ...(p.chains === undefined ? {} : { chains: p.chains }),
-        ...(p.dropped_chains === undefined ? {} : { droppedChains: p.dropped_chains }),
-        recordedAtMs: row.t,
-      }
-    })
+    return queryInjectionRecords(this.db, opts)
   }
 
   /** 链校验。投影是事件序列的纯函数，链断则投影不可信。 */

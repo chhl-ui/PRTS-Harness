@@ -82,6 +82,11 @@ export interface TerminalServer {
   pushTool(phase: 'call' | 'result', callId: string, name: string, detail: string, isError?: boolean): void
   /** 作为 ChatDeps.approvalChannel.ask 的实现。 */
   requestApproval(info: ApprovalAskInfo): Promise<boolean>
+  /**
+   * 注册/卸载「中止当前回合」处理器（P2b）。
+   * 收到 `{type:'abort'}` 或 `/abort` 时走旁路触发，不排入下一轮 prompt 队列。
+   */
+  setAbortHandler(fn: (() => boolean) | undefined): void
   /** 当前是否已有客户端连着（便于测试与日志）。 */
   hasClient(): boolean
   /** 主动结束当前代会话（EOF + 断开该客户端）；不关管道，可重复调用。 */
@@ -130,6 +135,7 @@ export function createTerminalServer(
   let acceptWaiter: ((v: AsyncIterable<string> | undefined) => void) | undefined
   let phase: OwnerPhase = 'idle'
   let pending: { callId: string; resolve: (allow: boolean) => void; settled: boolean } | undefined
+  let abortHandler: (() => boolean) | undefined
   /**
    * 客户端连上之前产生的宿主输出。
    *
@@ -202,6 +208,15 @@ export function createTerminalServer(
     }
     if (req.type === 'status') {
       push(statusPush(phase))
+      return
+    }
+    if (req.type === 'abort' || (req.type === 'prompt' && req.text.trim() === '/abort')) {
+      // 中止当前回合走旁路：即使正处于 awaiting-approval 或 runChat 阻塞在 waitIdle，
+      // 也能立即按拒绝（false）结算待决审批并调 abortHandler，且绝不排入下一轮 prompt 队列。
+      settle(false)
+      if (abortHandler !== undefined) {
+        try { abortHandler() } catch { /* 处理器自身已打日志 */ }
+      }
       return
     }
     if (req.type === 'query') {
@@ -320,6 +335,9 @@ export function createTerminalServer(
         push(approvalRequestPush(info.callId, info.tool, info.capabilities, info.reason))
         push(statusPush(phase))
       })
+    },
+    setAbortHandler(fn): void {
+      abortHandler = fn
     },
     hasClient(): boolean { return client !== undefined },
     endSession(): void {

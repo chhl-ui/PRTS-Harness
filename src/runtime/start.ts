@@ -15,7 +15,13 @@ import { ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContai
 import { readIsolationWarning } from '../sandbox/backend-warning.ts'
 import { deriveAppContainerSid } from '../sandbox/appcontainer.ts'
 import { DEFAULT_READ_ONLY_SUBPATHS } from '../authority/index.ts'
-import { createStepAllocator, createTaskTools, isLedgerTool } from './task-tools.ts'
+import { createStepAllocator, createTaskTools } from './task-tools.ts'
+import {
+  attachAuthorityGuard, resolveSandboxMode,
+  type ApprovalBridge, type PendingApproval,
+} from './authority-wiring.ts'
+import { attachLedgerHooks } from './ledger-wiring.ts'
+export type { ApprovalBridge, PendingApproval } from './authority-wiring.ts'
 import { createMemoryTools } from './memory-tools.ts'
 import { createSessionTools } from './session-tools.ts'
 import { registerWebSearch } from './web-search.ts'
@@ -36,10 +42,8 @@ import {
   resolveCompactionBudget, compactionBudgetWarning, headroomForWindow,
 } from './compaction-budget.ts'
 import { attachCompactionPolicy } from './compaction-policy-attach.ts'
+import { attachCompactionSummaryBridge } from './compaction-summary-bridge.ts'
 import { resolveThresholdRatio } from './compaction-policy.ts'
-import { ToolLoopGuard } from './tool-loop-guard.ts'
-import { attachToolLoopAudit } from './tool-loop-audit.ts'
-import { isSandboxDenial } from './tool-denial.ts'
 import {
   attachMemoryScheduler, createOllamaProbe, parseFactsLimit, parseRulesMaxTurns,
   probeConsolidateBackend,
@@ -52,10 +56,10 @@ import {
 import { applyClockToolPolicy, clockPromptGuidance, clockToolPolicy, createClockToolState } from './clock-tools.ts'
 import { createAbsenceSignal } from './emotion-absence.ts'
 import { createMemoryRecallSignal, attachFailureMention } from './emotion-memory.ts'
-import { Authority, classify } from '../authority/index.ts'
+import { Authority } from '../authority/index.ts'
 import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
-import { openCostStore, consolidationPriceFromEnv, priceFromEnv, priceOf, withGenerationCost, type CostStore } from '../cost/index.ts'
+import { openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost, type CostStore } from '../cost/index.ts'
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { Ledger } from '../ledger/index.ts'
@@ -97,33 +101,6 @@ export interface StartRuntimeOptions {
     protectLocal?: typeof protectSubpathLocal
     protectAC?: typeof protectSubpathAppContainer
   }
-}
-
-/**
- * pre-execute 阶段算出、等审批时暂存的一次性能力快照。
- *
- * 存在的理由：`approval.request` 的载荷只有 agent/toolName/callId/reason/signal
- * （dsh-tools/lib/index.js:3535-3560），不含 capabilities；而
- * `Authority.recordOwnerDecision` 必须拿到 capabilities 才能写出 guard 认的
- * once 记录（authority.ts:162-172）。两侧唯一的交集是 callId，所以只能用
- * 进程内桥把 capabilities 从 pre-execute 传到 answerer。
- */
-export interface PendingApproval {
-  sessionId: string
-  callId: string
-  tool: string
-  capabilities: string[]
-}
-
-/** E3 审批桥：answerer 按 callId 取走 pre-execute 暂存的 capabilities。取走即删。 */
-export interface ApprovalBridge {
-  take(callId: string): PendingApproval | undefined
-  /**
-   * 会话切换：丢弃属于该会话的待审批请求，返回丢弃条数。
-   * 切走后这些请求若仍留在桥里，会被**新会话的输入流**应答（终端是同一个），
-   * 等于把旧会话的越界动作记到错误的上下文里。其他会话的 pending 不受影响。
-   */
-  dropSession(sessionId: string): number
 }
 
 const createAppReady = () => {
@@ -207,26 +184,6 @@ function unrunnablePlugins(configPath: string): string[] {
     }
   }
   return missing
-}
-
-/**
- * /sandbox 档位解析：`sandboxPolicy` 服务按会话对象取当前档；
- * 服务或会话缺失、resolve 抛错都当无档（不收紧）——档位收紧是加固不是
- * 强制点，fail-open 与下方「审批链路出错放行」的取向一致。
- * `ctx.sandboxPolicy` 直连服务字段（cordis 声明式注入），`ctx.get` 兜底。
- */
-function resolveSandboxMode(ctx: unknown, session: unknown): string | undefined {
-  const c = ctx as {
-    get?(name: string): unknown
-    sandboxPolicy?: { resolve?(req: { session?: unknown }): { mode?: string } | undefined }
-  }
-  const svc = c.sandboxPolicy ?? (typeof c.get === 'function' ? c.get('sandboxPolicy') : undefined)
-  try {
-    return (svc as { resolve?(req: { session?: unknown }): { mode?: string } | undefined } | undefined)
-      ?.resolve?.({ session })?.mode
-  } catch {
-    return undefined
-  }
 }
 
 export async function startRuntime(o: StartRuntimeOptions): Promise<{
@@ -610,258 +567,26 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     throw new Error('prts: tools 服务缺失或不可用，无法挂载 K2a 守卫，拒绝以无守卫状态启动')
   }
 
-  const detachGuard = tools.guard((execution) => {
-    const exec = execution as {
-      readonly callId: unknown
-      readonly name: string
-      readonly arguments: unknown
-      readonly agent?: { session?: { id?: string } }
-    }
-    try {
-      // K2a + K2b(net)：目前判文件系统与联网能力。exec / system / tool 仍不判：
-      // K2a 对 pwsh 只能整体放行或整体拒绝（命令体内的写/删识别不了，见
-      // src/authority/index.ts 头注释），整体拒绝会让 test/runtime/runtime.test.ts
-      // 的 R2（pwsh 写区内文件并断言存在）必红，而且那不是真正的安全边界。
-      // K2b 的 net 之所以能单独纳入：它是**数据出境**动作，一次 fetch 就能把记忆里的
-      // 对话带走，而 `Authority.evalCap` 对 net 的默认策略是 ask（按 host 授权才 allow），
-      // 不会像整体拒绝 exec 那样一刀切掉现有能力。此处显式过滤而非静默跳过。
-      const capabilities = classify(exec.name, exec.arguments)
-        .filter((c) => c.startsWith('fs.read:') || c.startsWith('fs.write:')
-          || c.startsWith('fs.delete:') || c.startsWith('net:'))
-      if (capabilities.length === 0) return undefined
-      // /sandbox view（read-only）下 fs 写/删一律拒。shell 侧由 runner --mode
-      // 落实同一档；fs 侧只能在这里拦——dsh-fs-local 不消费 sandboxPolicy
-      // （本地后端没有 mode 概念），不拦的话 write/edit 只过 K2a 授权判定，
-      // 「仅可查看」就名不副实（实测：切 view 后 write 照写不误）。
-      if (capabilities.some((c) => c.startsWith('fs.write:') || c.startsWith('fs.delete:'))
-        && resolveSandboxMode(ctx, exec.agent?.session) === 'read-only') {
-        return 'prts: 会话处于仅可查看（read-only）档，fs 写/删不可用（/sandbox edit 恢复）'
-      }
-      return authority.guard({
-        sessionId: exec.agent?.session?.id ?? '',
-        callId: String(exec.callId),
-        tool: exec.name,
-        capabilities,
-      })
-    } catch (error) {
-      // classify 对非法输入抛 INVALID_INPUT；DSH 对「抛异常的 guard」行为未核实，
-      // 所以在这里转成拒绝理由，与 authority.ts:126 的 fail-closed 保持一致。
-      return `prts authority: ${error instanceof Error ? error.message : String(error)}`
-    }
-  })
+  // K2a 守卫 + read-only 档位拦截 + E3 审批桥（实现见 src/runtime/authority-wiring.ts）。
+  const authorityWiring = attachAuthorityGuard(ctx, tools, authority)
+  const { approvalBridge } = authorityWiring
 
-  // E3：越界操作先问人，而不是直接拒。
-  //
-  // 为什么挂 pre-execute 而不是 DSH 的 fs escalation：K2a 守卫在工具执行前就调
-  // authority.guard，越界写在那里被拒并写 tool.denied（authority.ts:148-152），
-  // 根本到不了 dsh-tool-fs 的 resolvePolicy。pre-execute 是异步 waterfall 且在
-  // 同步的 guards 之前（dsh-tools/lib/index.js:3321 与 :3337），是唯一能在守卫之前
-  // 问到人的钩子。
-  //
-  // 必须调 next()：cordis 的 waterfall 里不调 next 会 veto 整条链
-  // （cordis/lib/index.js:310-316），连工具派发都会先被邸断。
-  const pendingApprovals = new Map<string, PendingApproval>()
-  const approvalBridge: ApprovalBridge = {
-    take(callId) {
-      const p = pendingApprovals.get(callId)
-      if (p !== undefined) pendingApprovals.delete(callId)
-      return p
-    },
-    dropSession(sessionId) {
-      let dropped = 0
-      for (const [callId, p] of pendingApprovals) {
-        if (p.sessionId === sessionId) {
-          pendingApprovals.delete(callId)
-          dropped += 1
-        }
-      }
-      return dropped
-    },
-  }
-  const offPreExecute = (ctx as unknown as {
-    on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
-  }).on('tools/pre-execute', async (execution: unknown, next: () => unknown) => {
-    try {
-      const exec = execution as {
-        readonly callId: unknown
-        readonly name: string
-        readonly arguments: unknown
-        readonly agent?: { session?: { id?: string } }
-      }
-      const capabilities = classify(exec.name, exec.arguments)
-        .filter((c) => c.startsWith('fs.read:') || c.startsWith('fs.write:')
-          || c.startsWith('fs.delete:') || c.startsWith('net:'))
-      // net 必须一起进 E3：它的默认策略是 ask，而 ask 只有经这里发审批、
-      // 由 approval/request 落成 once/grant 才可能变 allow。把 net 留在外面，
-      // 同步守卫那侧就只剩「无 grant → deny」一条路——那不是审查，是无条件拒绝
-      // （实测：prts_web_search 报 `no active grant for net:*`，且无任何通道能签发）。
-      // exec/system/tool 仍不进：pwsh 命令体内的写删识别不了，整体拒绝会切掉现有
-      // 能力（test/runtime/runtime.test.ts 的 R2 依赖 pwsh 可用）。
-      if (capabilities.length === 0) return next()
-      // 只读档下的写/删不问人：问了守卫照样拒，白制造一次审批。
-      if (capabilities.some((c) => c.startsWith('fs.write:') || c.startsWith('fs.delete:'))
-        && resolveSandboxMode(ctx, exec.agent?.session) === 'read-only') {
-        return next()
-      }
-      const sessionId = exec.agent?.session?.id ?? ''
-      const callId = String(exec.callId)
-      const decision = authority.decide({ sessionId, callId, tool: exec.name, capabilities })
-      // 只有 ask 才问人：allow 原样放行，deny（如 protectedRoots）不可审批，
-      // 交回同步守卫去拒并落 tool.denied——保持「守卫是唯一强制点」不变量。
-      if (decision.kind !== 'ask') return next()
-      pendingApprovals.set(callId, { sessionId, callId, tool: exec.name, capabilities })
-      return { kind: 'ask', reason: decision.reason }
-    } catch (error) {
-      // 审批链路自身出错不能让工具静默放行，也不能把工具全邸断：
-      // 记一笔并交回默认放行，由同步守卫兑现强制点。
-      console.error(`[prts] approval gate failed: ${error instanceof Error ? error.message : String(error)}`)
-      return next()
-    }
-  })
-
-  // W3：回合记账。订阅 tools/result（emit 型，与 guard 同一条已验证可用的路径）。
-  //
-  // 已知权衡：begin/end 背靠背写，不留 started 中间态，所以 recoverOnStartup 不会
-  // 看到本进程的孤儿 step。挂 tools/execute（waterfall，需 ctx.on 而非 events.on）
-  // 能保留 started 态，但那套订阅方式尚未实测，留作改进项——记账正确性优先于
-  // 崩溃观测粒度。
-  //
-  // 记账失败绝不否决工具执行：钩子内全程 try/catch，失败只写 stderr。
   /** T2：stepNo 单点分配器——自动记账与模型侧 prts_task_begin_step 共用，避免撞号。 */
   const stepAllocator = createStepAllocator(ledger)
-  /** 非 active 相位跳过自动记账的告警去重键（taskId:phase）：只提示一次，不刷屏。 */
-  const warnedPhaseSkips = new Set<string>()
-  /** callId → 本进程已 begin 的 step；被守卫拒绝的调用不会进这张表。 */
-  const startedSteps = new Map<string, { taskId: TaskId; stepNo: number }>()
   const events = (ctx as unknown as {
-    events?: { on(name: string, fn: (...args: never[]) => void): () => void }
+    events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
   }).events
-
-  // U4：beginStep 挂 tools/execute——waterfall 型，位置在 guards 之后、工具真正执行之前
-  // （dsh-tools/lib/index.js:3427 晚于 :3337 的 guardReason）。
-  //
-  // 比原来「begin/end 都挂 tools/result 背靠背」多保留一个 started 中间态：
-  // 进程在工具执行中途崩溃时，账本里留着孤儿 step，recoverOnStartup 才看得见它。
-  // 代价：被守卫拒绝的调用走不到 execute，因此不再产生 step——这是更准确的语义，
-  // 拒绝不是「执行失败」，它压根没执行。
-  //
-  // 必须调 next()：cordis 的 waterfall 里不调 next 会 veto 整条链（cordis/lib/index.js:310-316）。
-  //
-  // 三道门，顺序即语义：
-  //  T1 账本工具自身的调用不记账——否则 stepNo 序列被工具自己的写操作驱动；
-  //  T2 stepNo 由分配器单点发号，与模型侧显式 beginStep 共用同一号源；
-  //  T3 只有 active 相位才记账——bindSession 允许 draft/paused/blocked（ledger.ts:466），
-  //     而 beginStep 的 checkStepGate 只放行 active（ledger.ts:328-337），
-  //     不挡这道门，表现就是每次工具调用一行 stderr 噪音。
-  const offToolExecute = (ctx as unknown as {
-    on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
-  }).on('tools/execute', async (execution: unknown, next: () => unknown) => {
-    const exec = execution as {
-      readonly callId: unknown
-      readonly name: string
-      readonly agent?: { session?: { id?: string } }
-    }
-    // T1：判定在 try 之外，但只读名字、带类型防御——「记账失败绝不否决执行」这条
-    // 不变量不能因为一次 name 类型漂移被打破。
-    if (typeof exec.name === 'string' && isLedgerTool(exec.name)) return next()
-    try {
-      const sessionId = exec.agent?.session?.id
-      if (sessionId !== undefined && sessionId !== '') {
-        const task = ledger.taskForSession(sessionId)
-        if (task !== undefined && task.phase === 'active') {
-          // T2：初值取账本投影的 max(step_no)+1，之后进程内自增。可重建的缓存，不是事实。
-          const stepNo = stepAllocator.next(task.id)
-          ledger.beginStep({ kind: 'model' as const, sessionId }, task.id, {
-            stepNo,
-            name: exec.name,
-            idempotent: false,
-            toolCallRef: String(exec.callId),
-          })
-          startedSteps.set(String(exec.callId), { taskId: task.id, stepNo })
-        } else if (task !== undefined) {
-          // T3：跳过要可见——账本从「拒绝记录」退化到「无记录」时不能无声。
-          // 每个 (task, phase) 只提示一次，长会话不会把 stderr 刷满。
-          const key = `${task.id}:${task.phase}`
-          if (!warnedPhaseSkips.has(key)) {
-            warnedPhaseSkips.add(key)
-            console.warn(
-              `[prts] 自动记账跳过：任务 ${task.id} 处于 '${task.phase}'，只有 active 相位的工具调用进账本`,
-            )
-          }
-        }
-      }
-    } catch (error) {
-      // 记账失败绝不否决工具执行——记账失败是缺陷，否决执行是事故。
-      console.error(`[prts] ledger beginStep failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    return next()
+  const costPrice = priceFromEnv()
+  // K1 自动记账 + 工具循环检测 + 沙箱拒绝审计补写 + D5 回合边界计费（实现见 src/runtime/ledger-wiring.ts）。
+  const ledgerHooks = attachLedgerHooks({
+    ctx: ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
+    events,
+    ledger,
+    stepAllocator,
+    authority,
+    cost,
+    costPrice,
   })
-
-  // U4：endStep 仍挂 tools/result（emit 型），但只收尾本进程 begin 过的调用。
-  //
-  // 同一处接工具循环检测（Super-agent 模块 5 缺的那一半）：`supervisor` 只答
-  // 「进程活着吗」，这里答「这活是不是在原地打转」。**只标记、不自动停**——
-  // `stop('S1')` 会 cancelAllTurns，一次误报就杀掉整轮对话，而「模型因为第一次超时
-  // 重试同一条命令」是设计文档里自己列出的预测误报模式（design-superagent-fusion.md 七-2）。
-  // 停机权留在上层，等有真实误报率数据再说。
-  const toolLoopGuard = new ToolLoopGuard()
-  // 疑似循环落审计链：日志会滚掉，而「误报率是多少」是决定要不要把它接进
-  // StopController 的唯一依据（design-superagent-fusion.md 三-①）。复用 Authority
-  // 那条写连接，不另开——同一 DB 多一条写连接只会增加 WAL 写锁竞争。
-  const detachToolLoopAudit = attachToolLoopAudit(toolLoopGuard, authority.auditLog)
-  const offToolResult = events?.on('tools/result', ((execution: unknown, result: unknown) => {
-    try {
-      const exec = execution as {
-        readonly callId: unknown
-        readonly name: unknown
-        readonly arguments: unknown
-        readonly agent?: { session?: { id?: string } }
-      }
-      // 检测放独立 try：它失败不该连带丢掉 endStep 的记账。
-      try {
-        const loopSessionId = exec.agent?.session?.id ?? ''
-        if (typeof exec.name === 'string' && loopSessionId !== '') {
-          const verdict = toolLoopGuard.observe({
-            sessionId: loopSessionId, toolName: exec.name, args: exec.arguments,
-          })
-          if (verdict.kind === 'suspect') {
-            console.error(
-              `[prts] tool loop suspected: ${exec.name} 连续 ${verdict.count} 次相同参数`
-              + `（session ${loopSessionId}，指纹 ${verdict.fingerprint}）`,
-            )
-          }
-        }
-      } catch { /* 循环检测是观测，失败静默 */ }
-      // sandbox 模式拒绝也进审计链。`Authority.guard` 那条（authority.ts:366）只覆盖能力级拒绝，
-      // 而 `/sandbox view` 的 read-only 由 DSH 的 fs 后端自己拒、不经过 guard——
-      // 不补这一段，安全事件就只进对话、不进 K4（2026-11-09 实测：文件确实没写成功，
-      // 但审计链上一条记录都没有，TODO 那条判据的「审计留痕」不成立）。
-      try {
-        if (isSandboxDenial(result)) {
-          const deniedSessionId = exec.agent?.session?.id ?? ''
-          authority.auditLog.append(
-            { kind: 'model', sessionId: deniedSessionId },
-            {
-              kind: 'tool.denied',
-              sessionId: deniedSessionId,
-              tool: String(exec.name ?? ''),
-              reason: 'sandbox-mode:read-only',
-            },
-          )
-        }
-      } catch { /* 审计失败不阻断工具结果 */ }
-      const key = String(exec.callId)
-      const started = startedSteps.get(key)
-      if (started === undefined) return
-      startedSteps.delete(key)
-      const sessionId = exec.agent?.session?.id ?? ''
-      ledger.endStep({ kind: 'model' as const, sessionId }, started.taskId, started.stepNo, {
-        status: (result as { isError?: boolean }).isError === true ? 'failed' : 'succeeded',
-      })
-    } catch (error) {
-      console.error(`[prts] ledger endStep failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }) as never)
 
   // V1-06 的前置接线：把用户消息落成情景记忆。
   //
@@ -956,94 +681,6 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       })
     } catch (error) {
       console.error(`[prts] memory recordTurn(assistant) failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }) as never)
-
-  // V1-16 费用计量：模型调用的 usage 来自 `agent/assistant-stream` 的 usage chunk
-  // （`dsh-llm` 的 StreamChunk 变体，带 input/output/cache 四路 token）。
-  // 独立订阅而不是并进上面的 text-delta 处理：记账失败不该拖累记忆落盘，反之亦然。
-  //
-  // D5 起同一个订阅还给**任务预算**供数（见下面的 `turnUsage`）：cost.sqlite 记全局账，
-  // 账本 usage 记「这个回合花了多少」。两处用同一个 priceOf，避免两套计价口径。
-  const costPrice = priceFromEnv()
-  /** 会话 → 本回合累计（usd 由 usage chunk 累加；起点取 inbox/claimed）。 */
-  const turnUsage = new Map<string, { usd: number; startedAtMs: number }>()
-  /** `agent/assistant-stream` / `inbox/claimed` / `turn-stopping` 的会话字段（payload.agent）。 */
-  const sessionOf = (payload: unknown): string | undefined => {
-    const id = (payload as { agent?: { session?: { id?: unknown } } })?.agent?.session?.id
-    return typeof id === 'string' && id !== '' ? id : undefined
-  }
-  const offCostUsage = events?.on('agent/assistant-stream', ((payload: unknown) => {
-    try {
-      const p = payload as {
-        frame?: {
-          type?: string
-          chunk?: {
-            type?: string
-            usage?: {
-              inputTokens?: number
-              outputTokens?: number
-              cacheReadTokens?: number
-              cacheWriteTokens?: number
-            }
-          }
-        }
-      }
-      const chunk = p.frame?.chunk
-      if (p.frame?.type !== 'chunk' || chunk?.type !== 'usage' || chunk.usage === undefined) return
-      const u = chunk.usage
-      const usage = {
-        inputTokens: u.inputTokens ?? 0,
-        outputTokens: u.outputTokens ?? 0,
-        ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
-        ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
-      }
-      const usd = priceOf(usage, costPrice)
-      cost?.record({ kind: 'model', ...usage, usd })
-      // 任务维度累计：只有拿到会话才累加；会话→任务在回合边界才解析。
-      const sessionId = sessionOf(payload)
-      if (sessionId !== undefined) {
-        const acc = turnUsage.get(sessionId) ?? { usd: 0, startedAtMs: Date.now() }
-        acc.usd += usd
-        turnUsage.set(sessionId, acc)
-      }
-    } catch (error) {
-      console.error(`[prts] cost usage record failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }) as never)
-
-  // D5 任务用量计费：把模型用量从「只进 cost.sqlite」接到账本的 usage（此前零调用）。
-  //
-  // 口径（2026-11-14 定；`ledger.chargeUsage` 只收 costUsd / rounds / ms）：
-  // - **回合边界**才写：`rounds` = 1 次回合，不是一次模型调用——工具循环里一个回合
-  //   可能调用模型多次，按调用计会把 maxRounds 提前耗尽。
-  // - `ms` = 回合墙钟：起点取 `agent/inbox/claimed`（DSH 没有 turn-started 事件）。
-  // - `costUsd` = 本回合每个 usage chunk 按 priceOf 折算后累加；单价未配置时为 0，
-  //   与 cost.sqlite 的口径一致（只记 token、不编造金额）。
-  // - 只有会话在账本里绑定任务才计：时钟（prts-clock-*）与子任务会话不绑定，
-  //   `taskForSession` 返回 undefined。
-  // - 计费失败只打日志：账本写失败不能改变回合结果（与 cost.record 同一纪律）。
-  const offTurnClaim = events?.on('agent/inbox/claimed', ((payload: unknown) => {
-    const sessionId = sessionOf(payload)
-    if (sessionId === undefined) return
-    turnUsage.set(sessionId, { usd: 0, startedAtMs: Date.now() })
-  }) as never)
-  const offUsageCharge = events?.on('agent/turn-stopping', ((payload: unknown) => {
-    try {
-      const sessionId = sessionOf(payload)
-      if (sessionId === undefined) return
-      const acc = turnUsage.get(sessionId)
-      turnUsage.delete(sessionId)
-      const task = ledger.taskForSession(sessionId)
-      if (task === undefined) return
-      ledger.chargeUsage(task.id, {
-        rounds: 1,
-        ms: acc === undefined ? 0 : Math.max(0, Date.now() - acc.startedAtMs),
-        costUsd: acc?.usd ?? 0,
-      })
-    } catch (error) {
-      // 任务已终态、库打不开等都不该影响回合收尾——记一行，丢一次计量。
-      console.error(`[prts] task usage charge failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }) as never)
 
@@ -1434,6 +1071,14 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       },
     },
   )
+  // P2 压缩摘要回表宿主桥：DSH 写出 compaction/summary 时同步落入 mem_summaries 并打开本会话回填。
+  const compactionSummaryBridge = memory === undefined ? undefined : attachCompactionSummaryBridge(
+    ctx as unknown as { on(name: string, fn: (session: unknown, event: unknown) => void): () => void },
+    {
+      store: memory,
+      onCompacted: (sid) => { if (sid !== '') compactedSessions.add(sid) },
+    },
+  )
 
   // V1-07 主动回忆：默认开启，`PRTS_PROACTIVE=off` 关闭（验收原文「可以关闭」）。
   // 与 memory-inject 是相反方向的克制：那条每轮都答，这条多数轮次不开口。
@@ -1524,12 +1169,18 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     // （0.55 仍 eligible=0）。峰值代表「那件事发生时的情绪强度」，与「编码时打标签」
     // 的语义一致；窗口内没有事件才回落到衰减值（旧行为）。
     ...(emotion === undefined ? {} : {
-      currentValence: () => {
-        // 6 小时 = 情绪半衰期（3h）的两倍：覆盖「情绪事件 → 空闲巩固」的典型间隔。
-        const peak = emotion?.peakValenceSince(
-          Date.now() - envNum('PRTS_EMOTION_PEAK_WINDOW_MS', 6 * 3_600_000),
-        )
-        return peak ?? emotion?.get()?.valence
+      currentValence: (atMs?: number) => {
+        // 6 小时 = 情绪半衰期（3h）的两倍：覆盖「情绪事件 → 对话/空闲巩固」的典型间隔。
+        // 若来源 turn 有明确发生时刻 atMs，则将查询窗口锚定在 [atMs - 6h, atMs + 60s]：
+        // - +60s 宽限覆盖同一回合内 turn-stopping 紧随 recordTurn 落下的情绪事件；
+        // - 上界截止在 atMs + 60s，防止数小时后的无关正向情绪逆向污染更早的中性事实，
+        //   同时让跨天重启补巩固的历史 turn 也能对准其发生时的情绪窗口。
+        const windowMs = envNum('PRTS_EMOTION_PEAK_WINDOW_MS', 6 * 3_600_000)
+        const hasTurnTime = typeof atMs === 'number' && Number.isFinite(atMs)
+        const anchorMs = hasTurnTime ? atMs : Date.now()
+        const untilMs = hasTurnTime ? atMs + 60_000 : undefined
+        const peak = emotion?.peakValenceSince(anchorMs - windowMs, untilMs)
+        return peak ?? (hasTurnTime ? undefined : emotion?.get()?.valence)
       },
     }),
   })
@@ -1817,22 +1468,17 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     sandboxBackend: backend,
     sandboxModeFor: (session) => resolveSandboxMode(ctx, session),
     dispose: async () => {
-      detachGuard()
-      offPreExecute()
-      offToolExecute()
-      offToolResult?.()
-      detachToolLoopAudit()
+      authorityWiring.dispose()
+      ledgerHooks.dispose()
       offMemoryTurn?.()
       offMemoryAssistantStream?.()
       offMemoryTurnStop?.()
-      offCostUsage?.()
-      offTurnClaim?.()
-      offUsageCharge?.()
       assembly?.dispose()
       memoryInjection?.dispose()
       failureMention?.dispose()
       sessionRecall?.dispose()
       compactionPolicy?.dispose()
+      compactionSummaryBridge?.dispose()
       proactiveRecall?.dispose()
       proactiveMentions?.close()
       taskReminder?.dispose()

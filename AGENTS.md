@@ -127,7 +127,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **状态机由 `approvalChannel` 驱动，不靠文本推断**：`requestApproval()` 进入 awaiting 并记 pendingCallId；应答必须 `callId` 逐字相等，否则 `stale-approval` 且不结算；审批期内的 prompt 回错**不入队**（排队会让审批结束后凭空多出一轮对话）。
 - **单客户端**：runChat 是单会话长循环，多客户端会争抢同一个输入迭代器，后来者收 `busy` 并被断开。这是会话语义，不是性能限制。
 - **断开语义**：只做两件事——未结算审批按 false 结算（fail-closed），送 EOF。**不中断飞行中的回合**（收敛由 chat.ts 的 `waitIdle` 控制，默认 120s，本层拿不到 agent 句柄）。因此「断开后模型调用数还在涨」是预期行为；衡量「是否停止接新活」的指标是**新回合起始数**，不是模型调用次数——用后者断言会把正确实现判红。
-- **词表无 `cancel`**：`/cancel` 在 chat.ts 是 `ledger.cancel`（账本相位变更），与「中止回合」是两回事。所有 `/` 命令当普通 prompt 文本发，由 chat.ts 解析；中止回合留 P2b。
+- **词表无 `cancel`、中止当前回合用 `abort` / `/abort`（P2b，2026-11-21 落地）**：`/cancel` 在 chat.ts 是 `ledger.cancel`（账本相位变更），与「中止回合」是两回事。协议请求 `{ type: 'abort' }` 或发送 `/abort` 走 `terminal-server` 旁路：先按 `false`（fail-closed）结算待决审批，再经 `ChatDeps.onAbortRegister` 调当前活跃会话 `agent.cancel({ kind: 'user' })`，不排入下一轮 prompt 队列。回归：`test/runtime/terminal-abort.test.ts` AB1—AB3。
 - **`type:'tool'` 推送（M3，2026-11-06 加）**：`attachToolFeed(ctx, term)`（terminal-server.ts 尾）
   把 `tools/execute`（waterfall，守卫已过工具未跑）→ `phase:'call'`、`tools/result`（emit）
   → `phase:'result'` 翻译成推送，detail 是参数 JSON 截断（call）或错误摘要（result isError）。
@@ -233,17 +233,18 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **账本工具排除名单**：`task-tools.ts` 的 `LEDGER_TOOL_NAMES`（显式集合，每项要写排除理由）+ `isLedgerTool()`；`start.ts` 的 `tools\execute` 钩子进门第一件事是 `if (typeof exec.name === 'string' && isLedgerTool(exec.name)) return next()`。存在理由：账本工具自身要写 K1，它的调用若再被自动记账，stepNo 序列会被「模型调了几次任务工具」驱动，模型显式 `step_begin` 还会与钩子自动发号撞同一 `stepNo`。名字带 `prts_task_` 前缀但漏登记仍按前缀排除，但该名字首次出现会打一条 stderr——这是防名单静默漂移的告警，**不是许可：加了工具必须补登记**。
 - **active 相位门**：`start.ts` 钩子仅在 `task.phase === 'active'` 时 `beginStep`；库层另有 `checkStepGate`（`ledger.ts:328`）兜底——非 active 抛 `INVALID_TRANSITION`，`cancelled` / `stopped-by-owner` 抛 `TASK_STOPPED`，`beginStep` 与 `retryUnknownStep` 都过它。理由：step 是「模型在 active 任务上的执行痕迹」，`draft` 期没有执行权。**代价已显式化**：非 active 的调用不入账，但按 `(taskId, phase)` 打一次 `console.warn`（`warnedPhaseSkips`）——账本从「拒绝记录」退化成「无记录」时不能无声。放宽为「记录 paused-work step」属未做项。
 
-### 人格预设：切换入口与生效边界（2026-11-06）
+### 人格预设：切换入口与生效边界（2026-11-06，2026-11-14 热切换）
 
 - **入口**：`/persona` 查当前预设，`/persona <名>` 切换（`src\cli\chat.ts` 的 `runPersona`，owner 通道）。
-  此前 chat 侧零入口——`grep -c persona src\cli\chat.ts` 为 0，而库层 `switchTo`（`persona\store.ts:185`）
+  此前 chat 侧零入口——`grep -c persona src\cli\chat.ts` 为 0，而库层 `switchTo`（`src\persona\store.ts:185`）
   早已存在，于是「每次启动都是普瑞赛斯、想换回 prts 却没有入口」长期无法自解；V1-03 盲评的前置也卡在这里。
-- **生效边界**：`renderPrefix()` 只在 `start.ts:292` 启动时调用一次，结果作为 `personaPrefix`
-  section 在 `dsh-system-prompt` 构造时读入（`lib\index.js:236`）。所以运行中切换**不改变当前会话的
-  system prompt**，必须重启 `prts chat`——命令输出里明写了这一点，不说清用户会以为切坏了。
-  要做到热切换得在切换后用同名 section 重新注册覆盖（`section()` 返回 disposer），属后续增强，当前未做。
+- **生效边界（2026-11-14 起热切换，下一回合生效）**：`start.ts` 不再通过 config 下发静态 `personaPrefix`，
+  改为在 `appReady.commit()` 后经 `attachPersonaSection`（`src\runtime\persona-section.ts`）注册名为
+  `prts-persona`（order=0）且 `text` 为**函数**的 section——DSH 每次装配 system prompt 都重调该函数
+  （`dsh-system-prompt/lib/index.js:386`），而 `PersonaStore.renderPrefix()` 直查库不缓存，因此运行中切换
+  **下一回合即生效，无需重启**。
 - **未知预设必须失败**：`switchTo` 对不存在的预设抛 `NOT_FOUND`，不静默降级成「没有人格」。
-  回归：`test\cli\persona-command.test.ts`（P1 查看 / P2 切换 + 重启提示 + 库内 active 真的变了 / P3 未知预设不改 active）。
+  回归：`test\cli\persona-command.test.ts`、`test\runtime\persona-section.test.ts`（PS1—PS5）、`test\runtime\persona-boundary-live.test.ts`（PB1/PB2）。
 
 ### 技能库：评估 / 采用入口与生效边界（2026-11-07，2026-11-09 放开 actor）
 
@@ -301,8 +302,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 
 
-- **绑定的唯一建立点是 owner 通道**。当前 `/task` 走 `create(owner) → activate(owner) → bindSession(owner, …, sessionId)`（`src\cli\chat.ts` 的 `runTaskCommand`）；`/task-approve`（`runTaskApprove`）只 `activate`、**不绑定**——模型 draft 批准后是「active 但不属于会话」，后续工具调用不会被记 step（`start.ts` 的 `taskForSession` 查不到）。复核方式：`grep -rn bindSession src`，非测试调用点以它为准，文档过时算文档输。
-- **draft 不绑定会话**：`bindSession` 的相位白名单本身含 `draft`（`ledger.ts:467`），但没有任何路径会对 draft 调它。改顺序前先想清后果：`activate` 只接受 `draft`（`ledger.ts:453`），若改成 `bind → activate`，绑定成功而 activate 失败后重跑会因 `phase=active` 抛 `INVALID_TRANSITION`——**不自愈**，必须先读 `taskForSession` / `get().phase` 再决定是 bind 还是只 activate。同一会话绑到另一个未结任务被拒（`ledger.ts:468`）；绑到同一任务幂等（投影是 `ON CONFLICT(task_id) DO UPDATE`，`src\ledger\fold.ts` 的 `task.session-bound` 分支）。
+- **绑定的唯一建立点是 owner 通道**。当前 `/task` 走 `create(owner) → activate(owner) → bindSession(owner, …, sessionId)`（`src\cli\chat.ts` 的 `runTaskCommand`）；`/task-approve`（`runTaskApprove`，`src\cli\chat.ts:555-560`）走 `bindSession(owner, …, sessionId) → activate(owner)`（先绑定 draft 再激活，避免 bind 失败留下已 active 却无人推进的孤儿任务）；`/task-bind`（`runTaskBind`）接回未结任务。复核方式：`grep -rn bindSession src`，非测试调用点以它为准，文档过时算文档输。
 - `/task` 自身是 `activate → bind`，绑定失败会留下「active 但无归属」的任务，`describeOpenTasks` 里与正常任务看不出差别。两条 owner 通道对同一类失败给出不同后果，要改就一起改。
 
 ### 两类边界：授权判定 ≠ 输入域校验

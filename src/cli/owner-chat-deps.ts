@@ -61,6 +61,7 @@ export interface OwnerChatTerm {
   pushModelDelta(text: string): void
   pushTurnEnd(text: string): void
   requestApproval(info: ApprovalAsk): Promise<boolean>
+  setAbortHandler?(fn: (() => boolean) | undefined): void
 }
 
 export interface OwnerChatDepsInput {
@@ -114,6 +115,9 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     deps.onAssistantDelta = (text) => term.pushModelDelta(text)
     deps.approvalChannel = { ask: (info) => term.requestApproval(info) }
     deps.onTurnEnd = (info) => term.pushTurnEnd(info.text ?? '')
+    if (term.setAbortHandler !== undefined) {
+      deps.onAbortRegister = (fn) => term.setAbortHandler?.(fn)
+    }
   }
   return deps
 }

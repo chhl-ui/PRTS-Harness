@@ -48,6 +48,16 @@ export interface StatusRequest {
 }
 
 /**
+ * 中止当前正在执行的模型回合（P2b）。
+ *
+ * 与 `/cancel`（账本任务相位变更）严格区分：`abort` 只取消当前飞行中的模型回合
+ * （及结算待决审批为 false），走服务端旁路，不进入 `runChat` 的下一轮 prompt 队列。
+ */
+export interface AbortRequest {
+  type: 'abort'
+}
+
+/**
  * 只读查询（桌面端任务 / 会话 / 记忆 / 意图页面的数据源）。
  *
  * 只读是硬边界：查询不写账本、不写会话事件、不落记忆 turn、不进审计；所有写操作
@@ -73,7 +83,7 @@ export interface QueryArgs {
   all?: boolean
 }
 
-export type OwnerRequest = PromptRequest | ApprovalAnswerRequest | StatusRequest | QueryRequest
+export type OwnerRequest = PromptRequest | ApprovalAnswerRequest | StatusRequest | AbortRequest | QueryRequest
 
 // ---------------------------------------------------------------- 推送（服务端 → 客户端）
 
@@ -223,6 +233,8 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
         : null
     case 'status':
       return { type: 'status' }
+    case 'abort':
+      return { type: 'abort' }
     case 'query': {
       if (typeof msg.id !== 'string' || msg.id === '') return null
       if (typeof msg.what !== 'string' || msg.what === '') return null

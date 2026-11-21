@@ -1,0 +1,210 @@
+/**
+ * K1 自动记账钩子、工具循环检测、沙箱拒绝审计补写与 D5 回合边界用量计费（从 `start.ts` 拆出）。
+ *
+ * 三组职责共用同一个 `(sessionId → taskId)` 账本归属映射与事件总线：
+ * 1. `tools/execute` → `ledger.beginStep`（T1 排除账本工具、T2 共用 stepAllocator、T3 仅 active 相位记账）；
+ * 2. `tools/result` → `ToolLoopGuard.observe`（疑似循环写审计）+ `isSandboxDenial`（补写 K4 `tool.denied`）+ `ledger.endStep`；
+ * 3. `agent/inbox/claimed` + `agent/assistant-stream`（usage chunk）+ `agent/turn-stopping` →
+ *    同时记全局 `cost.record({ kind: 'model' })` 与绑定任务的 `ledger.chargeUsage`。
+ */
+import type { Authority } from '../authority/index.ts'
+import { priceOf, type CostStore, type PriceTable } from '../cost/index.ts'
+import type { Ledger, TaskId } from '../ledger/index.ts'
+import { isLedgerTool, type StepAllocator } from './task-tools.ts'
+import { isSandboxDenial } from './tool-denial.ts'
+import { attachToolLoopAudit } from './tool-loop-audit.ts'
+import { ToolLoopGuard } from './tool-loop-guard.ts'
+
+export interface LedgerHooksDeps {
+  ctx: {
+    on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
+  }
+  events?: {
+    on(name: string, fn: (...args: unknown[]) => void): () => void
+  }
+  ledger: Ledger
+  stepAllocator: StepAllocator
+  authority: Pick<Authority, 'auditLog'>
+  cost?: CostStore
+  costPrice: PriceTable
+}
+
+export interface LedgerHooks {
+  dispose(): void
+}
+
+function sessionOf(payload: unknown): string | undefined {
+  const id = (payload as { agent?: { session?: { id?: unknown } } })?.agent?.session?.id
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
+  const { ctx, events, ledger, stepAllocator, authority, cost, costPrice } = deps
+  /** 非 active 相位跳过自动记账的告警去重键（taskId:phase）：只提示一次，不刷屏。 */
+  const warnedPhaseSkips = new Set<string>()
+  /** callId → 本进程已 begin 的 step；被守卫拒绝的调用不会进这张表。 */
+  const startedSteps = new Map<string, { taskId: TaskId; stepNo: number }>()
+
+  const offToolExecute = ctx.on('tools/execute', async (execution: unknown, next: () => unknown) => {
+    const exec = execution as {
+      readonly callId: unknown
+      readonly name: string
+      readonly agent?: { session?: { id?: string } }
+    }
+    if (typeof exec.name === 'string' && isLedgerTool(exec.name)) return next()
+    try {
+      const sessionId = exec.agent?.session?.id
+      if (sessionId !== undefined && sessionId !== '') {
+        const task = ledger.taskForSession(sessionId)
+        if (task !== undefined && task.phase === 'active') {
+          const stepNo = stepAllocator.next(task.id)
+          ledger.beginStep({ kind: 'model' as const, sessionId }, task.id, {
+            stepNo,
+            name: exec.name,
+            idempotent: false,
+            toolCallRef: String(exec.callId),
+          })
+          startedSteps.set(String(exec.callId), { taskId: task.id, stepNo })
+        } else if (task !== undefined) {
+          const key = `${task.id}:${task.phase}`
+          if (!warnedPhaseSkips.has(key)) {
+            warnedPhaseSkips.add(key)
+            console.warn(
+              `[prts] 自动记账跳过：任务 ${task.id} 处于 '${task.phase}'，只有 active 相位的工具调用进账本`,
+            )
+          }
+        }
+      }
+    } catch (error) {
+      console.error(`[prts] ledger beginStep failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return next()
+  })
+
+  const toolLoopGuard = new ToolLoopGuard()
+  const detachToolLoopAudit = attachToolLoopAudit(toolLoopGuard, authority.auditLog)
+  const offToolResult = events?.on('tools/result', ((execution: unknown, result: unknown) => {
+    try {
+      const exec = execution as {
+        readonly callId: unknown
+        readonly name: unknown
+        readonly arguments: unknown
+        readonly agent?: { session?: { id?: string } }
+      }
+      try {
+        const loopSessionId = exec.agent?.session?.id ?? ''
+        if (typeof exec.name === 'string' && loopSessionId !== '') {
+          const verdict = toolLoopGuard.observe({
+            sessionId: loopSessionId, toolName: exec.name, args: exec.arguments,
+          })
+          if (verdict.kind === 'suspect') {
+            console.error(
+              `[prts] tool loop suspected: ${exec.name} 连续 ${verdict.count} 次相同参数`
+              + `（session ${loopSessionId}，指纹 ${verdict.fingerprint}）`,
+            )
+          }
+        }
+      } catch { /* 循环检测是观测，失败静默 */ }
+      try {
+        if (isSandboxDenial(result)) {
+          const deniedSessionId = exec.agent?.session?.id ?? ''
+          authority.auditLog.append(
+            { kind: 'model', sessionId: deniedSessionId },
+            {
+              kind: 'tool.denied',
+              sessionId: deniedSessionId,
+              tool: String(exec.name ?? ''),
+              reason: 'sandbox-mode:read-only',
+            },
+          )
+        }
+      } catch { /* 审计失败不阻断工具结果 */ }
+      const key = String(exec.callId)
+      const started = startedSteps.get(key)
+      if (started === undefined) return
+      startedSteps.delete(key)
+      const sessionId = exec.agent?.session?.id ?? ''
+      ledger.endStep({ kind: 'model' as const, sessionId }, started.taskId, started.stepNo, {
+        status: (result as { isError?: boolean }).isError === true ? 'failed' : 'succeeded',
+      })
+    } catch (error) {
+      console.error(`[prts] ledger endStep failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }) as never)
+
+  /** 会话 → 本回合累计（usd 由 usage chunk 累加；起点取 inbox/claimed）。 */
+  const turnUsage = new Map<string, { usd: number; startedAtMs: number }>()
+
+  const offCostUsage = events?.on('agent/assistant-stream', ((payload: unknown) => {
+    try {
+      const p = payload as {
+        frame?: {
+          type?: string
+          chunk?: {
+            type?: string
+            usage?: {
+              inputTokens?: number
+              outputTokens?: number
+              cacheReadTokens?: number
+              cacheWriteTokens?: number
+            }
+          }
+        }
+      }
+      const chunk = p.frame?.chunk
+      if (p.frame?.type !== 'chunk' || chunk?.type !== 'usage' || chunk.usage === undefined) return
+      const u = chunk.usage
+      const usage = {
+        inputTokens: u.inputTokens ?? 0,
+        outputTokens: u.outputTokens ?? 0,
+        ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
+        ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
+      }
+      const usd = priceOf(usage, costPrice)
+      cost?.record({ kind: 'model', ...usage, usd })
+      const sessionId = sessionOf(payload)
+      if (sessionId !== undefined) {
+        const acc = turnUsage.get(sessionId) ?? { usd: 0, startedAtMs: Date.now() }
+        acc.usd += usd
+        turnUsage.set(sessionId, acc)
+      }
+    } catch (error) {
+      console.error(`[prts] cost usage record failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }) as never)
+
+  const offTurnClaim = events?.on('agent/inbox/claimed', ((payload: unknown) => {
+    const sessionId = sessionOf(payload)
+    if (sessionId === undefined) return
+    turnUsage.set(sessionId, { usd: 0, startedAtMs: Date.now() })
+  }) as never)
+
+  const offUsageCharge = events?.on('agent/turn-stopping', ((payload: unknown) => {
+    try {
+      const sessionId = sessionOf(payload)
+      if (sessionId === undefined) return
+      const acc = turnUsage.get(sessionId)
+      turnUsage.delete(sessionId)
+      const task = ledger.taskForSession(sessionId)
+      if (task === undefined) return
+      ledger.chargeUsage(task.id, {
+        rounds: 1,
+        ms: acc === undefined ? 0 : Math.max(0, Date.now() - acc.startedAtMs),
+        costUsd: acc?.usd ?? 0,
+      })
+    } catch (error) {
+      console.error(`[prts] task usage charge failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }) as never)
+
+  return {
+    dispose() {
+      offToolExecute()
+      offToolResult?.()
+      detachToolLoopAudit()
+      offCostUsage?.()
+      offTurnClaim?.()
+      offUsageCharge?.()
+    },
+  }
+}
