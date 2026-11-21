@@ -91,3 +91,44 @@ export function isWithin(child: string, root: string): boolean {
   const rootWithSep = r.endsWith('\\') || r.endsWith('/') ? r : r + sep
   return c.startsWith(rootWithSep)
 }
+
+export interface WorkspacePathBounds {
+  /** 工作区根路径（相对路径也以此为解析基点）。 */
+  workspace: string
+  /** 受保护根路径集合（如 dataRoot / secrets 等，即使嵌在 workspace 内也一律拒绝）。 */
+  protectedRoots: readonly string[]
+  /** 参数名（用于空串报错提示），默认 `'path'`。 */
+  paramName?: string
+  /** 业务名词（用于越界报错提示，如 `'证据'`），默认与 `paramName` 相同。 */
+  label?: string
+}
+
+/**
+ * 自有工具的路径入参域收敛：「工作区包含 + protectedRoots 排除」双重硬判。
+ *
+ * 为什么不能依赖 K2a guard：`classify` 对非 read/write/edit 工具走 default 返回
+ * `tool:<name>`，而 start.ts 的 guard 只拦 `fs.*` / `net:` 前缀。任何带路径参数的
+ * `prts_*` 工具都必须调用本函数自建输入域校验。
+ *
+ * 返回规范化后的绝对路径（保留调用方视角，而非 realpath 展开后的物理路径）；
+ * 但边界判定一律基于 `realpathBestEffort`，防符号链接 / junction 逃逸。
+ */
+export function resolveWorkspacePath(raw: unknown, bounds: WorkspacePathBounds): string {
+  const paramName = bounds.paramName ?? 'path'
+  const label = bounds.label ?? paramName
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new Error(`prts: ${paramName} 必须是非空字符串`)
+  }
+  const abs = isAbsolute(raw) ? normalizePath(raw) : normalizePath(resolve(bounds.workspace, raw))
+  const root = realpathBestEffort(bounds.workspace)
+  const real = realpathBestEffort(abs)
+  if (!isWithin(real, root)) {
+    throw new Error(`prts: ${label}必须位于工作区内：${abs}`)
+  }
+  for (const p of bounds.protectedRoots) {
+    if (isWithin(real, realpathBestEffort(p))) {
+      throw new Error(`prts: ${label}不能来自受保护目录：${abs}`)
+    }
+  }
+  return abs
+}

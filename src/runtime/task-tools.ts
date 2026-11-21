@@ -28,8 +28,7 @@
  *    不用 `authority.guard(cap.fsRead)`：guard 承载带状态的授权语义（grant / once），
  *    拿它做输入域校验会因一次工作区外批准永久扩大读取半径。
  */
-import { isAbsolute, resolve } from 'node:path'
-import { isWithin, normalizePath, realpathBestEffort } from '../authority/index.ts'
+import { resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { Actor, Ledger, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
 
@@ -372,28 +371,18 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
   }
 
   /**
-   * 证据路径域：工作区包含 + protectedRoots 排除。
+   * 证据路径域：工作区包含 + protectedRoots 排除（统一走 authority/paths.ts 的 resolveWorkspacePath）。
    *
    * 返回交给账本的路径是**规范化后的绝对路径**（不是 realpath 结果）：账本会把
    * artifactPath 原样记进事件，保留调用方视角的路径更便于人读。
    */
-  const evidencePath = (raw: unknown): string => {
-    if (typeof raw !== 'string' || raw.trim() === '') {
-      throw new Error('prts: artifactPath 必须是非空字符串')
-    }
-    const abs = isAbsolute(raw) ? normalizePath(raw) : normalizePath(resolve(deps.workspace, raw))
-    const root = realpathBestEffort(deps.workspace)
-    const real = realpathBestEffort(abs)
-    if (!isWithin(real, root)) {
-      throw new Error(`prts: 证据必须位于工作区内：${abs}`)
-    }
-    for (const p of deps.authority.protectedRootPaths()) {
-      if (isWithin(real, p)) {
-        throw new Error(`prts: 证据不能来自受保护目录：${abs}`)
-      }
-    }
-    return abs
-  }
+  const evidencePath = (raw: unknown): string =>
+    resolveWorkspacePath(raw, {
+      workspace: deps.workspace,
+      protectedRoots: deps.authority.protectedRootPaths(),
+      paramName: 'artifactPath',
+      label: '证据',
+    })
 
   /** 写类工具的统一外壳：取会话 → 解析任务 → 重读 revision → 交业务方法。 */
   const writeTool = (
@@ -487,8 +476,8 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
     name: 'prts_task_list',
     description:
       '列出本会话可见的任务（当前绑定任务与刚提交的草案），每条带步骤进度（stepCount / lastStepNo / '
-      + 'lastStepStatus）与接手信息（resumeNext / openCount）。先用它判断哪个任务有进展，再对需要的任务调 '
-      + 'prts_task_get 取完整现场。stepCount 为 0 表示该任务尚未开始。',
+      + 'lastStepStatus）与接手信息（resumeNext / openCount）。若本会话已绑定任务（如博士已执行 /task 或 /task-bind），'
+      + '可直接调无参 prts_task_get 取完整现场；未确认哪些任务可见时再用本工具。stepCount 为 0 表示该任务尚未开始。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: outSchema({
       tasks: {
@@ -541,7 +530,8 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
   writeTool(
     'prts_task_get',
     '读取本会话某个任务的完整执行现场：步骤列表与各自状态、已登记证据、接手信息'
-    + '（下一步 / 未关闭待办 / 最后完成步骤）、阻塞原因、用量与预算。省略 taskId 时取当前绑定任务。'
+    + '（下一步 / 未关闭待办 / 最后完成步骤）、阻塞原因、用量与预算。'
+    + '省略 taskId 时直接取当前绑定任务（本会话已绑定任务时首选直接无参调用本工具，无需先调 prts_task_list）。'
     + 'stepCount 为 0 表示这个任务尚未开始——直接据此判断，不要另写脚本去读数据库或翻文件找进度。',
     { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
     {

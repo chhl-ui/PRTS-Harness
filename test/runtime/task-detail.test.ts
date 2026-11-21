@@ -216,3 +216,14 @@ test('TD8: 工具描述明确告知「stepCount=0 即未开始」，且不再暗
     assert.match(desc, /尚未开始|还没开始/, '描述必须给出「怎么判断任务没开始」的正面指引')
   } finally { c.cleanup() }
 })
+
+test('TD9: 工具描述明确引导「已绑定本会话时直接无参调 prts_task_get，无需先调 prts_task_list」', async () => {
+  const c = openTmp()
+  try {
+    const { tools } = harness(c.ledger, c.dir)
+    const getDesc = tools.defs.get('prts_task_get')?.description ?? ''
+    const listDesc = tools.defs.get('prts_task_list')?.description ?? ''
+    assert.match(getDesc, /无需先调.*prts_task_list/, 'prts_task_get 应引导已绑定会话直接无参调用')
+    assert.match(listDesc, /直接调.*prts_task_get/, 'prts_task_list 应说明已绑定任务时可直接 get')
+  } finally { c.cleanup() }
+})

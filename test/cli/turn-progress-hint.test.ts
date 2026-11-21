@@ -190,3 +190,24 @@ test('H4 提示不影响返回的 text / settled / turns，且不进 replies', {
   assert.equal(r.ended[0]?.settled, true, '回合照常收敛')
   assert.ok(!r.replies.some((t) => t.includes(HINT_PREFIX)), '提示不得进入模型文本')
 })
+
+test('H5 短超时按比例联动：未配 PRTS_TURN_PROGRESS_MS 时取 min(20s, timeout/2)，短超时也能在收敛前给出提示', { timeout: 60000 }, async () => {
+  const prevProgress = process.env.PRTS_TURN_PROGRESS_MS
+  const prevTimeout = process.env.PRTS_TURN_TIMEOUT_MS
+  try {
+    delete process.env.PRTS_TURN_PROGRESS_MS
+    process.env.PRTS_TURN_TIMEOUT_MS = '12000'
+    assert.equal(resolveProgressHintMs(), 6_000, '12s 超时下未显式配 progress 时应联动为 6s（早于 ~15s provider 失败）')
+    process.env.PRTS_TURN_TIMEOUT_MS = '120000'
+    assert.equal(resolveProgressHintMs(), 20_000, '120s 默认超时下仍封顶 20s')
+  } finally {
+    if (prevProgress === undefined) delete process.env.PRTS_TURN_PROGRESS_MS
+    else process.env.PRTS_TURN_PROGRESS_MS = prevProgress
+    if (prevTimeout === undefined) delete process.env.PRTS_TURN_TIMEOUT_MS
+    else process.env.PRTS_TURN_TIMEOUT_MS = prevTimeout
+  }
+
+  // 端到端：只配 timeoutMs=800、不配 progressMs（联动为 400ms），回合超时前应触发 1 次提示
+  const r = await runOneTurn({}, { timeoutMs: '800' })
+  assert.equal(hints(r.printed).length, 1, `短超时未配 progressMs 时也应在超时前给出一次提示：${JSON.stringify(r.printed)}`)
+})
