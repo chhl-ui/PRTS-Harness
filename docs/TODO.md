@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；session P/Q：压缩余量改为窗口比例、接本地 Strata 的装配窗口 clamp 与嵌入默认 CPU；§C 余项继续挂账）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；session P/Q：压缩余量改为窗口比例、接本地 Strata 的装配窗口 clamp 与嵌入默认 CPU；本次核对：全库口径向量实测证据回归 §C、全量基线 1317；§C 余项继续挂账）
 
 ## 0. 初版范围变更
 
@@ -107,6 +107,20 @@
 - [x] **摘要回表（2026-11-14，C 第一步）**：修掉「摘要路对 any@8 贡献恒为 0」的断桥。此前 `search` 命中摘要只产出 `kind:'summary'`，而门禁脚本只统计 `kind === 'turn'`（`scripts/eval-longmemeval-retrieval.mjs` 的 `.filter(h => h.kind === 'turn')`）——生成再多摘要也测不出来，设计稿 §流式窗口 写的「命中摘要回表取原文」从未实现。改法：摘要 SQL 多取 `s.source_turn_ids`，解析后按 id 批量查 `mem_turns` 展开成 `kind:'turn'` 候选，`rank(..., 'summary-expand', 0.5)`（新增 `RecallPath` 值；权重显著低于直接命中——摘要有损，是指路牌不是证据，参照 spread 的 31pp 教训）。坏 JSON 当「没有来源」，不炸检索。**验证**：`test/memory/summary-expand.test.ts` SS1—SS3（先红：SS1「命中摘要后 turn 为空」；后绿 3/3，SS2 钉住 `summaryQuota=0` 时零影响），memory 全套 243 pass、`tsc` exit 0，**479 题 G1 逐位不变**（45.1 / 27.1 / 57.8 / 36.5 / MRR 0.2806，p95 876ms，479 题 202.6s）。**未验证**：`SUMMARY_EXPAND_WEIGHT=0.5` 只是初值——基准库 `mem_summaries=0`，回表在门禁上无数据可跑，权重效果必须等第二步生成摘要后才能量。**下一步**：给基准库副本（复制 2.5s，见 K2）小样本生成摘要（`summarizeSession` 需模型调用），再跑同一批题看 any@8 是否上抬。
 - [ ] **C 第二步：摘要腿负结果（2026-11-14）**：8 题 multi-session + 379 条真摘要（deepseek-chat，850k 输入 token，70s）实测——any@8 25.0%→25.0%、any@32 37.5%→37.5%（**都没动**），all@32 0→12.5%、MRR 0.0634→0.0989（有改善）。逐题拆开是「改善 1/8、变差 1/8、新进 top-8 的 0 题」，且 5/8 题的 gold 在 top-32 内**完全没有**、摘要也没捞进来。判读：摘要命中要求**字面重叠**，它换的是措辞不是表示——**别再调 `SUMMARY_EXPAND_WEIGHT`**。详细数据与逐题表见 `docs/design-unbounded-context-2026-11-14.md` §11.7。**下一步应切向量**（P2 第三项），不再在文本表示上加码。探针脚本 `scripts/build-summaries-probe.mjs` 保留可复跑（`N=` / `TYPE=` / `DB=` 控制，只在副本上写）。
 - [x] **向量腿确认有效（2026-11-14，20 题扩样推翻 8 题结论）**：见 `docs/design-unbounded-context-2026-11-14.md` §11.9——multi-session 前 20 题、9,696 条 turn 向量（bge-m3 100% GPU、22.7 分钟），**any@8 10.0%→30.0%（+4 题）、any@32 25.0%→35.0%（+2 题，向量确实捞到了字面捞不到的）、MRR 0.0322→0.2443（×7.6）、变差 0/20**。8 题时那句「只重排不召回」是小样本错觉。**这是 P1 之后唯一被实测证明有效的候选生成改动**（四种排序权重、摘要、扩散全部无效或负）。以下为首轮 8 题数据，保留作对照：同批 8 题 multi-session、3,926 条 turn 向量（bge-m3 1024 维、CPU 139ms/条、536s、`scripts/build-turn-vectors-probe.mjs` 只写副本）实测——**any@8 25.0%→37.5%、all@8 0→12.5%、MRR 0.0634→0.3125（×4.9）**，对比摘要腿（any@8 不动、MRR→0.0989）是数量级差距。但逐题显示改善全在「字面已命中」的 3 题（4→1、11→1、6→2），**没有一条命中路径是纯 `semantic`**，any@32 不动；5/8 题的 gold 字面与语义都不命中，把 `semanticMinSim` 降到 0 结果一字不差——**不是阈值问题，是语义近邻本身不在前列**。详见 `docs/design-unbounded-context-2026-11-14.md` §11.8。**下一步的岔路**：①全量建向量（246,607 条，CPU 约 9.5 小时；GPU 未测、本机有 0x116 史）先把口径从「8 题 haystack」抬到全库，②或承认召回瓶颈在表示之外（跨 turn 推理），转事实级抽取 + 图谱。**别再调排序权重与摘要**，这两条已被实测排除。
+- [x] **全库口径的向量答案早就有了（2026-11-14 核对；实测 2026-11-03）——20 题的 +20pp 不能外推**：
+  `docs/memory-recall-criteria-retest-2026-11-03.md` §七已在**全量 24.6 万条 turn 向量**上做了产品口径实测：
+  `MemVectorIndex` 预热后（247,428 条全量）**80/236 = 33.9%**，未预热（cap 50k）30.5%，
+  配对只冷 8 / 只热 16，**McNemar p = 0.1516（不显著）**。分型 user 42.2→46.9、multi 27.2→31.2、
+  preference 3.3→3.3、temporal 58.8→58.8。探针态手工融合的 36.9%（p=0.0357）与产品态**不可直接比**
+  （前者按 turn 相对名次 + bm25 候选池 64，后者按绝对名次 + `limit×3`，见该文「与 36.9% 的差额是口径差异」）。
+  参数不是瓶颈：`minSim` 0.25→0、`topK` 15→64 四组 **p=1.0000**。
+  **即全库口径的真实幅度是 +3.4pp 且不显著**，与 §11.9 小库 20 题的 +20pp 差一个量级——
+  小库把竞争者从 24.6 万缩到 9,696（1/25），属低基数放大，样本翻倍只推翻「只重排不召回」，
+  推翻不了「小库增益不可外推」。
+  **本轮实测建向量成本**（`.rivet\scratch\embed-throughput-probe.mjs`，320 条真实 turn、平均 853 字）：
+  CPU **116 ms/条** → 全量约 **7.9 小时**；GPU（num_gpu=99）**104 ms/条** → **7.1 小时**，只快 10%
+  （瓶颈不在算力）。所以「全量建向量」是 8 小时换 +3.4pp（当前 479 题基线口径未测，但同形态实验的幅度已有参考）。
+  **别再把它当「下一步必做」**；真要抬 any@8，改表示（事实级抽取 + 图谱）或改题库粒度，不是把 24.6 万条重新嵌一遍。
 - [ ] **六次 0x116 归因综合分析（2026-11-14）**：见 `docs/strata-crash-rootcause-2026-11-14.md`。要点：每次 0x116 前有 LiveKernelEvent 117（VIDEO_TDR_TIMEOUT_DETECTED）+ WATCHDOG dump；本机 2026-08-21 起至少 49 个 WATCHDOG dump（多为 P1=141 VIDEO_ENGINE_TIMEOUT_DETECTED），2026-08-25 还有一次 0x119；kill 引擎不能阻止 TDR；资源未见底。**下一步唯一能分开「驱动/内核挂死」与「显存不足」的证据是提权读 `C:\WINDOWS\LiveKernelReports\WATCHDOG\*.dmp` 的栈（WinDbg `!analyze -v`）**；其余候选（功耗上限、驱动回退、换机）按文档 §五 排序；ToDesk 虚拟显示适配器已于 2026-11-14 20:12 随 ToDesk 5.2.3.0 全量卸载而移除（H4 的环境变量已消除，待观察 141/117 是否再现）。**dump 已提权复制并用 cdb 分析（2026-11-14 20:2x）**：117 栈 `dxgmms2!VidSchiCheckHwProgress`→`VidSchiReportHwHang`→`dxgkrnl!TdrIsRecoveryRequired`，负责模块 nvlddmkm；116 栈 `dxgkrnl!TdrBugcheckOnTimeout` ← `ADAPTER_RENDER::Reset` ← nvlddmkm+0x1992de0——GPU 复位失败，不是单纯超时。NVIDIA 无公开符号，驱动内函数未解析；dxgkrnl 符号已下载（WinHTTP 代理），但 `_TDR_RECOVERY_CONTEXT` 是私有类型、且 dump 里该地址内存不可读，引擎类型/进程拿不到——**dump/符号线到此为止**。
 - [ ] **「关压缩 vs 固定填充」不作第一臂（已复核日志）**：崩点那次是带缓存前缀的增量预填（135,078 起、读 16,384 后停），同形态 156.8k 请求两次 9s 成功；整段冷预填 126k–217k 多次成功（31–58s）。压缩关掉后 262144 窗下同形态到第 8 轮左右就撞满，跑不到崩点。要动变量，先用修好的看门狗把崩点前后 30s 采到。
 
@@ -144,6 +158,10 @@
   dispose 之后残余失败不再打日志（预期行为，不是故障）。回归 `test/runtime/memory-scheduler.test.ts` **SCH9**
   （先红后绿：dispose 不得提前返回、关库后不得再报 run failed）。真机对照：`verify:skill` / `verify:emotion`
   修前各打两行噪声、修后 0 行；全量 **1294 pass / 0 fail**、`tsc` 0。
+- [x] **全量基线 1317（2026-11-14 晚本轮实测）**：`node --test --test-concurrency=4 "test/**/*.test.ts"`
+  → **1317 tests / 1317 pass / 0 fail / 156.9s**，`tsc -p .` exit=0。18:00 那次 1294 之后又进了 8 个提交
+  （persona 热切换、情绪峰值采样、摘要回表、P1a 时间线索、P1b 多样性、向量腿两轮 docs），
+  本轮一次跑完确认无回归。**此前 TODO 记的 1294 已滞后 23 个测试**，引用时用这个数。
 
 - [x] **接本地 Strata：装配窗口与后端上限不一致、嵌入默认抢显卡（2026-11-14 排查后修）**：
   现场证据与「已核实 / 推算 / 未知」全文见 `docs/strata-local-integration-2026-11-14.md`。两条改动：
