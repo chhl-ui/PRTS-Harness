@@ -107,6 +107,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/step-end <taskId> <stepNo> <succeeded\|failed>` | 结束一个已 started 的步骤（与 `/step-retry` 配套收口） |
 | `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次。视图里含「惦记候选 N 条（阈值 / 有效事实数 / 最高重要性）」——**候选 0 有两种原因**（没事可惦记 / 阈值够不着），这行把两个数摆出来 |
 | `/dispatch <任务>` | 分派给 worker，只回摘要。**前置**：启动组合里必须注入 dispatch 与 authority，否则报「未配置分派器」不可用 |
+| `/abort` | 中止当前正在执行的模型回合（远端所有者通道亦支持 `{type:'abort'}` 旁路请求，待决审批按拒绝结算；与取消账本任务的 `/cancel` 区分） |
 | `/exit` · `/quit` | 退出 |
 
 ## 目录
@@ -164,7 +165,7 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 ## 状态
 
 - **测试**：`npm test` 本机实测 **1317 passed / 0 failed**（2026-11-14 晚，236 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。`package.json` 的 `npm test` 已默认带上 `--test-concurrency=4`（防止 16 核默认并发争用 runtime/pwsh 偶发挂起；单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
-- **实现 vs 验收**：初版 17 项全部有实现；验收全过 8 项、机制级 1 项（V1-05）、部分 2 项、未验 6 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
+- **实现 vs 验收**：初版 17 项全部有实现；验收全过 9 项（含 V1-08 上下文）、机制级 1 项（V1-05）、部分 2 项、未验 5 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
 
@@ -184,5 +185,5 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 | 改代码前先认规则 | `AGENTS.md`——工具层接线事实、沙箱、所有者通道、K6 组合、外部参考与选型规则 |
 | 实现到验收的差距 | `docs\TODO.md`（§A 对照表）、`docs\PENDING-2026-11-05.md` |
 | 产品目标与第一版范围 | `docs\reference\` 两份原文 |
-| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261114-session-p.md`） |
+| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261121-session-q.md`） |
 | 设计与专项调查 | `docs\` 下的 `design-*` / `memory-*` / `v1-*` |
