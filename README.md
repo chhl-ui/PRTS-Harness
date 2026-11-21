@@ -95,7 +95,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/memory <检索词>` | 检索长期记忆 |
 | `/forget <id,...> [--yes]` · `/forget-session <sessionId,...> [--yes]` · `/correct <factId> <新内容>` | 记忆删除与纠正 |
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
-| `/persona [预设名]` | 人格预设；切换后需重启 `prts chat`（人格在启动时装配） |
+| `/persona [预设名]` | 人格预设；切换后**下一回合**生效（无需重启，`src\runtime\persona-section.ts` 每回合动态装配） |
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
 | `/model <预设名>` | 模型后端；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
@@ -163,7 +163,7 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`npm test` 本机实测 **1294 passed / 0 failed**（2026-11-14 18:10，229 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。**注意**：默认并发（按逻辑核数）下全量套件偶发挂起（两次分别卡在 `workspace-acl` 与 `spill/live-wiring` 的 live 测试，单独跑都通过），改用 `node --test --test-concurrency=4 "test/**/*.test.ts"` 可在 134s 内稳定跑完（单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
+- **测试**：`npm test` 本机实测 **1317 passed / 0 failed**（2026-11-14 晚，236 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。`package.json` 的 `npm test` 已默认带上 `--test-concurrency=4`（防止 16 核默认并发争用 runtime/pwsh 偶发挂起；单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 8 项、机制级 1 项（V1-05）、部分 2 项、未验 6 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
@@ -184,5 +184,5 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 | 改代码前先认规则 | `AGENTS.md`——工具层接线事实、沙箱、所有者通道、K6 组合、外部参考与选型规则 |
 | 实现到验收的差距 | `docs\TODO.md`（§A 对照表）、`docs\PENDING-2026-11-05.md` |
 | 产品目标与第一版范围 | `docs\reference\` 两份原文 |
-| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261114-session-n.md`） |
+| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261114-session-p.md`） |
 | 设计与专项调查 | `docs\` 下的 `design-*` / `memory-*` / `v1-*` |

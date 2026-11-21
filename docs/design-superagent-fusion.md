@@ -103,7 +103,7 @@ PRTS 有现成的挂载点：`tools/result` 是已验的 emit 事件（`start.ts
    父任务」的新绑定，要动 `ledger` 且不能破坏「模型永不绑定」不变量——不推荐。
 3. **记忆污染的正确形状是「派生轮次不进生产召回」，不是「子会话的 turn 读不到」**（议事会修正，方向已核）。
    PRTS 的记忆本就是跨会话共享的所有者长期记忆，按 session 一刀切会把跨会话召回这个主功能打穿。
-   `mem_sessions` 已有 `session_id / scope / origin / body / turn_count`（`schema.ts:152-157`），
+   `mem_sessions` 已有 `session_id / scope / origin / body / turn_count`（`src/memory/schema.ts:152-157`），
    先核 `scope` 能否直接承载「派生轮次」语义再谈新维度；`origin` 的 CHECK 是 `'live' | 'benchmark'`，
    语义是数据来源，**不得**挪用来标 subagent。
 

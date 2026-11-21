@@ -35,7 +35,7 @@ import type { ReminderStore } from '../reminders/types.ts'
 type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
 
 /** 默认「停太久」阈值：2 小时。一个白天的阻塞通常还想再看一眼，跨夜就不该等。 */
-export const DEFAULT_STALE_AFTER_MS = 2 * 3_600_000
+const DEFAULT_STALE_AFTER_MS = 2 * 3_600_000
 
 export interface TaskReminderDeps {
   /** 任务账本（只用 `list()`；测试传 `{ list: () => tasks }` 就够）。 */

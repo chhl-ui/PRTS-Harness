@@ -12,7 +12,7 @@
 
 | ID | 归属 | 格式与约束 |
 |---|---|---|
-| `taskId` | K1 | 品牌类型 `string & {__brand:'TaskId'}`（`types.ts:3`） |
+| `taskId` | K1 | 品牌类型 `string & {__brand:'TaskId'}`（`src/ledger/types.ts:3`） |
 | `sessionId` | **prts 调用方生成，DSH 只透传** | 必须随机源（randomUUID / ULID）；**禁止时间戳** |
 | `callId` | DSH 工具调用 | **全局唯一**（见下） |
 | `memoryId` | 记忆层（未实现） | 品牌类型，命名空间独立 |

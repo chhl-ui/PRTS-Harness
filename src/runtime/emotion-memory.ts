@@ -25,7 +25,7 @@ export const CONCERN_COMPONENT = 'failure-mention'
 /** 同一条事实的想起冷却，与主动回忆冷却同值（待验证假设）。 */
 export const RECALL_COOLDOWN_MS = 7 * 86_400_000
 /** 「反复」的门槛：收尾连续失败次数（Tianshu consecutiveFailures≥2 先例）。 */
-export const FAILURE_STREAK_MIN = 2
+const FAILURE_STREAK_MIN = 2
 
 /**
  * 收尾连续失败数：最后一条 success 之后的 failure 数。

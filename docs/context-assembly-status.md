@@ -13,9 +13,9 @@
 | # | §5.3 要求 | 现状 | 判定 |
 |---|---|---|---|
 | ① | **宿主装配为主，模型自管为辅**。每轮由宿主按规则确定性装配；模型深挖时调主动回忆工具；不采用完全由模型换页 | 宿主注入在：`src/runtime/memory-inject.ts`（每轮检索 5 条 + 精排 + 更正钉住 + 向量路）；主动回忆工具在：`prts_memory_recall`（`src/runtime/memory-tools.ts`）。**但没有「装配器」**：没有代码按规则决定这一轮装哪些材料 | ⚠️ 半 |
-| ② | **装配顺序按稳定程度排列**：人格、主题目录等稳定内容在前，对话与检索结果在后，以提高提示缓存命中率 | 现状相反：检索结果被塞进 `role:'user'` 的消息流（`memory-inject.ts:21`）。**但 DSH 原生有正确形状**：动态上下文追加在消息末尾（`dsh-agent-loop/lib/index.js:913-918`），只是被 `config/prts.yml:103` 关着；「打开后生效」未验，见第五节 | ❌ 缺，机制已定位、生效未验证 |
-| ③ | **预算** = min(配置上限, 模型窗口 − 输出预留 − 安全余量)；未知窗口不按无限处理 | 只有条数上限 `limit: 5`（`memory-inject.ts:127`）。窗口：`config/prts.yml:20` `defaultContextWindow: 1000000`（可由 `DSH_CONTEXT_WINDOW` 覆盖）。没有 token 预算层 | ❌ 缺 |
-| ④ | **压缩**：先移低相关材料与可回读原文，再压旧对话；保留指向原文的引用，不反复摘要 | `compaction-basic`（`config/prts.yml:52-53`）与 `compaction-image-offload`（`:55-56`）已加载，均无 config（走默认阈值）。「保留引用、不反复摘要」是否符合未验 | ✅ 借用，语义待验 |
+| ② | **装配顺序按稳定程度排列**：人格、主题目录等稳定内容在前，对话与检索结果在后，以提高提示缓存命中率 | 现状相反：检索结果被塞进 `role:'user'` 的消息流（`src/runtime/memory-inject.ts:21`）。**但 DSH 原生有正确形状**：动态上下文追加在消息末尾（`dsh-agent-loop/lib/index.js:913-918`），只是被 `config/prts.yml:141` 关着；「打开后生效」未验，见第五节 | ❌ 缺，机制已定位、生效未验证 |
+| ③ | **预算** = min(配置上限, 模型窗口 − 输出预留 − 安全余量)；未知窗口不按无限处理 | 只有条数上限 `limit: 5`（`src/runtime/memory-inject.ts:127`）。窗口：`config/prts.yml:20` `defaultContextWindow: 1000000`（可由 `DSH_CONTEXT_WINDOW` 覆盖）。没有 token 预算层 | ❌ 缺 |
+| ④ | **压缩**：先移低相关材料与可回读原文，再压旧对话；保留指向原文的引用，不反复摘要 | `compaction-basic`（`config/prts.yml:63-72`）与 `compaction-image-offload`（`config/prts.yml:74-75`）已加载（`headroomTokens` 按窗口 1/16 动态计算）。「保留引用、不反复摘要」是否符合未验 | ✅ 借用，语义待验 |
 | ⑤ | **工具结果卸载**：大结果存对象存储，工作区只放引用、摘要与关键片段，需要时分页读取 | `src/spill/`（encode / policy / retention / store / types / wiring），`start.ts:25` 引入 `attachSpill` / `resolveSpillRoot`，`:166-176` 有容器授权接线的注释。设计见 `docs/design-tool-output-spill.md` | ✅ 完成 |
 | ⑥ | **子任务上下文**：长任务子步骤在干净上下文执行，只交回结论与产物引用 | 无。机制层已实测可用（`test/acceptance/subagent-session.test.ts`），工具层没有。见 `docs/design-superagent-fusion.md` W2 | ❌ 缺 |
 | ⑦ | **跨会话连续**：新会话从任务账本、意图库、近期情景记忆与关系记忆重建「上次聊到哪里」，不整体塞上一段聊天 | `src/runtime/session-recall.ts`（`attachSessionRecall`），接在 `start.ts` 的 pre-step 链末位。三源：未结任务（draft/active/paused/blocked/verifying，按 `updatedAt` 倒序，下一步取 `resume.next`，为空退回末条 step 名）、待触发意图（`listIntents({status:'pending'})`）、近期情景（新增 `store.recentTurns`，跨会话按发生时刻倒序，排除当前会话）。每会话只开一次场；三段各自 try/catch，全空则不注入。**关系记忆未做**——它属 V1-05（`docs/design-memory-v1.md:58` 已定「不做」），只留接口位 | ✅ 三源已完成，第四源待 V1-05 |
@@ -114,7 +114,7 @@ S1 与 S2 不依赖任何未决设计，可以先做。S3 是②的前置——*
 | 层 | 证据 | 强度 |
 |---|---|---|
 | DSH 把动态上下文追加在消息**末尾** | `dsh-agent-loop/lib/index.js:913-918`：`messages: context === void 0 ? claimed : [...claimed, context]` | 代码行确认 |
-| 该能力当前被关闭 | `config/prts.yml:103` `includeRuntimeContext: false` | 配置确认 |
+| 该能力当前被关闭 | `config/prts.yml:141` `includeRuntimeContext: false` | 配置确认 |
 | 非 `required:true` 的 context 会被过滤 | `dsh-system-prompt/lib/index.js:391` 的 `runtimeContextSuppressed`；探针加 `required:true` 后 `A_registered: true` | 探针实测 |
 | 记忆注入不会吞掉它 | `memory-inject.ts:232` 返回 `{...decision, messages: [...decision.messages, injected]}` | 代码行确认 |
 | **打开开关后模型是否真的看到** | 探针在 `agent/pre-step` 的 messages 里**未观察到** marker（`markerIndex: -1`，两轮均如此） | **未验证** |

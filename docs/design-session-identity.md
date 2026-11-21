@@ -35,8 +35,8 @@ Wave 2 的「子会话授权收窄」连续 30+ 次被议事会否决，每次�
 新增两个审计事件，**必须先落类型联合与校验分支**（`validateEvent` 是逐 kind 的 switch，default 直接 raise，漏接则写入即拒）：
 
 - `AuditEvent` 联合加 `session.registered` / `session.released`（`src/audit/types.ts:31-33`）。
-- **事件字段名是 `sessionKind`，不是 `kind`**：外层 `kind` 已被事件判别占用，`session.registered` 只能写 `{ sessionId, sessionKind, roots, parentSession? }`（`types.ts:32`）。类型是 `SessionKind = 'primary' | 'subagent'`。
-- **但注册 API 的入参仍是 `kind`**：`RegisterSessionInput` 是 `{ sessionId, kind, roots, parentSession? }`（`types.ts:48-52`），由 `registerSession` 在写事件时映射为 `sessionKind`（`audit.ts:331`）。两者不可混写——事件字段是判别冲突后的形状，入参字段是公开 API 的形状。
+- **事件字段名是 `sessionKind`，不是 `kind`**：外层 `kind` 已被事件判别占用，`session.registered` 只能写 `{ sessionId, sessionKind, roots, parentSession? }`（`src/audit/types.ts:32`）。类型是 `SessionKind = 'primary' | 'subagent'`。
+- **但注册 API 的入参仍是 `kind`**：`RegisterSessionInput` 是 `{ sessionId, kind, roots, parentSession? }`（`src/audit/types.ts:48-52`），由 `registerSession` 在写事件时映射为 `sessionKind`（`src/audit/audit.ts:331`）。两者不可混写——事件字段是判别冲突后的形状，入参字段是公开 API 的形状。
 - `validateEvent` 分支：`sessionId` 非空；`sessionKind ∈ {primary, subagent}`；`roots` 为 `string[]`（可为空数组）；`parentSession` 若给则非空串；`session.released` 只校验 `sessionId`（`audit.ts:182-188`）。
 
 投影表（只能由 `applyAuditEvent` 在同事务更新）：

@@ -17,17 +17,17 @@
 逐条核过——**每一个都在自己的定义文件里有实际调用**，只是外部无人引用。所以处置是
 「去掉 `export` 关键字」，不是「删函数」。
 
-| 符号 | 类型 | 定义 | 本文件内使用处 |
-|---|---|---|---|
-| `FAILURE_STREAK_MIN` | const | `src\runtime\emotion-memory.ts:28` | `:61`、`:208` |
-| `toAgentErrorEntry` | function | `src\runtime\error-report.ts:93` | `:122` |
-| `formatAgentError` | function | `src\runtime\error-report.ts:109` | `:123` |
-| `DEFAULT_PROFILE_ID` | const | `src\runtime\model-profile.ts:58` | `:76`、`:88` |
-| `DEFAULT_STALE_AFTER_MS` | const | `src\runtime\task-reminder.ts:38` | `:117`、`:121` |
-| `LEDGER_TOOL_NAMES` | const | `src\runtime\task-tools.ts:55` | `:82`、`:87` |
-| `readResults` | function | `src\runtime\web-tools.ts:50` | `:188` |
-| `assertHttpUrl` | function | `src\runtime\web-tools.ts:79` | `:227` |
-| `isSessionIdSafe` | function | `src\memory\session-purge.ts:62` | `:68` |
+| 符号 | 类型 | 定义 | 本文件内使用处 | 处置（2026-11-21） |
+|---|---|---|---|---|
+| `FAILURE_STREAK_MIN` | const | `src\runtime\emotion-memory.ts:28` | `:61`、`:208` | 已去 `export` |
+| `toAgentErrorEntry` | function | `src\runtime\error-report.ts:93` | `:122` | 已去 `export` |
+| `formatAgentError` | function | `src\runtime\error-report.ts:109` | `:123` | 已去 `export` |
+| `DEFAULT_PROFILE_ID` | const | `src\runtime\model-profile.ts:60` | `:78`、`:90` | 已去 `export` |
+| `DEFAULT_STALE_AFTER_MS` | const | `src\runtime\task-reminder.ts:38` | `:117`、`:121` | 已去 `export` |
+| `LEDGER_TOOL_NAMES` | const | `src\runtime\task-tools.ts:55` | `:101` | **保留**（`test/runtime/task-step-retry.test.ts:21` 有消费） |
+| `readResults` | function | `src\runtime\web-tools.ts:50` | `:188` | 已去 `export` |
+| `assertHttpUrl` | function | `src\runtime\web-tools.ts:79` | `:227` | 已去 `export` |
+| `isSessionIdSafe` | function | `src\memory\session-purge.ts:62` | `:68` | 已去 `export` |
 
 处置判断（逐条）：
 

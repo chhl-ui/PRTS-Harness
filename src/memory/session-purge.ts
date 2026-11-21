@@ -59,7 +59,7 @@ export interface SessionProbe {
 
 /** 会话 id 只允许目录名安全字符——拒绝分隔符与 '..'，否则 join 会落到会话树外，
  * 而下游接的是整目录删除。 */
-export function isSessionIdSafe(sessionId: string): boolean {
+function isSessionIdSafe(sessionId: string): boolean {
   return /^[A-Za-z0-9._-]+$/.test(sessionId) && sessionId !== '.' && sessionId !== '..'
 }
 

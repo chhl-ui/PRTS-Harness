@@ -47,7 +47,7 @@ export interface WebResult {
 }
 
 /** 从三种可能的响应形状里抠出结果数组。坏形状一律返回空数组，由调用方报「没结果」。 */
-export function readResults(payload: unknown): WebResult[] {
+function readResults(payload: unknown): WebResult[] {
   const pick = (v: unknown): WebResult[] => {
     if (!Array.isArray(v)) return []
     return v.flatMap((item) => {
@@ -76,7 +76,7 @@ export function readResults(payload: unknown): WebResult[] {
 }
 
 /** 只放行 http/https；file: / javascript: / ftp: 一律拒。 */
-export function assertHttpUrl(raw: string): string {
+function assertHttpUrl(raw: string): string {
   let u: URL
   try {
     u = new URL(raw)

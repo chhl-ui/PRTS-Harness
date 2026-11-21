@@ -57,7 +57,7 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
   },
 ]
 
-export const DEFAULT_PROFILE_ID: ModelProfileId = 'deepseek'
+const DEFAULT_PROFILE_ID: ModelProfileId = 'deepseek'
 
 /** 文件名（写在数据根下，与 `terminal.endpoint` 同级）。 */
 export const MODEL_PROFILE_FILE = 'model-profile.json'

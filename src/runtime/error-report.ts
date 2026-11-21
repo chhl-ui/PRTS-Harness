@@ -90,7 +90,7 @@ function errorChain(error: unknown): string[] {
 }
 
 /** 把 agent/error payload 归一化成可断言的结构。 */
-export function toAgentErrorEntry(payload: { turn?: unknown; step?: unknown; error?: unknown }): AgentErrorEntry {
+function toAgentErrorEntry(payload: { turn?: unknown; step?: unknown; error?: unknown }): AgentErrorEntry {
   const turn = typeof payload.turn === 'number' ? payload.turn : 0
   const step = typeof payload.step === 'number' ? payload.step : 0
   const message = redact(errorMessage(payload.error).replace(/\s+/g, ' ').trim()).slice(0, MAX_MESSAGE)
@@ -106,7 +106,7 @@ export function toAgentErrorEntry(payload: { turn?: unknown; step?: unknown; err
 }
 
 /** 单行日志格式：`[prts] agent error turn=1 step=1 name=LlmError code=TRANSPORT: ...` */
-export function formatAgentError(entry: AgentErrorEntry): string {
+function formatAgentError(entry: AgentErrorEntry): string {
   const code = entry.code === undefined ? '' : ` code=${entry.code}`
   const chain = entry.chain.length === 0 ? '' : ` (cause: ${entry.chain.join(' <- ')})`
   return `[prts] agent error turn=${entry.turn} step=${entry.step} name=${entry.name}${code}: ${entry.message}${chain}`
