@@ -9,7 +9,7 @@ export type AuditActor =
    * 单列一个 component 而不是复用 `plugin`——「她自己在无人时说的话」与
    * 「第三方插件做的事」在追责时不是同一件事。
    */
-  | { kind: 'system'; component: 'authority' | 'stop' | 'supervisor' | 'integrity' | 'deletion' | 'clock' }
+  | { kind: 'system'; component: 'authority' | 'stop' | 'supervisor' | 'integrity' | 'deletion' | 'clock' | 'devices' }
 
 /** 形如 'tool:pwsh'、'fs.write:C:\\path'、'net:example.com'；本组件只校验非空。 */
 export type Capability = string
@@ -46,6 +46,17 @@ export type AuditEvent =
   | { kind: 'clock.fired'; sessionId?: string; reasonKind: 'intent' | 'stale-task' | 'fact'; refId: string; text: string }
   /** 时钟连续失败到阈值而自停。停是重要事实：它在没人看的时候停止了自主行为。 */
   | { kind: 'clock.stopped'; consecutive: number; why: string }
+  /** P3-b：含代码的硬资产（Cordis 插件等）经博士显式批准入审计链。 */
+  | {
+    kind: 'asset.hard-approved'
+    assetId: string
+    codeSha256: string
+    capabilities: string[]
+    basis: string
+  }
+  /** P3-d：物理设备目标状态设定或安全联锁回退。 */
+  | { kind: 'device.desired-set'; deviceId: string; desiredStateHash: string; riskLevel: string }
+  | { kind: 'device.fail-safe-triggered'; deviceId: string; reason: string }
 
 export type SessionKind = 'primary' | 'subagent'
 

@@ -12,3 +12,17 @@ export type {
   PersonaPreset,
   PersonaRef,
 } from './types.ts'
+export {
+  formatFactSkeleton,
+  renderDualLoop,
+  shouldUseDualLoop,
+  verifyFactPreservation,
+  type DualLoopRenderOptions,
+  type DualLoopRenderResult,
+  type DualLoopTriggerDecision,
+  type DualLoopTriggerInput,
+  type FactPreservationResult,
+  type FactSkeleton,
+  type LedgerStateAnchor,
+  type PermissionAnchor,
+} from './dual-loop.ts'

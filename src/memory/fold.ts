@@ -248,6 +248,13 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
       }
       break
     }
+    case 'turn.spoken-offset-updated': {
+      const p = JSON.parse(e.payload_json) as { turn_id: string; spoken_offset: number }
+      db.prepare(
+        'UPDATE mem_turns SET spoken_offset = ? WHERE turn_id = ? AND deleted_at_ms IS NULL',
+      ).run(p.spoken_offset, p.turn_id)
+      break
+    }
     case 'memory.deleted': {
       const p = JSON.parse(e.payload_json) as {
         deletion_id: string

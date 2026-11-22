@@ -45,6 +45,9 @@ import type {
   QueryRequest,
   QueryResultPush,
   StatePatchPush,
+  VoiceBargeInRequest,
+  VoiceState,
+  VoiceStatePush,
 } from './owner-protocol.ts'
 import {
   actionCardPush,
@@ -60,6 +63,7 @@ import {
   statePatchPush,
   statusPush,
   toolPush,
+  voiceStatePush,
 } from './owner-protocol.ts'
 
 export interface ApprovalAskInfo {
@@ -96,6 +100,8 @@ export interface TerminalServer {
   pushActionCard(card: Omit<ActionCardPush, 'type'>): void
   /** 工作台直操后推送单调增量状态补丁（ADR-14 / P2-a）。 */
   pushStatePatch(patch: Omit<StatePatchPush, 'type' | 'seq'>): StatePatchPush
+  /** 语音播报与打断状态推送（ADR-16 / P3-c）。 */
+  pushVoiceState(sessionId: string, state: VoiceState, spokenOffset: number, turnId?: string): void
   /** 作为 ChatDeps.approvalChannel.ask 的实现。 */
   requestApproval(info: ApprovalAskInfo): Promise<boolean>
   /**
@@ -126,6 +132,10 @@ export interface TerminalServerOptions {
    * 未注入时一律回 `owner/mutate.result(ok: false, 'unavailable')`。
    */
   onMutate?: (req: OwnerMutateRequest) => Promise<OwnerMutateResultPush>
+  /**
+   * 语音插件 Barge-in 打断处理器（ADR-16 / P3-c）。
+   */
+  onVoiceBargeIn?: (req: VoiceBargeInRequest) => void | Promise<void>
 }
 
 /**
@@ -240,6 +250,20 @@ export function createTerminalServer(
       settle(false)
       if (abortHandler !== undefined) {
         try { abortHandler() } catch { /* 处理器自身已打日志 */ }
+      }
+      return
+    }
+    if (req.type === 'voice.barge-in') {
+      settle(false)
+      if (options.onVoiceBargeIn !== undefined) {
+        void Promise.resolve(options.onVoiceBargeIn(req)).catch((error) => {
+          push(errorPush('internal', error instanceof Error ? error.message : String(error)))
+        })
+      } else {
+        if (abortHandler !== undefined) {
+          try { abortHandler() } catch { /* 处理器自身已打日志 */ }
+        }
+        push(voiceStatePush(req.sessionId ?? '', 'interrupted', req.spokenOffset, req.turnId))
       }
       return
     }
@@ -379,6 +403,9 @@ export function createTerminalServer(
       }
       push(full)
       return full
+    },
+    pushVoiceState(sessionId: string, state: VoiceState, spokenOffset: number, turnId?: string): void {
+      push(voiceStatePush(sessionId, state, spokenOffset, turnId))
     },
     requestApproval(info: ApprovalAskInfo): Promise<boolean> {
       return new Promise<boolean>((resolve) => {

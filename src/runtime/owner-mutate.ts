@@ -8,12 +8,14 @@
  *
  * 硬边界：本模块绝不向模型工具面注册任何入口。
  */
+import type { AuditLog } from '../audit/index.ts'
 import type { Authority } from '../authority/index.ts'
+import type { DeviceTwinRegistry } from '../devices/index.ts'
 import type { Ledger, TaskId, TaskSnapshot } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
-import type { SilenceBudget } from '../proactive/index.ts'
-import type { SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
+import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
+import type { MetaAssetGraph, SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
 import {
   ownerMutateErrorPush,
   ownerMutateResultPush,
@@ -40,6 +42,10 @@ export interface OwnerMutateDeps {
   skills?: SkillStore
   silenceBudget?: SilenceBudget
   authority?: Authority
+  auditLog?: AuditLog
+  priestessNotes?: PriestessNoteStore
+  metaAssets?: MetaAssetGraph
+  devices?: DeviceTwinRegistry
   currentSessionId(): string
   onPatch?: (patch: OwnerMutatePatch) => void
   onReceipt?: (sessionId: string, receipt: string) => void
@@ -273,6 +279,78 @@ export function createOwnerMutate(
           const patchPayload = { sessionId: sid, cleared, remaining, tainted: remaining > 0 }
           const receipt = `会话 ${sid} 已解除 ${cleared} 条外部污点标记（剩余 ${remaining} 条）`
           return commit(req, 'security', patchPayload, patchPayload, receipt)
+        }
+        case 'note.read': {
+          if (deps.priestessNotes === undefined) throw mutateError('unavailable', '普瑞赛斯留言库未配置')
+          const active = deps.persona?.activePreset()
+            ?? optionalStr(args, 'activePersona')
+            ?? 'prts'
+          const noteId = optionalStr(args, 'noteId')
+          const res = deps.priestessNotes.unlockForPersona(active, noteId)
+          if (!res.unlocked) {
+            throw mutateError('forbidden', res.hint)
+          }
+          const receipt = `博士已解锁并阅读普瑞赛斯留言 ${res.notes.length} 条`
+          return commit(req, 'proactive', { notes: res.notes }, { notes: res.notes }, receipt)
+        }
+        case 'note.dismiss': {
+          if (deps.priestessNotes === undefined) throw mutateError('unavailable', '普瑞赛斯留言库未配置')
+          const note = deps.priestessNotes.dismiss(requireStr(args, 'noteId'))
+          const receipt = `普瑞赛斯留言 ${note.noteId} 已忽略`
+          return commit(req, 'proactive', { noteId: note.noteId, status: note.status }, { note }, receipt)
+        }
+        case 'asset.approve': {
+          if (deps.metaAssets === undefined) throw mutateError('unavailable', '演进资产图谱未配置')
+          const assetId = requireStr(args, 'assetId')
+          const cur = deps.metaAssets.get(assetId)
+          if (cur === undefined) throw mutateError('bad-request', `演进资产不存在：${assetId}`)
+          const basis = optionalStr(args, 'basis')
+          const auditLog = deps.auditLog ?? deps.authority?.auditLog
+          const asset = deps.metaAssets.approveAndActivate(
+            OWNER,
+            { id: cur.id, revision: resolveRevision(args, cur.revision) },
+            {
+              ...(auditLog === undefined ? {} : { auditLog }),
+              ...(basis === undefined ? {} : { basis }),
+            },
+          )
+          const receipt = `演进资产「${asset.title}」(${asset.id}) 已由博士批准生效 (active, rev=${asset.revision})`
+          return commit(req, 'skills', { asset }, { asset }, receipt)
+        }
+        case 'asset.rollback': {
+          if (deps.metaAssets === undefined) throw mutateError('unavailable', '演进资产图谱未配置')
+          const assetId = requireStr(args, 'assetId')
+          const cur = deps.metaAssets.get(assetId)
+          if (cur === undefined) throw mutateError('bad-request', `演进资产不存在：${assetId}`)
+          const reason = requireStr(args, 'reason')
+          const asset = deps.metaAssets.rollback(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
+          const receipt = `演进资产「${asset.title}」(${asset.id}) 已回滚退役（原因：${reason}）`
+          return commit(req, 'skills', { asset }, { asset }, receipt)
+        }
+        case 'device.confirm': {
+          if (deps.devices === undefined) throw mutateError('unavailable', '设备 Digital Twin 未配置')
+          const deviceId = requireStr(args, 'deviceId')
+          const rawDesired = args.desiredState
+          if (rawDesired === null || typeof rawDesired !== 'object' || Array.isArray(rawDesired)) {
+            throw mutateError('bad-request', 'args.desiredState 必须是对象')
+          }
+          const confirmation = deps.devices.issueConfirmation(OWNER, deviceId, rawDesired as Record<string, unknown>)
+          const receipt = `已为高危设备 ${deviceId} 签发一次性状态确认令牌`
+          return commit(
+            req,
+            'devices',
+            { deviceId, token: confirmation.token, expiresAtMs: confirmation.expiresAtMs },
+            { confirmation },
+            receipt,
+          )
+        }
+        case 'device.safe-reset': {
+          if (deps.devices === undefined) throw mutateError('unavailable', '设备 Digital Twin 未配置')
+          const deviceId = requireStr(args, 'deviceId')
+          const reason = optionalStr(args, 'reason') ?? 'owner-safe-reset'
+          const device = await deps.devices.forceSafeState(OWNER, deviceId, reason)
+          const receipt = `设备 ${deviceId} 已执行安全态复位（${reason}）`
+          return commit(req, 'devices', { device }, { device }, receipt)
         }
         default:
           return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)

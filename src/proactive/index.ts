@@ -29,3 +29,19 @@ export type {
   ProactiveRecordInput,
   ProactiveStore,
 } from './types.ts'
+export {
+  PRIESTESS_NOTE_HINT,
+  evaluatePriestessNoteTrigger,
+  openPriestessNoteStore,
+  type PriestessNote,
+  type PriestessNoteMeta,
+  type PriestessNoteStatus,
+  type PriestessNoteStore,
+  type PriestessTriggerDecision,
+  type PriestessTriggerInput,
+  type UnlockPriestessNotesResult,
+} from './priestess-note.ts'
+export {
+  resolvePersonaProactiveProfile,
+  type PersonaProactiveProfile,
+} from './persona-pace.ts'

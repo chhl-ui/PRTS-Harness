@@ -29,6 +29,7 @@ import { buildOwnerChatDeps } from './owner-chat-deps.ts'
 import {
   OWNER_ENDPOINT_FILE, ownerMutateErrorPush, ownerTermPipeName, queryErrorPush,
   type OwnerMutateRequest, type OwnerMutateResultPush, type QueryRequest, type QueryResultPush,
+  type VoiceBargeInRequest,
 } from '../runtime/owner-protocol.ts'
 import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
 import { createOwnerQuery } from '../runtime/owner-query.ts'
@@ -69,6 +70,7 @@ const pipeName = ownerTermPipeName()
 // unavailable（不是 error——客户端会把无 id 的 error 判成「不支持 query」并永久停用）。
 let handleQuery: ((req: QueryRequest) => Promise<QueryResultPush>) | undefined
 let handleMutate: ((req: OwnerMutateRequest) => Promise<OwnerMutateResultPush>) | undefined
+let handleVoiceBargeIn: ((req: VoiceBargeInRequest) => void | Promise<void>) | undefined
 const term = createTerminalServer(pipeName, {
   onQuery: (req) => handleQuery === undefined
     ? Promise.resolve(queryErrorPush(req.id, req.what, 'unavailable', '运行时尚未就绪'))
@@ -76,6 +78,7 @@ const term = createTerminalServer(pipeName, {
   onMutate: (req) => handleMutate === undefined
     ? Promise.resolve(ownerMutateErrorPush(req.id, req.op, 'unavailable', '运行时尚未就绪'))
     : handleMutate(req),
+  onVoiceBargeIn: (req) => handleVoiceBargeIn?.(req),
 })
 
 // 2) 再原子发布。写 .tmp 再 rename，读方要么看不到文件、要么看到完整内容。
@@ -115,6 +118,11 @@ handleQuery = createOwnerQuery({
   agents: app.ctx.get('agents') as QueryAgentRegistry | undefined,
   currentSessionId: () => currentSessionId,
   sandboxModeFor: app.sandboxModeFor,
+  silenceBudget: app.silenceBudget,
+  priestessNotes: app.priestessNotes,
+  metaAssets: app.metaAssets,
+  devices: app.devices,
+  closureSentinel: app.closureSentinel,
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
@@ -123,10 +131,25 @@ handleMutate = createOwnerMutate({
   skills: app.skills,
   silenceBudget: app.silenceBudget,
   authority: app.authority,
+  auditLog: app.authority.auditLog,
+  priestessNotes: app.priestessNotes,
+  metaAssets: app.metaAssets,
+  devices: app.devices,
   currentSessionId: () => currentSessionId,
   onPatch: (p) => term.pushStatePatch(p),
   onReceipt: (sid, r) => app.ownerUiReceipts.enqueue(sid, r),
 })
+handleVoiceBargeIn = (req) => {
+  const sid = req.sessionId ?? currentSessionId
+  if (sid === '') return
+  const res = app.voiceBridge.bargeIn({
+    sessionId: sid,
+    spokenOffset: req.spokenOffset,
+    turnId: req.turnId,
+    userUtterance: req.userUtterance,
+  })
+  term.pushVoiceState(res.sessionId, 'interrupted', res.spokenOffset, res.turnId)
+}
 // 进程信号才整体退出；客户端断开不是退出理由（客户端寿命与运行时寿命解耦）。
 process.on('SIGINT', () => term.close())
 process.on('SIGTERM', () => term.close())

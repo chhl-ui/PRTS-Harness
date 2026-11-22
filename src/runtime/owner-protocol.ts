@@ -74,7 +74,16 @@ export interface QueryRequest {
   args?: QueryArgs
 }
 
-export type QueryWhat = 'tasks' | 'sessions' | 'intents' | 'memory' | 'sandbox'
+export type QueryWhat =
+  | 'tasks'
+  | 'sessions'
+  | 'intents'
+  | 'memory'
+  | 'sandbox'
+  | 'proactive'
+  | 'assets'
+  | 'devices'
+  | 'health'
 
 export interface QueryArgs {
   /** `what='memory'` 必填：检索词。 */
@@ -99,6 +108,24 @@ export type OwnerMutateOp =
   | 'skill.adopt'
   | 'skill.retire'
   | 'taint.clear'
+  | 'note.read'
+  | 'note.dismiss'
+  | 'asset.approve'
+  | 'asset.rollback'
+  | 'device.confirm'
+  | 'device.safe-reset'
+
+/**
+ * 语音插件 Barge-in 打断请求（ADR-16 / P3-c）：
+ * 走旁路实时停播、中止当前回合，并写入 `spoken_offset` 精准对齐听觉边界。
+ */
+export interface VoiceBargeInRequest {
+  type: 'voice.barge-in'
+  sessionId?: string
+  spokenOffset: number
+  turnId?: string
+  userUtterance?: string
+}
 
 /**
  * 控制面板确定性直操内核命令（ADR-14 / P2-a）：
@@ -118,6 +145,7 @@ export type OwnerRequest =
   | AbortRequest
   | QueryRequest
   | OwnerMutateRequest
+  | VoiceBargeInRequest
 
 // ---------------------------------------------------------------- 推送（服务端 → 客户端）
 
@@ -227,7 +255,17 @@ export type OwnerMutateResultPush =
     error: { code: MutateErrorCode; message: string }
   }
 
-export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security'
+export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive'
+
+export type VoiceState = 'idle' | 'speaking' | 'interrupted'
+
+export interface VoiceStatePush {
+  type: 'voice.state'
+  sessionId: string
+  state: VoiceState
+  spokenOffset: number
+  turnId?: string
+}
 
 export interface StatePatchPush {
   type: 'state/patch'
@@ -249,6 +287,7 @@ export type OwnerPush =
   | ActionCardPush
   | OwnerMutateResultPush
   | StatePatchPush
+  | VoiceStatePush
 
 // ---------------------------------------------------------------- 推送构造器
 
@@ -329,6 +368,21 @@ export function queryErrorPush(
   return { type: 'query.result', id, what, ok: false, error: { code, message } }
 }
 
+export function voiceStatePush(
+  sessionId: string,
+  state: VoiceState,
+  spokenOffset: number,
+  turnId?: string,
+): VoiceStatePush {
+  return {
+    type: 'voice.state',
+    sessionId,
+    state,
+    spokenOffset,
+    ...(turnId === undefined ? {} : { turnId }),
+  }
+}
+
 // ---------------------------------------------------------------- 入站校验
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -379,6 +433,21 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
         id: msg.id,
         op: msg.op,
         ...(args === undefined ? {} : { args }),
+      }
+    }
+    case 'voice.barge-in': {
+      if (typeof msg.spokenOffset !== 'number' || !Number.isFinite(msg.spokenOffset) || msg.spokenOffset < 0) {
+        return null
+      }
+      if (msg.sessionId !== undefined && typeof msg.sessionId !== 'string') return null
+      if (msg.turnId !== undefined && typeof msg.turnId !== 'string') return null
+      if (msg.userUtterance !== undefined && typeof msg.userUtterance !== 'string') return null
+      return {
+        type: 'voice.barge-in',
+        spokenOffset: Math.floor(msg.spokenOffset),
+        ...(msg.sessionId !== undefined && msg.sessionId !== '' ? { sessionId: msg.sessionId } : {}),
+        ...(msg.turnId !== undefined && msg.turnId !== '' ? { turnId: msg.turnId } : {}),
+        ...(msg.userUtterance !== undefined && msg.userUtterance !== '' ? { userUtterance: msg.userUtterance } : {}),
       }
     }
     default:

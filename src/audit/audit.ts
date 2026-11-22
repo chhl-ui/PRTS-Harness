@@ -206,6 +206,23 @@ function validateEvent(e: AuditEvent): void {
     case 'clock.stopped':
       if (!Number.isFinite(e.consecutive)) raise('INVALID_INPUT', 'consecutive must be finite')
       nonEmpty(e.why, 'why'); return
+    case 'asset.hard-approved':
+      nonEmpty(e.assetId, 'assetId')
+      nonEmpty(e.codeSha256, 'codeSha256')
+      nonEmpty(e.basis, 'basis')
+      if (!Array.isArray(e.capabilities) || e.capabilities.some((c) => typeof c !== 'string' || c === '')) {
+        raise('INVALID_INPUT', 'capabilities must be non-empty string[]')
+      }
+      return
+    case 'device.desired-set':
+      nonEmpty(e.deviceId, 'deviceId')
+      nonEmpty(e.desiredStateHash, 'desiredStateHash')
+      nonEmpty(e.riskLevel, 'riskLevel')
+      return
+    case 'device.fail-safe-triggered':
+      nonEmpty(e.deviceId, 'deviceId')
+      nonEmpty(e.reason, 'reason')
+      return
     default:
       raise('INVALID_INPUT', `unknown event kind: ${String((e as { kind?: unknown }).kind)}`)
   }

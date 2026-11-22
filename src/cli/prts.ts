@@ -13,6 +13,11 @@ import { startupCheck } from '../core/startup-check.ts'
 import { AuditLog } from '../audit/index.ts'
 import { memoryCommand, memoryEmbedVectors, memoryExtractFacts, memorySummarize } from './memory.ts'
 import { exportArchive, importArchive } from './archive.ts'
+import {
+  createEncryptedBackup,
+  restoreEncryptedBackup,
+  runDisasterRecoveryDrill,
+} from '../archive/index.ts'
 
 function arg(args: string[], name: string): string | undefined {
   const i = args.indexOf(name)
@@ -152,6 +157,64 @@ function archiveCommand(args: string[]): number {
   return 2
 }
 
+/** ADR-17 加密增量灾备：`prts backup <create|restore|drill> ...`。 */
+function backupCommand(args: string[]): number {
+  const sub = args[0]
+  const passphrase = arg(args, '--passphrase') ?? process.env.PRTS_BACKUP_PASSPHRASE
+  if (passphrase === undefined || passphrase === '') {
+    console.error('prts backup: 需要 --passphrase 或 PRTS_BACKUP_PASSPHRASE')
+    return 2
+  }
+  if (sub === 'create') {
+    const dataRoot = arg(args, '--data-root')
+    const backupRoot = arg(args, '--backup-root')
+    if (dataRoot === undefined || backupRoot === undefined) {
+      console.error('usage: prts backup create --data-root <d> --backup-root <d> [--base <snapshotId>]')
+      return 2
+    }
+    const baseSnapshotId = arg(args, '--base')
+    const r = createEncryptedBackup({
+      dataRoot,
+      backupRoot,
+      passphrase,
+      ...(baseSnapshotId === undefined ? {} : { baseSnapshotId }),
+    })
+    console.log(`backup created: ${r.snapshotId} (written=${r.writtenFiles.length}, reused=${r.reusedFiles.length})`)
+    return 0
+  }
+  if (sub === 'restore') {
+    const backupRoot = arg(args, '--backup-root')
+    const snapshotId = arg(args, '--snapshot')
+    const targetDataRoot = arg(args, '--target-data-root')
+    if (backupRoot === undefined || snapshotId === undefined || targetDataRoot === undefined) {
+      console.error('usage: prts backup restore --backup-root <d> --snapshot <id> --target-data-root <d> [--force]')
+      return 2
+    }
+    const r = restoreEncryptedBackup({
+      backupRoot,
+      snapshotId,
+      targetDataRoot,
+      passphrase,
+      force: args.includes('--force'),
+    })
+    console.log(`backup restored: ${r.snapshotId} -> ${r.targetDataRoot} (${r.restoredFiles.length} dbs)`)
+    return 0
+  }
+  if (sub === 'drill') {
+    const dataRoot = arg(args, '--data-root')
+    const workDir = arg(args, '--work-dir')
+    if (dataRoot === undefined || workDir === undefined) {
+      console.error('usage: prts backup drill --data-root <d> --work-dir <d>')
+      return 2
+    }
+    const r = runDisasterRecoveryDrill({ dataRoot, workDir, passphrase })
+    console.log(`backup drill: ok=${String(r.ok)} elapsed=${r.elapsedMs}ms withinRto=${String(r.withinRto)}`)
+    return r.ok ? 0 : 1
+  }
+  console.error('usage: prts backup <create|restore|drill> ...')
+  return 2
+}
+
 const args = process.argv.slice(2)
 try {
   // 子命令分发：每个子命令返回退出码，process.exit 只在这一处调用。
@@ -170,9 +233,10 @@ try {
           : memoryCommand(args.slice(1))
   }
   else if (args[0] === 'archive') code = archiveCommand(args.slice(1))
+  else if (args[0] === 'backup') code = backupCommand(args.slice(1))
   else if (args[0] === 'emotion') code = emotionCommand(args.slice(1))
   else {
-    console.error('usage: prts upgrade ... | prts memory <stats|consolidate|retire|restore> ... | prts archive <export|import> ... | prts emotion <get|set> ...')
+    console.error('usage: prts upgrade ... | prts memory <stats|consolidate|retire|restore> ... | prts archive <export|import> ... | prts backup <create|restore|drill> ... | prts emotion <get|set> ...')
     code = 2
   }
   process.exit(code)

@@ -13,9 +13,12 @@ import { dirname, join } from 'node:path'
 import { isWithin, normalizePath, realpathBestEffort } from '../authority/paths.ts'
 import { createSpillPolicy } from './policy.ts'
 import { createLocalSpillStore } from './store.ts'
+import { createVisualSpillStore, type VisualSpillStore } from './visual-spill.ts'
 
 /** 环境变量名：单次内联 token 上限。 */
 const ENV_MAX_INLINE = 'PRTS_SPILL_MAX_INLINE_TOKENS'
+/** 环境变量名：单次内联图片字节上限。 */
+const ENV_MAX_IMAGE_BYTES = 'PRTS_SPILL_MAX_IMAGE_BYTES'
 /** 环境变量名：存储根。 */
 const ENV_ROOT = 'PRTS_SPILL_ROOT'
 /** 环境变量名：单会话字节上限。 */
@@ -25,6 +28,8 @@ const ENV_SESSION_MAX_FILES = 'PRTS_SPILL_SESSION_MAX_FILES'
 
 /** 默认单次内联 token 上限。给初始值而非缺省关闭，否则行为零变化、无从回归。 */
 const DEFAULT_MAX_INLINE = 8000
+/** 默认单张内联图片字节上限（64 KiB）。 */
+const DEFAULT_MAX_IMAGE_BYTES = 64 * 1024
 /** 默认单会话字节上限（64 MiB）。 */
 const DEFAULT_SESSION_MAX_BYTES = 64 * 1024 * 1024
 /** 默认单会话文件数上限。 */
@@ -94,14 +99,50 @@ export interface SpillAttachment {
   root: string
   /** 是否真的启用了（根相交或上限为 0 时会关闭）。 */
   enabled: boolean
+  /** 视觉多尺度卸载存储句柄（未启用时为 undefined）。 */
+  visualStore?: VisualSpillStore
   /** 卸下钩子。 */
   dispose(): void
 }
 
-/** content 块的最小形状：只关心 text 与 image 两类。 */
-interface ContentLike { readonly type?: string; readonly text?: string }
+/** content 块的最小形状：关心 text 与 image 两类。 */
+interface ContentLike {
+  readonly type?: string
+  readonly text?: string
+  readonly data?: string
+  readonly mimeType?: string
+  readonly mediaType?: string
+  readonly caption?: string
+  readonly source?: {
+    readonly type?: string
+    readonly data?: string
+    readonly media_type?: string
+    readonly mimeType?: string
+  }
+}
 
-/** 把 content 拼成一段文本；出现图片块时返回 `undefined`（图片不卸载）。 */
+function extractImageBlock(block: unknown): { mimeType: string; dataBase64: string; caption?: string } | undefined {
+  if (block === null || typeof block !== 'object') return undefined
+  const b = block as ContentLike
+  if (b.type !== 'image') return undefined
+  if (typeof b.data === 'string' && b.data !== '') {
+    return {
+      mimeType: b.mimeType ?? b.mediaType ?? 'image/png',
+      dataBase64: b.data,
+      ...(typeof b.caption === 'string' ? { caption: b.caption } : {}),
+    }
+  }
+  if (b.source?.type === 'base64' && typeof b.source.data === 'string' && b.source.data !== '') {
+    return {
+      mimeType: b.source.media_type ?? b.source.mimeType ?? 'image/png',
+      dataBase64: b.source.data,
+      ...(typeof b.caption === 'string' ? { caption: b.caption } : {}),
+    }
+  }
+  return undefined
+}
+
+/** 把 content 拼成一段文本；出现图片块时返回 `undefined`（图片单独走多尺度卸载）。 */
 function joinText(content: readonly unknown[]): string | undefined {
   let text = ''
   for (const block of content) {
@@ -116,22 +157,34 @@ function joinText(content: readonly unknown[]): string | undefined {
 export function attachSpill(ctx: HookContext, options: AttachSpillOptions): SpillAttachment {
   const root = normalizePath(options.root ?? resolveSpillRoot(options.dataRoot))
   const maxInlineTokens = envInt(ENV_MAX_INLINE, DEFAULT_MAX_INLINE)
+  const maxInlineImageBytes = envInt(ENV_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_BYTES)
 
   const problem = spillRootProblem([root], options.protectedRoots, options.workspaceRoots)
   if (problem !== undefined) {
     options.warn(`[prts] spill 已停用：${problem}`)
     return { root, enabled: false, dispose: () => { /* 未挂载 */ } }
   }
-  if (maxInlineTokens === 0) {
-    options.warn('[prts] spill 已停用：PRTS_SPILL_MAX_INLINE_TOKENS=0')
+  if (maxInlineTokens === 0 && maxInlineImageBytes === 0) {
+    options.warn('[prts] spill 已停用：PRTS_SPILL_MAX_INLINE_TOKENS=0 且 PRTS_SPILL_MAX_IMAGE_BYTES=0')
     return { root, enabled: false, dispose: () => { /* 未挂载 */ } }
   }
 
-  const policy = createSpillPolicy({
+  const sessionMaxBytes = envInt(ENV_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_BYTES)
+  const sessionMaxFiles = envInt(ENV_SESSION_MAX_FILES, DEFAULT_SESSION_MAX_FILES)
+
+  const policy = maxInlineTokens === 0 ? undefined : createSpillPolicy({
     store: createLocalSpillStore({ root }),
     maxInlineTokens,
-    sessionMaxBytes: envInt(ENV_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_BYTES),
-    sessionMaxFiles: envInt(ENV_SESSION_MAX_FILES, DEFAULT_SESSION_MAX_FILES),
+    sessionMaxBytes,
+    sessionMaxFiles,
+    warn: options.warn,
+  })
+
+  const visualStore = maxInlineImageBytes === 0 ? undefined : createVisualSpillStore({
+    root,
+    maxInlineImageBytes,
+    sessionMaxBytes,
+    sessionMaxFiles,
     warn: options.warn,
   })
 
@@ -152,23 +205,52 @@ export function attachSpill(ctx: HookContext, options: AttachSpillOptions): Spil
       const content = decision.content ?? res.content
       if (!Array.isArray(content)) return decision
 
-      const text = joinText(content)
-      if (text === undefined) return decision
+      const sessionId = exec.agent?.session?.id ?? ''
+      const toolName = typeof exec.name === 'string' ? exec.name : ''
+      const callId = String(exec.callId ?? '')
+      const isError = res.isError === true
 
-      const out = await policy.maybeSpill({
-        sessionId: exec.agent?.session?.id ?? '',
-        toolName: typeof exec.name === 'string' ? exec.name : '',
-        callId: String(exec.callId ?? ''),
-        isError: res.isError === true,
-        text,
-      })
-      if (out === undefined) return decision
-      return { kind: 'accept', content: [{ type: 'text', text: out.text }] }
+      const hasImage = content.some((b) => b !== null && typeof b === 'object' && (b as ContentLike).type === 'image')
+      if (!hasImage) {
+        if (policy === undefined) return decision
+        const text = joinText(content)
+        if (text === undefined) return decision
+        const out = await policy.maybeSpill({ sessionId, toolName, callId, isError, text })
+        if (out === undefined) return decision
+        return { kind: 'accept', content: [{ type: 'text', text: out.text }] }
+      }
+
+      if (visualStore === undefined || isError || toolName === 'read_image' || sessionId === '') {
+        return decision
+      }
+
+      let changed = false
+      const rewritten: unknown[] = []
+      for (const block of content) {
+        const img = extractImageBlock(block)
+        if (img !== undefined) {
+          const ref = await visualStore.maybeSpillImage({
+            sessionId,
+            toolName,
+            callId,
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+            ...(img.caption === undefined ? {} : { caption: img.caption }),
+          })
+          if (ref !== undefined) {
+            rewritten.push({ type: 'text', text: ref.retrievalHint })
+            changed = true
+            continue
+          }
+        }
+        rewritten.push(block)
+      }
+      return changed ? { kind: 'accept', content: rewritten } : decision
     } catch (error) {
       options.warn(`[prts] spill 钩子失败，保留原结果：${error instanceof Error ? error.message : String(error)}`)
       return decision
     }
   })
 
-  return { root, enabled: true, dispose: off }
+  return { root, enabled: true, ...(visualStore === undefined ? {} : { visualStore }), dispose: off }
 }

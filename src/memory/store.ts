@@ -83,7 +83,7 @@ import type {
   Provenance, RecallPath,
   RecordInjectionInput, RecordTurnInput, RecentTurn,
   ForgetPlan, ForgetResult,
-  SourceTrust, TimelineEventRow, TurnEntityMention, VectorOwnerKind, WorldStateRow,
+  SourceTrust, TimelineEventRow, TurnEntityMention, UpdateSpokenOffsetInput, VectorOwnerKind, WorldStateRow,
 } from './types.ts'
 
 function collectSourceTurnIds(rows: Array<{ source_turn_ids: string | null }>): string[] {
@@ -1236,6 +1236,46 @@ export class MemoryStore {
       })
       this.db.exec('COMMIT')
       return turnId
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  /**
+   * 补写语音播报打断边界（ADR-16 / P3-c）：
+   * 追加 `turn.spoken-offset-updated` 事件并同步更新 `mem_turns.spoken_offset`。
+   */
+  updateSpokenOffset(input: UpdateSpokenOffsetInput): void {
+    if (typeof input.turnId !== 'string' || input.turnId.trim() === '') {
+      throw new Error('updateSpokenOffset: turnId 必须是非空字符串')
+    }
+    if (
+      typeof input.spokenOffset !== 'number'
+      || !Number.isInteger(input.spokenOffset)
+      || input.spokenOffset < 0
+    ) {
+      throw new Error(`updateSpokenOffset: spokenOffset 必须是非负整数，收到 ${String(input.spokenOffset)}`)
+    }
+    const existing = this.db.prepare(
+      'SELECT turn_id FROM mem_turns WHERE turn_id = ? AND deleted_at_ms IS NULL',
+    ).get(input.turnId) as { turn_id: string } | undefined
+    if (existing === undefined) {
+      throw new Error(`updateSpokenOffset: turn 不存在或已删除 ${input.turnId}`)
+    }
+    const now = input.recordedAtMs ?? Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.appendEvent({
+        kind: 'turn.spoken-offset-updated',
+        actor: input.actor,
+        recordedAtMs: now,
+        payload: {
+          turn_id: input.turnId,
+          spoken_offset: input.spokenOffset,
+        },
+      })
+      this.db.exec('COMMIT')
     } catch (e) {
       this.db.exec('ROLLBACK')
       throw e

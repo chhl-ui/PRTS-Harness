@@ -127,6 +127,13 @@ export interface RecordTurnInput {
   spokenOffset?: number
 }
 
+export interface UpdateSpokenOffsetInput {
+  actor: ActorKind
+  turnId: string
+  spokenOffset: number
+  recordedAtMs?: number
+}
+
 export interface ImportStats {  sessions: number
   turns: number
   /** 标了证据的 turn 数（LongMemEval 的 `has_answer`）。LOCOMO 无此概念，恒 0。 */
@@ -320,6 +327,7 @@ export type MemoryEventKind =
   | 'fact.unpinned'
   | 'fact.pin-proposed'
   | 'turn.recorded'
+  | 'turn.spoken-offset-updated'
   | 'summary.generated'
   | 'memory.deleted'
   | 'deletion.derivative-done'

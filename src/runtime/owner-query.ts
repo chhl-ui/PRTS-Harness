@@ -29,6 +29,10 @@ import { queryErrorPush, queryResultPush } from './owner-protocol.ts'
 import type { QueryRequest, QueryResultPush } from './owner-protocol.ts'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
+import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
+import type { MetaAssetGraph } from '../skills/index.ts'
+import type { DeviceTwinRegistry } from '../devices/index.ts'
+import type { ClosureSentinel } from './closure-sentinel.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
@@ -48,6 +52,15 @@ export interface OwnerQueryDeps {
   currentSessionId(): string
   /** 会话对象的沙箱档位（`start.ts` 的 `sandboxModeFor`）；resolve 失败返回 undefined。 */
   sandboxModeFor?(session: unknown): string | undefined
+  /** P3-a 统一沉默预算与普瑞赛斯留言状态。 */
+  silenceBudget?: SilenceBudget
+  priestessNotes?: PriestessNoteStore
+  /** P3-b 跨领域演进资产图谱。 */
+  metaAssets?: MetaAssetGraph
+  /** P3-d 物理设备 Digital Twin 注册表。 */
+  devices?: DeviceTwinRegistry
+  /** P3-d 可露希尔自观测哨兵。 */
+  closureSentinel?: ClosureSentinel
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -100,6 +113,39 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
         const mode = deps.sandboxModeFor?.(session)
         // `null` 而不是省略字段：客户端要能区分「没有档位」与「响应残缺」。
         return Promise.resolve(queryResultPush(id, req.what, { mode: mode ?? null }))
+      }
+      case 'proactive': {
+        if (deps.silenceBudget === undefined && deps.priestessNotes === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '主动性引擎未配置'))
+        }
+        return Promise.resolve(queryResultPush(id, req.what, {
+          silenceBudget: deps.silenceBudget?.snapshot() ?? null,
+          pendingHint: deps.priestessNotes?.pendingHint() ?? null,
+          // 仅返回元数据，绝不在只读面板查询中泄露未解锁留言正文。
+          notes: deps.priestessNotes?.listMeta() ?? [],
+        }))
+      }
+      case 'assets': {
+        if (deps.metaAssets === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '演进资产图谱未配置'))
+        }
+        return Promise.resolve(queryResultPush(id, req.what, {
+          assets: deps.metaAssets.list(),
+        }))
+      }
+      case 'devices': {
+        if (deps.devices === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '设备 Digital Twin 未配置'))
+        }
+        return Promise.resolve(queryResultPush(id, req.what, {
+          devices: deps.devices.list(),
+        }))
+      }
+      case 'health': {
+        if (deps.closureSentinel === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '可露希尔自观测哨兵未配置'))
+        }
+        return Promise.resolve(queryResultPush(id, req.what, deps.closureSentinel.evaluate()))
       }
       default:
         return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', `未知的查询类别：${String(req.what)}`))

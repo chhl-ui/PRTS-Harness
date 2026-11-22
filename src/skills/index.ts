@@ -15,3 +15,30 @@ export type {
   SkillSnapshot,
   SkillVerdict,
 } from './types.ts'
+export {
+  MetaAssetGraph,
+  type AssetActor,
+  type AssetKind,
+  type AssetPhase,
+  type AssetTier,
+  type CapabilityManifest,
+  type EvolutionGateReceipt,
+  type MetaAssetProposal,
+  type MetaAssetRef,
+  type MetaAssetSnapshot,
+  type StructuralSearchHit,
+  type StructuralSearchOptions,
+} from './meta-graph.ts'
+export {
+  evaluateAssetMetabolism,
+  runEvolutionGate,
+  type EvolutionGateOptions,
+  type EvolutionGateRunResult,
+  type MetabolismAction,
+  type MetabolismOptions,
+  type MetabolismRecommendation,
+  type ReplaySample,
+  type ReplaySampleKind,
+  type SampleEvalResult,
+  type SampleEvaluator,
+} from './evolution-gate.ts'

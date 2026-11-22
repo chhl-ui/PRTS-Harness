@@ -50,6 +50,7 @@ export type {
   RetentionClass,
   SourceTrust,
   TurnEntityMention,
+  UpdateSpokenOffsetInput,
   CreateIntentInput,
   IntentRow,
   IntentStatus,

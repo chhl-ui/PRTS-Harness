@@ -75,7 +75,8 @@ import { Authority } from '../authority/index.ts'
 import { AuditLog } from '../audit/index.ts'
 import {
   openProactiveStore, createSilenceBudget, resolveSilenceBudgetConfig,
-  type ProactiveStore, type SilenceBudget,
+  openPriestessNoteStore,
+  type PriestessNoteStore, type ProactiveStore, type SilenceBudget,
 } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import {
@@ -92,12 +93,15 @@ import { openCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
 import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
 import type { TextGenerator } from '../memory/index.ts'
-import { SkillStore } from '../skills/index.ts'
+import { MetaAssetGraph, SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
 import { PythonReranker } from '../memory/rerank.ts'
 import { attachSpill, resolveSpillRoot } from '../spill/wiring.ts'
 import { attachPersonaSection } from './persona-section.ts'
+import { createDeviceTwinRegistry, type DeviceTwinRegistry } from '../devices/index.ts'
+import { createVoiceBridge, type VoiceBridge } from './voice-bridge.ts'
+import { createClosureSentinel, type ClosureSentinel } from './closure-sentinel.ts'
 
 export interface StartRuntimeOptions {
   configPath: string
@@ -243,6 +247,16 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   gpuMutex: LocalGpuMutex
   /** 统一沉默预算（ADR-09 / P1-f）。 */
   silenceBudget: SilenceBudget
+  /** P3-a 普瑞赛斯留言引擎（方案 A）。 */
+  priestessNotes?: PriestessNoteStore
+  /** P3-b 跨领域方法论与演进资产图谱。 */
+  metaAssets?: MetaAssetGraph
+  /** P3-d 物理设备 Digital Twin 注册表。 */
+  devices: DeviceTwinRegistry
+  /** P3-c 语音 Barge-in 协议桥接。 */
+  voiceBridge: VoiceBridge
+  /** P3-d 可露希尔自观测哨兵。 */
+  closureSentinel: ClosureSentinel
   /** 后台 Actor 池与非阻塞挂起调度器（ADR-04 / P1-f）。 */
   backgroundActors: BackgroundActorPool
   /** 所有者直操控制面板的 Tier 2 同步回执队列（ADR-14 / P2-a）。 */
@@ -570,6 +584,12 @@ async function wireBootedRuntime(params: {
   } catch (error) {
     console.error(`[prts] proactive store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
+  let priestessNotes: PriestessNoteStore | undefined
+  try {
+    priestessNotes = openPriestessNoteStore(process.env.PRTS_PROACTIVE_DB ?? join(o.dataRoot, 'proactive.sqlite'))
+  } catch (error) {
+    console.error(`[prts] priestess notes unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
 
   // W3 任务提醒的留痕库：独立库，与 proactive 同构（都是「主动行为留痕」）。
   // 打不开时整条线缺席——没有留痕就无法保证「只提醒一次」，宁可不提。
@@ -623,6 +643,22 @@ async function wireBootedRuntime(params: {
     spillRoots: [spillRoot],
     ...(netAllowHosts.length === 0 ? {} : { netAllowHosts }),
   })
+  let metaAssets: MetaAssetGraph | undefined
+  try {
+    metaAssets = MetaAssetGraph.open(
+      process.env.PRTS_META_ASSETS_DB ?? join(o.dataRoot, 'meta-assets.sqlite'),
+      { auditLog: authority.auditLog },
+    )
+    const chain = metaAssets.verifyChain()
+    if (!chain.ok) {
+      console.error(`[prts] meta-assets chain broken at seq ${chain.brokenAtSeq} — meta-assets disabled for this run`)
+      metaAssets.close()
+      metaAssets = undefined
+    }
+  } catch (error) {
+    console.error(`[prts] meta-assets store unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const devices: DeviceTwinRegistry = createDeviceTwinRegistry({ auditLog: authority.auditLog })
   if (netAllowHosts.length > 0) {
     console.error(`[prts] net 白名单已启用（${netAllowHosts.length} 项）：这些域名下的联网动作不再逐次审批`)
   }
@@ -1009,6 +1045,21 @@ async function wireBootedRuntime(params: {
     ctx as unknown as OwnerUiSyncContext,
     ownerUiReceipts,
   )
+  const voiceBridge: VoiceBridge = createVoiceBridge({
+    ...(memory === undefined ? {} : { memory }),
+    onReceipt: (sid, r) => ownerUiReceipts.enqueue(sid, r),
+  })
+  const closureSentinel: ClosureSentinel = createClosureSentinel({
+    ...(memory === undefined ? {} : {
+      injectionRecords: (limit) => memory.injectionRecords({ limit }),
+      worldStates: () => memory.listWorldStates({ includeRetired: true, limit: 500 }),
+      lastOwnerTurnAtMs: () => memory.lastOwnerTurnAtMs(),
+    }),
+    ...(proactiveMentions === undefined ? {} : {
+      proactiveMentions: () => proactiveMentions.list({ limit: 200 }),
+    }),
+    silenceBudget,
+  })
 
   // V1-09：模型侧全套七个动作（2026-11-09 放开，见 skills/store.ts 头注释）。
   // 放开的前提是技能不授予权限——注入的只是建议文本，真正拦得住模型的是 K2a 守卫；
@@ -1278,6 +1329,8 @@ async function wireBootedRuntime(params: {
       mentions: proactiveMentions,
       enabled: process.env.PRTS_PROACTIVE !== 'off',
       silenceBudget,
+      ...(persona === undefined ? {} : { activePersona: () => persona.activePreset() }),
+      ...(process.env.PRTS_PROACTIVE_PERSONA_PACE === 'on' ? { usePersonaPace: true } : {}),
     },
   )
 
@@ -1673,6 +1726,11 @@ async function wireBootedRuntime(params: {
     arbiter,
     gpuMutex,
     silenceBudget,
+    priestessNotes,
+    metaAssets,
+    devices,
+    voiceBridge,
+    closureSentinel,
     backgroundActors,
     ownerUiReceipts,
     /** 模型后端探活：启动时已探过一次，chat 的停滞提示复用它。 */
@@ -1696,6 +1754,7 @@ async function wireBootedRuntime(params: {
       compactionPolicy?.dispose()
       compactionSummaryBridge?.dispose()
       proactiveRecall?.dispose()
+      priestessNotes?.close()
       proactiveMentions?.close()
       taskReminder?.dispose()
       reminders?.close()
@@ -1711,6 +1770,7 @@ async function wireBootedRuntime(params: {
       skillTools?.dispose()
       subtaskTool.dispose()
       skillInjection?.dispose()
+      metaAssets?.close()
       skills?.close()
       emotionInjection?.dispose()
       emotion?.close()

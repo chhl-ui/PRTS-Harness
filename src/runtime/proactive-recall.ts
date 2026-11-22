@@ -37,6 +37,7 @@ import { randomUUID } from 'node:crypto'
 import type { MemoryHit, MemoryStore } from '../memory/index.ts'
 import {
   DEFAULT_COOLDOWN_MS,
+  resolvePersonaProactiveProfile,
   type ProactiveMention,
   type ProactiveStore,
   type SilenceBudget,
@@ -63,6 +64,10 @@ export interface ProactiveRecallDeps {
   enabled?: boolean
   /** 统一沉默预算（ADR-09）：与 wake-clock 共享日上限、专注静默与退避。 */
   silenceBudget?: SilenceBudget
+  /** 当前激活人格预设名取材函数，用于分人格主动节奏（ADR-09）。 */
+  activePersona?: () => string | undefined
+  /** 是否启用分人格主动节奏（默认 false 保持既有静态阈值不变）。 */
+  usePersonaPace?: boolean
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
   now?: () => number
 }
@@ -245,15 +250,28 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       if (decidedTurns.has(turnKey)) return decision
 
       const at = now()
+      const pace = deps.usePersonaPace === true
+        ? resolvePersonaProactiveProfile(deps.activePersona?.(), {
+            ...(deps.maxPerSession === undefined ? {} : { maxPerSession }),
+            ...(deps.minTurnsBetween === undefined ? {} : { minTurnsBetween }),
+            ...(deps.cooldownMs === undefined ? {} : { cooldownMs }),
+          })
+        : {
+            persona: 'default',
+            maxPerSession,
+            minTurnsBetween,
+            cooldownMs,
+            allowEmotionalCare: false,
+          }
       const history = deps.mentions.list({ sessionId })
       // 上限先判：会话额度用完了，后面算得再准也没用。
-      if (deps.mentions.countBySession(sessionId) >= maxPerSession) return decision
+      if (deps.mentions.countBySession(sessionId) >= pace.maxPerSession) return decision
       const lastTurn = latestTurn(history)
       // 轮次必须单调可比。`turn < lastTurn`（payload 缺 turn、会话被重建、多进程
       // 复用 sessionId）时算不出「隔了多久」，这一轮不开口——失败方向是变哑而不是
       // 变吵，与 turnKey 去重同一取舍。放行等于允许「负间隔连提」，与题面的
       // 「距上次提起的轮数 >= minTurnsBetween」直接矛盾（审查指出的原缺陷）。
-      if (lastTurn !== null && (turn < lastTurn || turn - lastTurn < minTurnsBetween)) return decision
+      if (lastTurn !== null && (turn < lastTurn || turn - lastTurn < pace.minTurnsBetween)) return decision
       if (deps.silenceBudget !== undefined) {
         const verdict = deps.silenceBudget.check({ channel: 'proactive-recall', nowMs: at })
         if (!verdict.allow) return decision
@@ -269,7 +287,7 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       const hit = hits.find((h) => h.kind === 'fact'
         && h.text.trim() !== ''
         && !already.has(h.id)
-        && !deps.mentions.isCoolingDown(h.id, at, cooldownMs))
+        && !deps.mentions.isCoolingDown(h.id, at, pace.cooldownMs))
       // 只提 fact：turn 是原始对话，不是「可以自然提起的旧事」。复述一段旧对话
       // 既没有信息增量，也最容易让模型以为那是博士这一轮说的话。
       if (hit === undefined) return decision
