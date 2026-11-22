@@ -64,6 +64,7 @@ import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import { openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost, type CostStore } from '../cost/index.ts'
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
+import { installAnthropicSseCompat } from './anthropic-sse-compat.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { openCoreDb } from '../core/init.ts'
@@ -367,6 +368,37 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     console.error(windowClamp.note)
     process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
   }
+  const disposeSseCompat = installAnthropicSseCompat(process.env.DEEPSEEK_BASE_URL)
+  try {
+    return await wireBootedRuntime({
+      o,
+      backend,
+      appContainerProfile,
+      persona,
+      backendLine,
+      bootPatches,
+      modelProbe,
+      disposeSseCompat,
+    })
+  } catch (error) {
+    disposeSseCompat()
+    throw error
+  }
+}
+
+async function wireBootedRuntime(params: {
+  o: StartRuntimeOptions
+  backend: 'local' | 'appcontainer'
+  appContainerProfile: string
+  persona: PersonaStore | undefined
+  backendLine: string
+  bootPatches: unknown[]
+  modelProbe: () => Promise<ModelBackendStatus>
+  disposeSseCompat: () => void
+}) {
+  const {
+    o, backend, appContainerProfile, persona, backendLine, bootPatches, modelProbe, disposeSseCompat,
+  } = params
   const appReady = createAppReady()
   const ctx = await bootWithDiagnostics(() => boot('prts', o.configPath, bootPatches as never, async (hostCtx: Context) => {
     provideCmdline(hostCtx as never, {
@@ -1530,7 +1562,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     /** 模型后端探活：启动时已探过一次，chat 的停滞提示复用它。 */
     probeModelBackend: modelProbe,
     sandboxBackend: backend,
-    sandboxModeFor: (session) => resolveSandboxMode(ctx, session),
+    sandboxModeFor: (session: unknown) => resolveSandboxMode(ctx, session),
     dispose: async () => {
       authorityWiring.dispose()
       ledgerHooks.dispose()
@@ -1583,6 +1615,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       detachErrorReporter()
       detachTurnStop?.()
       await ctx.fiber.dispose()
+      disposeSseCompat()
     },
   }
 }

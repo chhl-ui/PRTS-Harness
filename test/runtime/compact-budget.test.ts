@@ -21,12 +21,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { headroomForWindow, resolveCompactionBudget } from '../../src/runtime/compaction-budget.ts'
 import { MODEL_PROFILES } from '../../src/runtime/model-profile.ts'
 
 const PRTS_YML = fileURLToPath(new URL('../../config/prts.yml', import.meta.url))
-
-/** `dsh-compaction-basic/lib/index.js:63` 的默认值。 */
-const HEADROOM_TOKENS = 65536
 
 /** 适配器默认（`dsh-llm-deepseek/lib/index.js:40`）；未声明时就是它生效。 */
 const ADAPTER_DEFAULT_MAX_TOKENS = 256000
@@ -54,15 +52,21 @@ test('C1 产品配置必须显式声明 maxTokens——缺省 256000 会吃光�
   )
 })
 
-test('C2 每个模型预设的压缩预算都必须为正——否则压缩静默不触发', () => {
+test('C2 每个模型预设的压缩预算都必须为正且占窗口至少一半——否则压缩静默不触发或频繁触发', () => {
   const maxTokens = effectiveMaxTokens()
   assert.ok(Number.isSafeInteger(maxTokens) && maxTokens > 0, `maxTokens 必须是正整数，实测 ${maxTokens}`)
+  const budget = resolveCompactionBudget({})
   for (const p of MODEL_PROFILES) {
+    const headroom = headroomForWindow(p.contextWindow, budget)
     const messageBudget = p.contextWindow - maxTokens
-    const pressureBudget = messageBudget - HEADROOM_TOKENS
+    const pressureBudget = messageBudget - headroom
     assert.ok(
       pressureBudget > 0,
-      `${p.id}（窗口 ${p.contextWindow}）：${p.contextWindow} − ${maxTokens} − ${HEADROOM_TOKENS} = ${pressureBudget} ≤ 0，压缩不会触发`,
+      `${p.id}（窗口 ${p.contextWindow}）：${p.contextWindow} − ${maxTokens} − ${headroom} = ${pressureBudget} ≤ 0，压缩不会触发`,
+    )
+    assert.ok(
+      pressureBudget / p.contextWindow >= 0.5,
+      `${p.id}（窗口 ${p.contextWindow}）：压力预算占比 ${(pressureBudget / p.contextWindow * 100).toFixed(1)}% < 50%`,
     )
   }
 })

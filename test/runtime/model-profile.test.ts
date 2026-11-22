@@ -13,9 +13,11 @@ import {
   MODEL_PROFILES,
   listProfiles,
   profileEnv,
+  readLocalFallback,
   readProfile,
   readProfileIfPresent,
   resolveProfile,
+  writeLocalFallback,
   writeProfile,
 } from '../../src/runtime/model-profile.ts'
 import { makeTmp } from '../support/tmp.ts'
@@ -102,10 +104,10 @@ test('MP7 profileEnv：官方清空本地专属变量，本地设齐四个', () 
   } finally { t.cleanup() }
 })
 
-test('MP8 预设清单稳定（两个，id 不重复）', () => {
+test('MP8 预设清单稳定（四个，id 不重复）', () => {
   const ids = listProfiles().map((p) => p.id)
-  assert.deepEqual(ids, ['deepseek', 'strata'])
-  assert.equal(MODEL_PROFILES.length, 2)
+  assert.deepEqual(ids, ['deepseek', 'strata', 'llama-sage-q4', 'llama-sage-q8'])
+  assert.equal(MODEL_PROFILES.length, 4)
 })
 
 test('MP9 readProfileIfPresent：文件不存在返回 undefined（不接管 env）', () => {
@@ -116,5 +118,40 @@ test('MP9 readProfileIfPresent：文件不存在返回 undefined（不接管 env
     assert.equal(readProfileIfPresent(t.dir), undefined, '没有 profile 文件时不得接管环境变量')
     writeProfile(t.dir, 'strata')
     assert.equal(readProfileIfPresent(t.dir)?.id, 'strata', '文件存在时应返回选择')
+  } finally { t.cleanup() }
+})
+
+test('MP10 llama-sage-q4 / llama-sage-q8 读写、env 映射与 localFallback targetProfile', () => {
+  const t = makeTmp('prts-model-profile-')
+  try {
+    const q4 = writeProfile(t.dir, 'llama-sage-q4')
+    assert.equal(q4.id, 'llama-sage-q4')
+    assert.equal(q4.baseUrl, 'http://127.0.0.1:18080')
+    assert.equal(q4.model, 'sage-a1.5-q4')
+    assert.equal(q4.contextWindow, 131_072)
+    assert.equal(readProfile(t.dir).id, 'llama-sage-q4')
+
+    const q4Env = profileEnv(q4)
+    assert.equal(q4Env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:18080')
+    assert.equal(q4Env.PRTS_LLM_MODEL, 'sage-a1.5-q4')
+    assert.equal(q4Env.DSH_CONTEXT_WINDOW, '131072')
+    assert.equal(q4Env.DEEPSEEK_API_KEY, 'llama-local')
+
+    const q8 = writeProfile(t.dir, 'llama-sage-q8')
+    assert.equal(q8.id, 'llama-sage-q8')
+    assert.equal(q8.baseUrl, 'http://127.0.0.1:18080')
+    assert.equal(q8.model, 'sage-a1.5-q8')
+    assert.equal(q8.contextWindow, 65_536)
+    assert.equal(readProfile(t.dir).id, 'llama-sage-q8')
+
+    const q8Env = profileEnv(q8)
+    assert.equal(q8Env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:18080')
+    assert.equal(q8Env.PRTS_LLM_MODEL, 'sage-a1.5-q8')
+    assert.equal(q8Env.DSH_CONTEXT_WINDOW, '65536')
+    assert.equal(q8Env.DEEPSEEK_API_KEY, 'llama-local')
+
+    const fb = writeLocalFallback(t.dir, { targetProfile: 'llama-sage-q4' })
+    assert.equal(fb.targetProfile, 'llama-sage-q4')
+    assert.equal(readLocalFallback(t.dir, {}).targetProfile, 'llama-sage-q4')
   } finally { t.cleanup() }
 })

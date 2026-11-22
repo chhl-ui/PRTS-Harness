@@ -1,5 +1,6 @@
 /**
- * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」与「本地 Strata（128K 工作窗口）」之间选。
+ * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」「本地 Strata（128K 工作窗口）」与
+ * 「本地 llama.cpp · Sage-A1.5（Q4 128K / Q8 64K）」之间选。
  *
  * 为什么是「切 profile + 重启」而不是热切：`dsh-llm-deepseek-api-key` 把 provider id
  * 硬编码为 `deepseek-official`（`lib/index.js:47`），同一进程注册两个会互相覆盖；
@@ -9,7 +10,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export type ModelProfileId = 'deepseek' | 'strata'
+export type ModelProfileId = 'deepseek' | 'strata' | 'llama-sage-q4' | 'llama-sage-q8'
 
 export interface ModelProfile {
   id: ModelProfileId
@@ -26,12 +27,14 @@ export interface ModelProfile {
 }
 
 /**
- * 两个预设。
+ * 模型后端预设列表。
  *
- * **Strata 的 131072 是 2026-11-14 实测决定的「工作窗口」**：引擎容量是 262144
- * （`--max-context` 与 `/health` 的 `max_context` 同值），但本机多轮在 66K 级 prompt 上
- * 停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
- * 44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
+ * - **Strata 的 131072 是 2026-11-14 实测决定的「工作窗口」**：引擎容量是 262144
+ *   （`--max-context` 与 `/health` 的 `max_context` 同值），但本机多轮在 66K 级 prompt 上
+ *   停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
+ *   44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
+ * - **llama-sage-q4 / llama-sage-q8**：本机 `llama.cpp b12626 (CUDA 13.5)` + `Sage-A1.5`
+ *   混合专家 CPU/GPU 卸载预设（对应 `C:\local-llm\start-llama-sage-{q4,q8}.cmd`，默认 `18080` 端口）。
  *
  * 它不是引擎上限：引擎上限由启动探针从 `/models` 的 `meta.n_ctx` 读取并 clamp
  * （`docs/strata-local-integration-2026-11-14.md`）；profile 文件仍可覆盖，以实测为准。
@@ -54,6 +57,24 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'strata-local',
+  },
+  {
+    id: 'llama-sage-q4',
+    label: '本地 llama.cpp · Sage-A1.5 Q4（128K 高速档）',
+    baseUrl: 'http://127.0.0.1:18080',
+    model: 'sage-a1.5-q4',
+    contextWindow: 131_072,
+    keyFile: '',
+    placeholderKey: 'llama-local',
+  },
+  {
+    id: 'llama-sage-q8',
+    label: '本地 llama.cpp · Sage-A1.5 Q8（64K 高精档）',
+    baseUrl: 'http://127.0.0.1:18080',
+    model: 'sage-a1.5-q8',
+    contextWindow: 65_536,
+    keyFile: '',
+    placeholderKey: 'llama-local',
   },
 ]
 
