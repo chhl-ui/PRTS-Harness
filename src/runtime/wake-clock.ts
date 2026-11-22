@@ -29,6 +29,9 @@
  * 自停并留一次痕，**不自动恢复**——自动恢复等于把「一直失败」变成「一直重试」，
  * 那比停着更糟（费用与日志都会滚雪球）。
  */
+/** 「该说点什么」与统一沉默预算约束的后台时钟调度器。 */
+import type { SilenceBudget } from '../proactive/index.ts'
+
 /** 一条「该说点什么」的原因。 */
 export interface WakeReason {
   /**
@@ -96,6 +99,8 @@ export interface WakeClockDeps {
    * 不提供 = 不判（费用库没起或没配额度时的既有行为）。
    */
   canSpend?(): boolean
+  /** 统一沉默预算（ADR-09）：与对话内 proactive-recall 共享日上限、专注静默与退避。 */
+  silenceBudget?: SilenceBudget
 }
 
 export interface WakeClockStats {
@@ -446,7 +451,15 @@ export function attachWakeClock(deps: WakeClockDeps): WakeClock {
     // 无人回应到阈值 → 只留博士自己定的时间承诺：提醒是打扰，可以等博士回来；
     // 承诺是约定，迟到就是失约。
     const silentBlocked = silentLimit > 0 && stats.unanswered >= silentLimit
-    const eligible = silentBlocked ? due.filter((r) => r.kind === 'intent') : due
+    let eligible = silentBlocked ? due.filter((r) => r.kind === 'intent') : due
+    if (deps.silenceBudget !== undefined) {
+      const budget = deps.silenceBudget
+      eligible = eligible.filter((r) => budget.check({
+        channel: 'wake-clock',
+        nowMs: at,
+        isCommitment: r.kind === 'intent',
+      }).allow)
+    }
     if (eligible.length === 0) { stats.skipped += 1; return [] }
 
     // —— 费用闸门（V1-16）：额度用尽就不起这次离屏会话。
@@ -476,6 +489,9 @@ export function attachWakeClock(deps: WakeClockDeps): WakeClock {
     stats.lastReason = first
     dayCount += 1
     stats.failures = 0
+    try {
+      deps.silenceBudget?.recordFired({ channel: 'wake-clock', nowMs: at, refId: first.refId })
+    } catch { /* 预算记账失败不影响投递结论 */ }
 
     try { deps.onFired(first, at, typeof clockSessionId === 'string' ? clockSessionId : undefined) } catch (error) {
       // 留痕失败不改投递结论：话说出去了，就不能再当成没说过（否则会重复说）。

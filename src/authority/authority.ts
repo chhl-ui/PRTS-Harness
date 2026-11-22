@@ -6,8 +6,16 @@ import type { AuditActor, AuditEvent, SessionRow } from '../audit/index.ts'
 import { raise } from './errors.ts'
 import { cap, capabilityKey, parseCapability } from './capability.ts'
 import { isWithin, normalizePath, realpathBestEffort } from './paths.ts'
+import { classifyTaintCrossBoundary, type TaintRecord } from './taint-matrix.ts'
 import { DEFAULT_READ_ONLY_SUBPATHS } from './types.ts'
-import type { AuthorityConfig, Capability, Decision, GrantView, ToolCall } from './types.ts'
+import type {
+  AuthorityConfig,
+  Capability,
+  Decision,
+  GrantView,
+  ToolCall,
+  VerifierSessionOptions,
+} from './types.ts'
 
 const OWNER: AuditActor = { kind: 'owner' }
 const AUTH: AuditActor = { kind: 'system', component: 'authority' }
@@ -32,6 +40,12 @@ export class Authority {
   private readonly readOnlySubpaths: string[]
   /** 联网白名单（host 或 *.host），见 hostAllowed。 */
   private readonly netAllowHosts: string[]
+  private readonly verifierBarriers = new Map<string, {
+    workDir: string
+    allowReadPaths: string[]
+    denyReadPaths: string[]
+  }>()
+  private readonly sessionTaints = new Map<string, TaintRecord[]>()
   private readonly now: () => number
 
   /**
@@ -66,9 +80,131 @@ export class Authority {
     })
   }
 
-  /** 释放会话：写事件、投影置 released_at_ms。行保留（审计只追加）。 */
+  /** 释放会话：写事件、投影置 released_at_ms，并清除 Clean-Room 读屏障与会话污点。 */
   releaseSession(sessionId: string): void {
+    this.verifierBarriers.delete(sessionId)
+    this.sessionTaints.delete(sessionId)
     this.audit.releaseSession(AUTH, sessionId)
+  }
+
+  /**
+   * 标记会话已被 `'external'` 不可信输入污点化（ADR-15 / E4）：
+   * 命中后不阻断工作区内正常计算，但跨边界动作强制旁路持久 Grant 与网络白名单并升为 Ask。
+   */
+  markSessionTainted(
+    sessionId: string,
+    input: { source: string; taintId?: string; note?: string },
+  ): TaintRecord {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+      raise('INVALID_INPUT', 'taint sessionId must be a non-empty string')
+    }
+    if (input === null || typeof input !== 'object' || typeof input.source !== 'string' || input.source.trim() === '') {
+      raise('INVALID_INPUT', 'taint source must be a non-empty string')
+    }
+    const taintId = typeof input.taintId === 'string' && input.taintId.trim() !== ''
+      ? input.taintId.trim()
+      : `taint-${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const rec: TaintRecord = {
+      taintId,
+      sessionId,
+      source: input.source.trim(),
+      trust: 'external',
+      ...(typeof input.note === 'string' && input.note.trim() !== '' ? { note: input.note.trim() } : {}),
+      markedAtMs: this.now(),
+    }
+    const list = this.sessionTaints.get(sessionId) ?? []
+    const idx = list.findIndex((item) => item.taintId === taintId)
+    if (idx >= 0) {
+      list[idx] = rec
+    } else {
+      list.push(rec)
+    }
+    this.sessionTaints.set(sessionId, list)
+    return { ...rec }
+  }
+
+  /** 固定所有者通道：解除指定（或全部）外部污点标记；model/system 一律 FORBIDDEN。 */
+  clearSessionTaint(actor: { kind: string }, sessionId: string, taintId?: string): number {
+    if (actor?.kind !== 'owner') {
+      raise('FORBIDDEN', 'only owner may clear session taint')
+    }
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+      raise('INVALID_INPUT', 'taint sessionId must be a non-empty string')
+    }
+    const list = this.sessionTaints.get(sessionId)
+    if (list === undefined || list.length === 0) return 0
+    if (taintId === undefined) {
+      this.sessionTaints.delete(sessionId)
+      return list.length
+    }
+    const next = list.filter((item) => item.taintId !== taintId)
+    const removed = list.length - next.length
+    if (next.length === 0) {
+      this.sessionTaints.delete(sessionId)
+    } else {
+      this.sessionTaints.set(sessionId, next)
+    }
+    return removed
+  }
+
+  /** 查询会话当前活跃污点列表（只读副本）。 */
+  sessionTaintsOf(sessionId: string): readonly TaintRecord[] {
+    return (this.sessionTaints.get(sessionId) ?? []).map((t) => ({ ...t }))
+  }
+
+  /** 会话当前是否带有 `'external'` 污点标记。 */
+  isSessionTainted(sessionId: string): boolean {
+    const list = this.sessionTaints.get(sessionId)
+    return list !== undefined && list.length > 0
+  }
+
+  /**
+   * 注册 Clean-Room Verifier 盲验子会话（ADR-06 / P2-b）：
+   * - 复用子会话身份与 W2 写隔离（仅可写 workDir，屏蔽全局 grant）；
+   * - 挂载内存读屏障：denyReadPaths（Worker 源码/草稿）恒优先于 allow 与 workDir。
+   */
+  registerVerifierSession(sessionId: string, opts: VerifierSessionOptions): void {
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      raise('INVALID_INPUT', 'verifier sessionId must be a non-empty string')
+    }
+    if (opts === null || typeof opts !== 'object' || typeof opts.workDir !== 'string' || opts.workDir.trim() === '') {
+      raise('INVALID_INPUT', 'verifier workDir must be a non-empty path')
+    }
+    const workDir = realpathBestEffort(opts.workDir)
+    const allowReadPaths = opts.allowReadPaths.map(realpathBestEffort)
+    const denyReadPaths = opts.denyReadPaths.map(realpathBestEffort)
+    this.registerSessionRoots(sessionId, [workDir], opts.parentSession)
+    this.verifierBarriers.set(sessionId, { workDir, allowReadPaths, denyReadPaths })
+  }
+
+  /** 是否处于活跃的 Clean-Room Verifier 隔离态。 */
+  isVerifierSession(sessionId: string): boolean {
+    return this.verifierBarriers.has(sessionId) && this.isSubagentSession(sessionId)
+  }
+
+  /** 查询 Clean-Room Verifier 隔离工作目录。 */
+  verifierWorkDir(sessionId: string): string | undefined {
+    return this.verifierBarriers.get(sessionId)?.workDir
+  }
+
+  /**
+   * Clean-Room Verifier 读路径核验：放行返回 undefined，拒绝返回同步理由串。
+   * 判定优先级：denyReadPaths（Worker 源码/草稿）> workDir > allowReadPaths。
+   */
+  checkVerifierRead(sessionId: string, targetPath: string): string | undefined {
+    const barrier = this.verifierBarriers.get(sessionId)
+    if (barrier === undefined) return undefined
+    const rp = realpathBestEffort(targetPath)
+    if (barrier.denyReadPaths.some((d) => isWithin(rp, d))) {
+      return `fs.read denied: ${targetPath} is blocked by clean-room verifier barrier (worker source/draft)`
+    }
+    if (isWithin(rp, barrier.workDir)) {
+      return undefined
+    }
+    if (barrier.allowReadPaths.length > 0 && !barrier.allowReadPaths.some((a) => isWithin(rp, a))) {
+      return `fs.read denied: ${targetPath} is outside clean-room verifier read allowlist`
+    }
+    return undefined
   }
 
   /** 是否活跃子会话（已注册、kind=subagent、未释放）。 */
@@ -240,6 +376,7 @@ export class Authority {
     sessionId: string,
   ): CapResult {
     const p = parseCapability(c)
+    const tainted = this.isSessionTainted(sessionId)
     switch (p.kind) {
       case 'fs.read': {
         // 读侧保护：protectedRoots（数据根、密钥目录）对模型不可读。
@@ -248,6 +385,10 @@ export class Authority {
         const rp = realpathBestEffort(p.arg)
         if (this.protectedRoots.some((r) => isWithin(rp, r))) {
           return { kind: 'deny', reason: `fs.read denied: ${p.arg} is inside protected root` }
+        }
+        const verifierDenial = this.checkVerifierRead(sessionId, rp)
+        if (verifierDenial !== undefined) {
+          return { kind: 'deny', reason: verifierDenial }
         }
         if (this.spillRoots.some((r) => isWithin(rp, r))) {
           return { kind: 'allow', via: 'policy' }
@@ -272,6 +413,9 @@ export class Authority {
           const scoped = this.decideSessionScoped(sessionId, rp)
           if (scoped === 'deny') return { kind: 'deny', reason: 'fs.write denied: subagent session' }
           return { kind: 'allow', via: 'policy' }
+        }
+        if (tainted) {
+          return { kind: 'ask', reason: `[taint:external] fs.write outside workspace requires per-call approval: ${p.arg}` }
         }
         const g = grants.find((g) => g.capability.startsWith('fs.write:')
           && isWithin(rp, realpathBestEffort(g.capability.slice('fs.write:'.length))))
@@ -298,11 +442,17 @@ export class Authority {
           && !this.inSessionRoots(row, rp)) {
           return { kind: 'deny', reason: 'fs.delete denied: subagent session' }
         }
-        return { kind: 'ask', reason: `fs.delete requires per-call approval: ${p.arg}` }
+        const delReason = `fs.delete requires per-call approval: ${p.arg}`
+        return { kind: 'ask', reason: tainted ? `[taint:external] ${delReason}` : delReason }
       }
-      case 'system':
-        return { kind: 'ask', reason: `system:${p.arg} requires per-call approval` }
+      case 'system': {
+        const sysReason = `system:${p.arg} requires per-call approval`
+        return { kind: 'ask', reason: tainted ? `[taint:external] ${sysReason}` : sysReason }
+      }
       case 'net': {
+        if (tainted) {
+          return { kind: 'ask', reason: `[taint:external] net egress requires per-call approval: ${c}` }
+        }
         // 白名单优先于 grant：常用域名不该每次弹审批。
         // 白名单为空时行为与改动前完全一致（全部 ask）。
         if (this.hostAllowed(p.arg)) return { kind: 'allow', via: 'policy' }
@@ -312,6 +462,9 @@ export class Authority {
       }
       case 'exec':
       case 'tool': {
+        if (tainted && classifyTaintCrossBoundary(p.kind, p.arg, false) === 'high-privilege-mutation') {
+          return { kind: 'ask', reason: `[taint:external] high-privilege mutation requires per-call approval: ${c}` }
+        }
         const g = grants.find((g) => g.capability === c)
         if (g) return { kind: 'allow', via: 'grant', grantId: g.grantId }
         return { kind: 'ask', reason: `no active grant for ${c}` }

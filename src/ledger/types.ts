@@ -5,7 +5,7 @@ export type TaskId = string & { readonly __brand: 'TaskId' }
 export type Actor =
   | { kind: 'owner' }
   | { kind: 'model'; sessionId: string }
-  | { kind: 'system'; component: 'verifier' | 'budget' | 'stop' | 'recovery' }
+  | { kind: 'system'; component: 'verifier' | 'budget' | 'stop' | 'recovery' | 'authority' }
 
 export type TaskPhase =
   | 'draft'

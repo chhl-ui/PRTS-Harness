@@ -20,6 +20,7 @@ import {
   attachAuthorityGuard, resolveSandboxMode,
   type ApprovalBridge, type PendingApproval,
 } from './authority-wiring.ts'
+import { createEgressFirewall, type EgressFirewall } from './egress-firewall.ts'
 import { attachLedgerHooks } from './ledger-wiring.ts'
 export type { ApprovalBridge, PendingApproval } from './authority-wiring.ts'
 import { createMemoryTools } from './memory-tools.ts'
@@ -31,6 +32,10 @@ import { createSkillTools } from './skill-tools.ts'
 import { attachIntentTrigger } from './intent-trigger.ts'
 import { attachMemoryInjection } from './memory-inject.ts'
 import { attachAssembly } from './assembly.ts'
+import {
+  attachEphemeralTail, DEFAULT_EPHEMERAL_CHAINS,
+  type EphemeralTailContext, type EphemeralTailLlmLike,
+} from './ephemeral-tail.ts'
 import { buildTier1SnapshotFromMemory } from './tier1-snapshot.ts'
 import { attachSkillInjection } from './skill-inject.ts'
 import { attachEmotionInjection } from './emotion-inject.ts'
@@ -38,6 +43,15 @@ import { attachSessionRecall } from './session-recall.ts'
 import { attachProactiveRecall } from './proactive-recall.ts'
 import { attachTaskReminder } from './task-reminder.ts'
 import { createSubtaskTool } from './subtask.ts'
+import { createBackgroundActorPool, type BackgroundActorPool } from './background-actors.ts'
+import {
+  attachForegroundGpuLock, createLocalGpuMutex, shouldEnableLocalGpuMutex,
+  type LocalGpuMutex,
+} from './gpu-mutex.ts'
+import {
+  attachOwnerUiSync, createOwnerUiReceiptQueue,
+  type OwnerUiReceiptQueue, type OwnerUiSyncContext,
+} from './owner-ui-sync.ts'
 import { resolveTokenBudget } from './token-budget.ts'
 import {
   resolveCompactionBudget, compactionBudgetWarning, headroomForWindow,
@@ -59,9 +73,16 @@ import { createAbsenceSignal } from './emotion-absence.ts'
 import { createMemoryRecallSignal, attachFailureMention } from './emotion-memory.ts'
 import { Authority } from '../authority/index.ts'
 import { AuditLog } from '../audit/index.ts'
-import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
+import {
+  openProactiveStore, createSilenceBudget, resolveSilenceBudgetConfig,
+  type ProactiveStore, type SilenceBudget,
+} from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
-import { openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost, type CostStore } from '../cost/index.ts'
+import {
+  openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost,
+  createCostArbiter, resolveArbiterConfigFromEnv,
+  type CostArbiter, type CostStore,
+} from '../cost/index.ts'
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { installAnthropicSseCompat } from './anthropic-sse-compat.ts'
@@ -202,6 +223,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   ledger: Ledger
   authority: Authority
   approvalBridge: ApprovalBridge
+  /** 出境凭据防火墙（E6 / ADR-15 / P2-d）。 */
+  egressFirewall: EgressFirewall
   /** 本次实际注册的 prts_task_* 工具名（注册回执，不是手写常量）。 */
   toolNames: readonly string[]
   /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
@@ -214,6 +237,16 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   cost?: CostStore
   /** V1-16 费用闸门配置（`PRTS_COST_CAP_USD` / `PRTS_COST_SINCE` 的解析结果）。 */
   costCap: CostCapConfig
+  /** 五路预算分桶仲裁器（ADR-22 / P1-f）。 */
+  arbiter: CostArbiter
+  /** 本机单卡 GPU 硬互斥锁（ADR-22 / P1-f）。 */
+  gpuMutex: LocalGpuMutex
+  /** 统一沉默预算（ADR-09 / P1-f）。 */
+  silenceBudget: SilenceBudget
+  /** 后台 Actor 池与非阻塞挂起调度器（ADR-04 / P1-f）。 */
+  backgroundActors: BackgroundActorPool
+  /** 所有者直操控制面板的 Tier 2 同步回执队列（ADR-14 / P2-a）。 */
+  ownerUiReceipts: OwnerUiReceiptQueue
   /**
    * 模型后端探活（同一口径的复用点）：`chat.ts` 在回合停滞时用它把
    * 「后端没起来」与「模型在生成」分开。返回值含 baseUrl 与失败原因。
@@ -605,8 +638,37 @@ async function wireBootedRuntime(params: {
     throw new Error('prts: tools 服务缺失或不可用，无法挂载 K2a 守卫，拒绝以无守卫状态启动')
   }
 
-  // K2a 守卫 + read-only 档位拦截 + E3 审批桥（实现见 src/runtime/authority-wiring.ts）。
-  const authorityWiring = attachAuthorityGuard(ctx, tools, authority)
+  const arbiter = createCostArbiter({
+    ...(cost === undefined ? {} : { cost }),
+    globalCap: costGateConfig,
+    ...resolveArbiterConfigFromEnv(),
+  })
+  const gpuMutex = createLocalGpuMutex({
+    enabled: shouldEnableLocalGpuMutex(o.dataRoot),
+  })
+  const backgroundActors = createBackgroundActorPool({
+    ctx: ctx as unknown as { get(name: string): unknown },
+    authority,
+    ledger,
+    workspace: o.workspace,
+    dataRoot: o.dataRoot,
+    provider: 'deepseek-official',
+    model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    arbiter,
+    gpuMutex,
+  })
+  const foregroundGpuLock = attachForegroundGpuLock(
+    ctx as unknown as { on(name: string, fn: (...args: any[]) => any, options?: { global?: boolean; prepend?: boolean }): () => void },
+    gpuMutex,
+    { isBackgroundSession: (sid) => backgroundActors.isBackgroundSession(sid) },
+  )
+
+  const egressFirewall = createEgressFirewall({ dataRoot: o.dataRoot })
+  // K2a 守卫 + read-only 档位拦截 + E3 审批桥 + 后台 Actor 非阻塞挂起 + P2-d 污点/Egress（实现见 src/runtime/authority-wiring.ts）。
+  const authorityWiring = attachAuthorityGuard(ctx, tools, authority, {
+    onBackgroundUnauthorized: (req) => backgroundActors.handleUnauthorized(req),
+    egressFirewall,
+  })
   const { approvalBridge } = authorityWiring
 
   /** T2：stepNo 单点分配器——自动记账与模型侧 prts_task_begin_step 共用，避免撞号。 */
@@ -651,6 +713,11 @@ async function wireBootedRuntime(params: {
       .trim()
   }
 
+  const silenceBudget = createSilenceBudget({
+    ...resolveSilenceBudgetConfig(),
+    ...(memory === undefined ? {} : { lastOwnerTurnAtMs: () => memory.lastOwnerTurnAtMs() }),
+  })
+
   const offMemoryTurn = memory === undefined ? undefined : events?.on('agent/inbox/claimed', ((payload: unknown) => {
     try {
       const p = payload as {
@@ -662,13 +729,21 @@ async function wireBootedRuntime(params: {
       if (typeof sessionId !== 'string' || sessionId === '') return
       const text = extractText(p.message?.content)
       if (text === '') return
+      const nowMs = Date.now()
+      if (
+        !sessionId.startsWith('prts-clock-')
+        && !sessionId.startsWith('subtask-')
+        && !backgroundActors.isBackgroundSession(sessionId)
+      ) {
+        silenceBudget.recordOwnerActivity(nowMs)
+      }
       memory?.recordTurn({
         actor: 'system',
         sessionId,
         turnIndex: typeof p.turn === 'number' ? p.turn : 0,
         speaker: 'user',
         text,
-        occurredAtMs: Date.now(),
+        occurredAtMs: nowMs,
       })
     } catch (error) {
       console.error(`[prts] memory recordTurn failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -875,6 +950,13 @@ async function wireBootedRuntime(params: {
   })
   let registeredToolCount = 0
   let intentTrigger: ReturnType<typeof attachIntentTrigger> | undefined
+  // P1-a：Tier 3 真瞬态尾巴默认开启（PRTS_EPHEMERAL_TAIL=off 时退回持久化追加路径）。
+  const ephemeralTailEnabled = (process.env.PRTS_EPHEMERAL_TAIL ?? '').toLowerCase() !== 'off'
+  const ephemeralTail = ephemeralTailEnabled
+    ? attachEphemeralTail(ctx as unknown as EphemeralTailContext, {
+        getLlm: () => (ctx as unknown as { get(n: string): unknown }).get('llm') as EphemeralTailLlmLike | undefined,
+      })
+    : undefined
   const assembly = attachAssembly(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -907,12 +989,25 @@ async function wireBootedRuntime(params: {
       ...(memory === undefined
         ? {}
         : { record: (input: Parameters<MemoryStore['recordInjection']>[0]) => { memory.recordInjection(input) } }),
+      ...(ephemeralTail === undefined
+        ? {}
+        : {
+            ephemeralChains: DEFAULT_EPHEMERAL_CHAINS,
+            onEphemeralTail: (sid, msgs) => { ephemeralTail.set(sid, msgs) },
+          }),
       // 「投递成功才留痕」的跨链接线：装配器报出**裁剪后仍保留**的链，
       // 只有 intent 链还在，到期提醒才算真的送到了模型眼前。
       onDelivered: (chains, sessionId) => {
         if (chains.includes('intent')) intentTrigger?.markDelivered(sessionId)
       },
     },
+  )
+
+  // P2-a / ADR-14：控制面板直操同步回执（[owner-ui] 进 Tier 2，不参与 Tier 3 裁剪或瞬态剥离）。
+  const ownerUiReceipts = createOwnerUiReceiptQueue()
+  const ownerUiSync = attachOwnerUiSync(
+    ctx as unknown as OwnerUiSyncContext,
+    ownerUiReceipts,
   )
 
   // V1-09：模型侧全套七个动作（2026-11-09 放开，见 skills/store.ts 头注释）。
@@ -1182,6 +1277,7 @@ async function wireBootedRuntime(params: {
       store: memory,
       mentions: proactiveMentions,
       enabled: process.env.PRTS_PROACTIVE !== 'off',
+      silenceBudget,
     },
   )
 
@@ -1229,6 +1325,8 @@ async function wireBootedRuntime(params: {
     : ollamaProbe
   const memoryScheduler = (memory === undefined || process.env.PRTS_CONSOLIDATE === 'off') ? undefined : attachMemoryScheduler({
     store: memory,
+    gpuMutex,
+    arbiter,
     events: events as { on(name: string, fn: (payload: unknown) => void): () => void } | undefined,
     ...(consolidateModel === undefined ? {} : {
       generator: async () => (await consolidateProbe())
@@ -1377,38 +1475,49 @@ async function wireBootedRuntime(params: {
         factIdleDays: envNum('PRTS_CLOCK_FACT_IDLE_DAYS', 14),
         factMinImportance: resolveFactMinImportance(),
       }),
-      // V1-16 费用闸门：额度用尽时自主开口也跳过。与 chat 回合共用同一个判定
-      // （`checkCostGate`）——两处各写一套「超没超」必然漂移。
-      canSpend: () => checkCostGate(cost, costGateConfig).ok,
+      // V1-16 费用闸门 + 五路仲裁 + 本机 GPU 互斥检查：前台推流或额度用尽时不打断或抢占。
+      canSpend: () => checkCostGate(cost, costGateConfig).ok
+        && arbiter.check('proactive-wake').ok
+        && !gpuMutex.isForegroundBusy(),
+      silenceBudget,
       deliver: async (reason) => {
-        const agents = ctx.get('agents') as {
-          create(o: unknown): Promise<{
-            agent: { followup(m: unknown): void | Promise<void>; whenIdle?(): Promise<void> }
-            dispose(): Promise<void>
-          }>
-        } | undefined
-        if (agents === undefined) throw new Error('wake-clock: agents service unavailable')
-        const sessionId = `prts-clock-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
-        const handle = await agents.create({
-          sessionId,
-          meta: { cwd: o.workspace },
-          // 与 `/dispatch` 同一取法（chat-serve 的 dispatch 也是硬编码 provider）。
-          // provider id 硬编码是既有事实（TODO.md §I），profile 化了要一起改。
-          agentOptions: { provider: 'deepseek-official', model: clockModel },
-          // 机制边界：这次会话只看见白名单里的工具（`clock-tools.ts`）。
-          // `PRTS_CLOCK_TOOLS=off` 时 clockSetup 为 undefined，退回旧的全量工具面。
-          ...(clockSetup === undefined ? {} : { setup: clockSetup }),
-        } as never)
+        const lease = arbiter.acquire('proactive-wake')
+        if (!lease.ok) throw new Error(lease.message)
+        let gpuRelease: (() => void) | undefined
         try {
-          await handle.agent.followup(createUserMessage({
-            content: [{ type: 'text', text: clockPrompt(reason) }],
-            source: { kind: 'user' },
-          }))
-          if (handle.agent.whenIdle !== undefined) await handle.agent.whenIdle()
+          gpuRelease = await gpuMutex.acquireBackground('wake-clock')
+          const agents = ctx.get('agents') as {
+            create(o: unknown): Promise<{
+              agent: { followup(m: unknown): void | Promise<void>; whenIdle?(): Promise<void> }
+              dispose(): Promise<void>
+            }>
+          } | undefined
+          if (agents === undefined) throw new Error('wake-clock: agents service unavailable')
+          const sessionId = `prts-clock-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
+          const handle = await agents.create({
+            sessionId,
+            meta: { cwd: o.workspace },
+            // 与 `/dispatch` 同一取法（chat-serve 的 dispatch 也是硬编码 provider）。
+            // provider id 硬编码是既有事实（TODO.md §I），profile 化了要一起改。
+            agentOptions: { provider: 'deepseek-official', model: clockModel },
+            // 机制边界：这次会话只看见白名单里的工具（`clock-tools.ts`）。
+            // `PRTS_CLOCK_TOOLS=off` 时 clockSetup 为 undefined，退回旧的全量工具面。
+            ...(clockSetup === undefined ? {} : { setup: clockSetup }),
+          } as never)
+          try {
+            await handle.agent.followup(createUserMessage({
+              content: [{ type: 'text', text: clockPrompt(reason) }],
+              source: { kind: 'user' },
+            }))
+            if (handle.agent.whenIdle !== undefined) await handle.agent.whenIdle()
+          } finally {
+            await handle.dispose()
+          }
+          return sessionId
         } finally {
-          await handle.dispose()
+          gpuRelease?.()
+          lease.release()
         }
-        return sessionId
       },
       onFired: (reason, nowMs, sessionId) => {
         if (reason.kind === 'intent') {
@@ -1526,6 +1635,7 @@ async function wireBootedRuntime(params: {
     ledger,
     authority,
     approvalBridge,
+    egressFirewall,
     /** 记忆库句柄（打不开时为 undefined；chat 的所有者记忆命令据此报不可用）。 */
     memory,
     /** 人格、技能、情绪库共享单句柄（P0.5-c：owner 命令复用，不再自开短连接）。 */
@@ -1559,11 +1669,18 @@ async function wireBootedRuntime(params: {
     /** V1-16 费用句柄与闸门配置：所有者通道的 `/cost` 与「超限不发」都用它们。 */
     cost,
     costCap: costGateConfig,
+    /** 五路预算仲裁、本机 GPU 互斥锁、统一沉默预算与后台 Actor 池（P1-f）。 */
+    arbiter,
+    gpuMutex,
+    silenceBudget,
+    backgroundActors,
+    ownerUiReceipts,
     /** 模型后端探活：启动时已探过一次，chat 的停滞提示复用它。 */
     probeModelBackend: modelProbe,
     sandboxBackend: backend,
     sandboxModeFor: (session: unknown) => resolveSandboxMode(ctx, session),
     dispose: async () => {
+      foregroundGpuLock.dispose()
       authorityWiring.dispose()
       ledgerHooks.dispose()
       lastCacheReadBySession.clear()
@@ -1571,6 +1688,8 @@ async function wireBootedRuntime(params: {
       offMemoryAssistantStream?.()
       offMemoryTurnStop?.()
       assembly?.dispose()
+      ownerUiSync.dispose()
+      ephemeralTail?.dispose()
       memoryInjection?.dispose()
       failureMention?.dispose()
       sessionRecall?.dispose()
@@ -1580,8 +1699,8 @@ async function wireBootedRuntime(params: {
       proactiveMentions?.close()
       taskReminder?.dispose()
       reminders?.close()
-      // 等在飞的一轮收口再关库（dispose 自己有 5s 上限）：
-      // 否则「库已关、巩固还在跑」会把正常退出写成 run failed。
+      // 先收口后台 Actor 池与巩固调度，避免其仍在写 ledger / memory / cost 时关闭连接。
+      await backgroundActors.dispose()
       await memoryScheduler?.dispose()
       // 先停时钟再关库：tick 里要读 dueIntents / ledger.list，库关了还在跑会抛错。
       clock?.stop()

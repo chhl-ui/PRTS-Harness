@@ -8,7 +8,9 @@
  * 3. `tools/pre-execute` 只对 `decide().kind === 'ask'` 发起审批，并把 capabilities 暂存
  *    进 `ApprovalBridge`，供所有者应答时按 `callId` 取回写出 once 记录。
  */
-import { classify, type Authority } from '../authority/index.ts'
+import { isAbsolute, resolve } from 'node:path'
+import { classify, isHighPrivilegeMutationTool, type Authority } from '../authority/index.ts'
+import type { EgressFirewall } from './egress-firewall.ts'
 
 /**
  * pre-execute 阶段算出、等审批时暂存的一次性能力快照。
@@ -39,6 +41,26 @@ export interface ApprovalBridge {
 
 export interface AuthorityGuardTools {
   guard(guard: (execution: unknown) => string | undefined): () => void
+}
+
+export interface BackgroundUnauthorizedRequest {
+  sessionId: string
+  callId: string
+  tool: string
+  capabilities: readonly string[]
+  reason: string
+  decisionKind: 'ask' | 'deny'
+}
+
+export interface AuthorityGuardOptions {
+  /**
+   * 后台 Actor 会话在 pre-execute 遇到 `ask` / `deny` 时的非阻塞拦截回调（ADR-04 / P1-f）。
+   * 返回 true 表示已接管处理（记 blocked + 推动作卡），pre-execute 跳过前景阻塞审批并放行至
+   * `tools.guard` 执行同步拒绝；返回 false 按前台既有逻辑走。
+   */
+  onBackgroundUnauthorized?: (req: BackgroundUnauthorizedRequest) => boolean
+  /** Egress 出境凭据防火墙（ADR-15 / E6 / P2-d）。 */
+  egressFirewall?: EgressFirewall
 }
 
 export interface AuthorityWiring {
@@ -75,10 +97,45 @@ function isWriteOrDeleteCapability(c: string): boolean {
   return c.startsWith('fs.write:') || c.startsWith('fs.delete:')
 }
 
+function guardedCapabilitiesFor(
+  authority: Authority,
+  sessionId: string,
+  toolName: string,
+  args: unknown,
+): string[] {
+  const tainted = sessionId !== '' && authority.isSessionTainted(sessionId)
+  return classify(toolName, args).filter((c) => {
+    if (isGuardedCapability(c)) return true
+    return tainted && c.startsWith('tool:') && isHighPrivilegeMutationTool(c.slice('tool:'.length))
+  })
+}
+
+function guardVerifierDiscoveryTool(
+  authority: Authority,
+  sessionId: string,
+  toolName: string,
+  args: unknown,
+): string | undefined {
+  if (toolName !== 'glob' && toolName !== 'grep' && toolName !== 'working_directory') {
+    return undefined
+  }
+  if (args === null || typeof args !== 'object') return undefined
+  const a = args as Record<string, unknown>
+  const rawTarget = toolName === 'working_directory' ? (a.cd ?? a.path) : a.path
+  if (typeof rawTarget !== 'string' || rawTarget.trim() === '') return undefined
+  const workDir = authority.verifierWorkDir(sessionId)
+  if (workDir === undefined) {
+    return 'fs.read denied: clean-room verifier workDir missing'
+  }
+  const resolved = isAbsolute(rawTarget) ? rawTarget : resolve(workDir, rawTarget)
+  return authority.checkVerifierRead(sessionId, resolved)
+}
+
 export function attachAuthorityGuard(
   ctx: unknown,
   tools: AuthorityGuardTools,
   authority: Authority,
+  options: AuthorityGuardOptions = {},
 ): AuthorityWiring {
   const detachGuard = tools.guard((execution) => {
     const exec = execution as {
@@ -88,19 +145,30 @@ export function attachAuthorityGuard(
       readonly agent?: { session?: { id?: string } }
     }
     try {
-      // K2a + K2b(net)：目前判文件系统与联网能力。exec / system / tool 仍不判：
-      // K2a 对 pwsh 只能整体放行或整体拒绝（命令体内的写/删识别不了，见
-      // src/authority/index.ts 头注释），整体拒绝会让 test/runtime/runtime.test.ts
-      // 的 R2（pwsh 写区内文件并断言存在）必红，而且那不是真正的安全边界。
-      const capabilities = classify(exec.name, exec.arguments).filter(isGuardedCapability)
+      const sessionId = exec.agent?.session?.id ?? ''
+      if (sessionId !== '' && authority.isVerifierSession(sessionId)) {
+        const discoveryDenial = guardVerifierDiscoveryTool(authority, sessionId, exec.name, exec.arguments)
+        if (discoveryDenial !== undefined) return discoveryDenial
+      }
+      // K2a + K2b(net) + P2-d(taint 高权工具 + Egress 防火墙)
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, exec.arguments)
       if (capabilities.length === 0) return undefined
+      if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
+        const eg = options.egressFirewall.inspect({
+          target: 'tool-egress',
+          tool: exec.name,
+          payload: exec.arguments,
+          sessionId,
+        })
+        if (eg.action !== 'allow') return eg.reason
+      }
       // /sandbox view（read-only）下 fs 写/删一律拒。
       if (capabilities.some(isWriteOrDeleteCapability)
         && resolveSandboxMode(ctx, exec.agent?.session) === 'read-only') {
         return 'prts: 会话处于仅可查看（read-only）档，fs 写/删不可用（/sandbox edit 恢复）'
       }
       return authority.guard({
-        sessionId: exec.agent?.session?.id ?? '',
+        sessionId,
         callId: String(exec.callId),
         tool: exec.name,
         capabilities,
@@ -141,16 +209,39 @@ export function attachAuthorityGuard(
         readonly arguments: unknown
         readonly agent?: { session?: { id?: string } }
       }
-      const capabilities = classify(exec.name, exec.arguments).filter(isGuardedCapability)
+      const sessionId = exec.agent?.session?.id ?? ''
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, exec.arguments)
       if (capabilities.length === 0) return next()
+      // Egress 命中凭据的调用守卫必阻断，不弹无意义审批
+      if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
+        const eg = options.egressFirewall.inspect({
+          target: 'tool-egress',
+          tool: exec.name,
+          payload: exec.arguments,
+          sessionId,
+        })
+        if (eg.action !== 'allow') return next()
+      }
       // 只读档下的写/删不问人：问了守卫照样拒，白制造一次审批。
       if (capabilities.some(isWriteOrDeleteCapability)
         && resolveSandboxMode(ctx, exec.agent?.session) === 'read-only') {
         return next()
       }
-      const sessionId = exec.agent?.session?.id ?? ''
       const callId = String(exec.callId)
       const decision = authority.decide({ sessionId, callId, tool: exec.name, capabilities })
+      if (
+        (decision.kind === 'ask' || decision.kind === 'deny')
+        && options.onBackgroundUnauthorized?.({
+          sessionId,
+          callId,
+          tool: exec.name,
+          capabilities,
+          reason: decision.reason,
+          decisionKind: decision.kind,
+        }) === true
+      ) {
+        return next()
+      }
       if (decision.kind !== 'ask') return next()
       pendingApprovals.set(callId, { sessionId, callId, tool: exec.name, capabilities })
       return { kind: 'ask', reason: decision.reason }

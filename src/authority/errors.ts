@@ -1,4 +1,4 @@
-export type AuthorityErrorCode = 'INVALID_INPUT'
+export type AuthorityErrorCode = 'INVALID_INPUT' | 'FORBIDDEN'
 
 export class AuthorityError extends Error {
   readonly code: AuthorityErrorCode

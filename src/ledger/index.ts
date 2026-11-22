@@ -19,6 +19,21 @@ export { Ledger } from './ledger.ts'
 export { LedgerError } from './errors.ts'
 export { canonicalJson, eventHash, sha256hex, ZERO_HASH } from '../chain/index.ts'
 export { applyEvent, usageExceeded } from './fold.ts'
+export {
+  REQUIRED_REPRO_FIELDS,
+  checkReproCompleteness,
+  buildLineageDag,
+} from './lineage.ts'
+export type {
+  RequiredReproField,
+  ReproCompletenessResult,
+  LineageNodeKind,
+  LineageNode,
+  LineageEdgeKind,
+  LineageEdge,
+  IncompleteEvidenceItem,
+  ResearchLineageDag,
+} from './lineage.ts'
 export type { BudgetShape, UsageShape } from './fold.ts'
 export type { LedgerErrorCode } from './errors.ts'
 export type {

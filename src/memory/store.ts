@@ -52,14 +52,59 @@ import {
   type WritebackConflict,
   type WritebackScope,
 } from './optimistic-writeback.ts'
+import {
+  compileCognitiveProjections,
+  type CompileCognitiveOptions,
+} from './cognitive-compiler.ts'
+import {
+  compilePolicyRules,
+  listActivePolicyRules,
+  type CompilePolicyOptions,
+  type ListPolicyOptions,
+} from './policy-mem.ts'
+import {
+  compileTimeline,
+  queryTimeline,
+  type CompileTimelineOptions,
+  type QueryTimelineOptions,
+} from './timeline.ts'
 import { coerceSourceTrust, isValidSourceTrust, minSourceTrust } from './trust.ts'
+import {
+  compileWorldModel,
+  getWorldStateHistory,
+  listActiveWorldStates,
+  type CompileWorldModelOptions,
+  type ListWorldStatesOptions,
+} from './world-model.ts'
 import type {
-  ActorKind, AssertFactInput, ConfirmationBasis, CreateIntentInput, FactMeta, ImportStats, InjectionRecord, IntentRow,
-  IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, PinnedFactView, Provenance, RecallPath,
+  ActorKind, AssertFactInput, CognitiveCompileResult, CompileStageResult, ConfirmationBasis, CreateIntentInput,
+  FactMeta, ImportStats, InjectionRecord, IntentRow,
+  IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, PinnedFactView, PolicyRuleRow,
+  Provenance, RecallPath,
   RecordInjectionInput, RecordTurnInput, RecentTurn,
   ForgetPlan, ForgetResult,
-  SourceTrust, TurnEntityMention, VectorOwnerKind,
+  SourceTrust, TimelineEventRow, TurnEntityMention, VectorOwnerKind, WorldStateRow,
 } from './types.ts'
+
+function collectSourceTurnIds(rows: Array<{ source_turn_ids: string | null }>): string[] {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  for (const r of rows) {
+    if (r.source_turn_ids === null) continue
+    try {
+      const parsed: unknown = JSON.parse(r.source_turn_ids)
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          if (typeof id === 'string' && id !== '' && !seen.has(id)) {
+            seen.add(id)
+            ordered.push(id)
+          }
+        }
+      }
+    } catch { /* 坏 JSON 当「没有来源」——不让一条脏派生项炸掉整次检索 */ }
+  }
+  return ordered
+}
 
 const SCOPE = 'prts'
 const DEFAULT_LIMIT = 20
@@ -1421,49 +1466,15 @@ export class MemoryStore {
     // （同 spread 的教训——扩散候选与直接命中同权时 any@8 掉 31pp）。
     // 注：基准库 `mem_summaries=0`，本条对 479 题**当前零影响**，G1 不可能因它退化。
     const SUMMARY_EXPAND_WEIGHT = 0.5
-    const expandIds = new Set<string>()
-    for (const r of summaryRows) {
-      if (r.source_turn_ids === null) continue
-      try {
-        const parsed: unknown = JSON.parse(r.source_turn_ids)
-        if (Array.isArray(parsed)) {
-          for (const id of parsed) if (typeof id === 'string' && id !== '') expandIds.add(id)
-        }
-      } catch { /* 坏 JSON 当「没有来源」——不让一条脏摘要炸掉整次检索 */ }
-    }
-    const expandedTurns: MemoryHit[] = expandIds.size === 0 ? [] : (
-      this.db.prepare(
-        `SELECT t.turn_id, t.session_id, t.turn_index, t.external_id, t.origin,
-                t.occurred_at_ms, t.occurred_raw, b.body
-           FROM mem_turns t
-           LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
-          WHERE t.turn_id IN (${[...expandIds].map(() => '?').join(',')})
-            AND t.scope = ? AND t.deleted_at_ms IS NULL
-            AND t.origin IN (${originSlots})`,
-      ).all(...[...expandIds], scope, ...origins) as unknown as Array<{
-        turn_id: string
-        session_id: string
-        turn_index: number
-        external_id: string | null
-        origin: Origin
-        occurred_at_ms: number | null
-        occurred_raw: string | null
-        body: string | null
-      }>
-    ).map((r) => ({
-      kind: 'turn' as const,
-      id: r.turn_id,
-      score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)))
-        * temporalBoostFor(r.occurred_at_ms),
-      origin: r.origin,
-      sessionId: r.session_id,
-      turnIndex: r.turn_index,
-      ...(r.external_id === null ? {} : { externalId: r.external_id }),
-      occurredAtMs: r.occurred_at_ms,
-      ...(r.occurred_raw === null ? {} : { occurredRaw: r.occurred_raw }),
-      text: r.body ?? '',
-      recallPath: 'summary-expand' as RecallPath,
-    }))
+    const expandedTurns = this.expandTurnsByIds(
+      collectSourceTurnIds(summaryRows),
+      scope,
+      origins,
+      originSlots,
+      nowMs,
+      temporalBoostFor,
+      'summary-expand',
+    )
 
     rank(ftsFacts, 'fts-trigram')
     rank(ftsTurns, 'fts-trigram')
@@ -1471,6 +1482,128 @@ export class MemoryStore {
     rank(summaryHits, 'fts-trigram')
     // 回表候选排在摘要之后、权重更低：它们是摘要指向的原文，不是直接命中。
     rank(expandedTurns, 'summary-expand', SUMMARY_EXPAND_WEIGHT)
+
+    // ---- 认知编译器三投影回表展开（P1-e / ADR-02）：默认 0 关闭，保证 479 题基线零漂移 ----
+    const POLICY_EXPAND_WEIGHT = 1.5
+    const policyQuota = q.policyQuota ?? 0
+    if (policyQuota > 0) {
+      const ftsPolRows = ftsMatch === null ? [] : (
+        this.db.prepare(
+          `SELECT r.source_turn_ids
+             FROM mem_fts_policy_rules
+             JOIN mem_policy_rules r ON r.rowid = mem_fts_policy_rules.rowid
+            WHERE mem_fts_policy_rules MATCH ?
+              AND r.scope = ? AND r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL
+              AND r.origin IN (${originSlots})
+            ORDER BY bm25(mem_fts_policy_rules)
+            LIMIT ?`,
+        ).all(ftsMatch, scope, ...origins, policyQuota * 4) as Array<{ source_turn_ids: string | null }>
+      )
+      let policyTurnIds = collectSourceTurnIds(ftsPolRows)
+      if (policyTurnIds.length === 0) {
+        const activeRules = listActivePolicyRules(this.db, { scope, origins, limit: policyQuota * 2 })
+        const seen = new Set<string>()
+        const fallbackIds: string[] = []
+        for (const r of activeRules) {
+          for (const tid of r.sourceTurnIds) {
+            if (tid !== '' && !seen.has(tid)) {
+              seen.add(tid)
+              fallbackIds.push(tid)
+            }
+          }
+        }
+        policyTurnIds = fallbackIds
+      }
+      const policyExpanded = this.expandTurnsByIds(
+        policyTurnIds.slice(0, policyQuota * 4),
+        scope,
+        origins,
+        originSlots,
+        nowMs,
+        temporalBoostFor,
+        'policy-expand',
+      )
+      rank(policyExpanded, 'policy-expand', POLICY_EXPAND_WEIGHT)
+    }
+
+    const TIMELINE_EXPAND_WEIGHT = 1.5
+    const timelineQuota = q.timelineQuota ?? 0
+    if (timelineQuota > 0) {
+      const tlEvents = queryTimeline(this.db, { scope, origins, text: q.text, limit: timelineQuota * 4 })
+      const seen = new Set<string>()
+      const tlTurnIds: string[] = []
+      for (const ev of tlEvents) {
+        for (const tid of ev.sourceTurnIds) {
+          if (tid !== '' && !seen.has(tid)) {
+            seen.add(tid)
+            tlTurnIds.push(tid)
+          }
+        }
+      }
+      const timelineExpanded = this.expandTurnsByIds(
+        tlTurnIds.slice(0, timelineQuota * 4),
+        scope,
+        origins,
+        originSlots,
+        nowMs,
+        temporalBoostFor,
+        'timeline-expand',
+      )
+      rank(timelineExpanded, 'timeline-expand', TIMELINE_EXPAND_WEIGHT)
+    }
+
+    const WORLD_STATE_EXPAND_WEIGHT = 2.0
+    const worldStateQuota = q.worldStateQuota ?? 0
+    if (worldStateQuota > 0) {
+      let wsRows: Array<{ source_turn_ids: string | null }> = ftsMatch === null ? [] : (
+        this.db.prepare(
+          `SELECT w.source_turn_ids
+             FROM mem_fts_world_states
+             JOIN mem_world_states w ON w.rowid = mem_fts_world_states.rowid
+            WHERE mem_fts_world_states MATCH ?
+              AND w.scope = ? AND w.deleted_at_ms IS NULL
+              AND w.status = 'active' AND w.retired_at_ms IS NULL
+              AND w.origin IN (${originSlots})
+            ORDER BY bm25(mem_fts_world_states)
+            LIMIT ?`,
+        ).all(ftsMatch, scope, ...origins, worldStateQuota * 4) as Array<{ source_turn_ids: string | null }>
+      )
+      if (wsRows.length === 0 && tokens.length > 0) {
+        const matchTokens = tokens.slice(0, 16)
+        const likeClauses = matchTokens.map(
+          () => "(w.subject LIKE ? ESCAPE '\\' OR w.slot_key LIKE ? ESCAPE '\\' OR w.current_value LIKE ? ESCAPE '\\')",
+        )
+        const matchScoreExpr = matchTokens.map(
+          () => `(CASE WHEN w.slot_key LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
+                  + CASE WHEN w.current_value LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
+                  + CASE WHEN w.subject LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`,
+        ).join(' + ')
+        const pats = matchTokens.flatMap((t) => {
+          const pat = `%${escapeLike(t)}%`
+          return [pat, pat, pat]
+        })
+        wsRows = this.db.prepare(
+          `SELECT w.source_turn_ids
+             FROM mem_world_states w
+            WHERE w.scope = ? AND w.deleted_at_ms IS NULL
+              AND w.status = 'active' AND w.retired_at_ms IS NULL
+              AND w.origin IN (${originSlots})
+              AND (${likeClauses.join(' OR ')})
+            ORDER BY (${matchScoreExpr}) DESC, w.pinned DESC, w.updated_at_ms DESC
+            LIMIT ?`,
+        ).all(scope, ...origins, ...pats, ...pats, worldStateQuota * 4) as Array<{ source_turn_ids: string | null }>
+      }
+      const wsExpanded = this.expandTurnsByIds(
+        collectSourceTurnIds(wsRows).slice(0, worldStateQuota * 4),
+        scope,
+        origins,
+        originSlots,
+        nowMs,
+        temporalBoostFor,
+        'world-state-expand',
+      ).map((h) => ({ ...h, score: h.score * 2.5 }))
+      rank(wsExpanded, 'world-state-expand', WORLD_STATE_EXPAND_WEIGHT)
+    }
 
     // ---- 路 3：向量语义近邻（v2.17）----
     // 只覆盖派生项（fact / profile）：turn 是 24.6 万级，全量余弦不划算，且 turn 的
@@ -2620,6 +2753,7 @@ export class MemoryStore {
           ...(input.chain === undefined ? {} : { chain: input.chain }),
           ...(input.chains === undefined ? {} : { chains: [...input.chains] }),
           ...(input.droppedChains === undefined ? {} : { dropped_chains: [...input.droppedChains] }),
+          ...(input.ephemeralChains === undefined ? {} : { ephemeral_chains: [...input.ephemeralChains] }),
           ...(input.budgetTokens === undefined ? {} : { budget_tokens: input.budgetTokens }),
           ...(input.tierTokens === undefined ? {} : { tier_tokens: { ...input.tierTokens } }),
           ...(input.tier1Version === undefined ? {} : { tier1_version: input.tier1Version }),
@@ -2650,6 +2784,109 @@ export class MemoryStore {
   /** 检测自 `baseSeq` 之后发生的事件是否与写回作用域冲突。 */
   detectWritebackConflicts(baseSeq: number, scope: WritebackScope): WritebackConflict[] {
     return detectWritebackConflicts(this.db, baseSeq, scope)
+  }
+
+  /** P1-e PolicyMem：编译偏好与行为规则（带 base_seq 乐观并发与 trust 传染）。 */
+  compilePolicyRules(opts: CompilePolicyOptions = {}): Promise<CompileStageResult> {
+    return compilePolicyRules(this.db, opts)
+  }
+
+  /** P1-e PolicyMem：查询当前在役规则。 */
+  listPolicyRules(opts: ListPolicyOptions = {}): PolicyRuleRow[] {
+    return listActivePolicyRules(this.db, opts)
+  }
+
+  /** P1-e Timeline：从跨会话对话与事实编译时间线骨架。 */
+  compileTimeline(opts: CompileTimelineOptions = {}): CompileStageResult {
+    return compileTimeline(this.db, opts)
+  }
+
+  /** P1-e Timeline：按实体/关键词按时间升序查询整链事件（无日期查询友好）。 */
+  queryTimeline(opts: QueryTimelineOptions): TimelineEventRow[] {
+    return queryTimeline(this.db, opts)
+  }
+
+  /** P1-e WorldModel：同槽折叠为活跃状态图（L2 旧值退役 + previous_state_id 链）。 */
+  compileWorldModel(opts: CompileWorldModelOptions = {}): CompileStageResult {
+    return compileWorldModel(this.db, opts)
+  }
+
+  /** P1-e WorldModel：查询活跃状态快照（已排除 retired）。 */
+  listWorldStates(opts: ListWorldStatesOptions = {}): WorldStateRow[] {
+    return listActiveWorldStates(this.db, opts)
+  }
+
+  /** P1-e WorldModel：查询某主题某槽位的完整状态演进史。 */
+  worldStateHistory(
+    subject: string,
+    slotKey: string,
+    opts: { scope?: string; origin?: Origin; origins?: Origin[] } = {},
+  ): WorldStateRow[] {
+    return getWorldStateHistory(this.db, subject, slotKey, opts)
+  }
+
+  /** P1-e：顺序运行 PolicyMem → Timeline → WorldModel 三阶段认知编译器。 */
+  compileCognitiveProjections(opts: CompileCognitiveOptions = {}): Promise<CognitiveCompileResult> {
+    return compileCognitiveProjections(this.db, opts)
+  }
+
+  private expandTurnsByIds(
+    turnIds: readonly string[],
+    scope: string,
+    origins: readonly Origin[],
+    originSlots: string,
+    nowMs: number,
+    temporalBoostFor: (atMs: number | null) => number,
+    recallPath: RecallPath,
+  ): MemoryHit[] {
+    const ordered: string[] = []
+    const seen = new Set<string>()
+    for (const id of turnIds) {
+      if (id !== '' && !seen.has(id)) {
+        seen.add(id)
+        ordered.push(id)
+      }
+    }
+    if (ordered.length === 0) return []
+    const rows = this.db.prepare(
+      `SELECT t.turn_id, t.session_id, t.turn_index, t.external_id, t.origin,
+              t.occurred_at_ms, t.occurred_raw, b.body
+         FROM mem_turns t
+         LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
+        WHERE t.turn_id IN (${ordered.map(() => '?').join(',')})
+          AND t.scope = ? AND t.deleted_at_ms IS NULL
+          AND t.origin IN (${originSlots})`,
+    ).all(...ordered, scope, ...origins) as unknown as Array<{
+      turn_id: string
+      session_id: string
+      turn_index: number
+      external_id: string | null
+      origin: Origin
+      occurred_at_ms: number | null
+      occurred_raw: string | null
+      body: string | null
+    }>
+    const byId = new Map(rows.map((r) => [r.turn_id, r]))
+    const out: MemoryHit[] = []
+    for (const id of ordered) {
+      const r = byId.get(id)
+      if (r === undefined) continue
+      out.push({
+        kind: 'turn',
+        id: r.turn_id,
+        score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)))
+          * temporalBoostFor(r.occurred_at_ms),
+        origin: r.origin,
+        sessionId: r.session_id,
+        turnIndex: r.turn_index,
+        ...(r.external_id === null ? {} : { externalId: r.external_id }),
+        occurredAtMs: r.occurred_at_ms,
+        ...(r.occurred_raw === null ? {} : { occurredRaw: r.occurred_raw }),
+        text: r.body ?? '',
+        recallPath,
+      })
+    }
+    return out
   }
 
   /** 链校验。投影是事件序列的纯函数，链断则投影不可信。 */

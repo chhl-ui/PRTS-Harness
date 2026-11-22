@@ -20,7 +20,18 @@ export type SourceTrust = 'owner' | 'local' | 'external'
  * 走了哪条召回路径。设计稿 §6.5 早已列出这三个值，实现时只写了 `'like'`——
  * 2026-11-01 换成混合检索后补齐。`'fts-unicode61'` 暂未启用（它对中文恒为 0）。
  */
-export type RecallPath = 'like' | 'fts-trigram' | 'fts-unicode61' | 'profile' | 'semantic' | 'spread' | 'correction' | 'summary-expand'
+export type RecallPath =
+  | 'like'
+  | 'fts-trigram'
+  | 'fts-unicode61'
+  | 'profile'
+  | 'semantic'
+  | 'spread'
+  | 'correction'
+  | 'summary-expand'
+  | 'policy-expand'
+  | 'timeline-expand'
+  | 'world-state-expand'
 
 export interface AssertFactInput {
   actor: ActorKind
@@ -245,6 +256,12 @@ export interface MemoryQuery {
    * 字面命中密度高，不分名额会把 turn 挤掉。默认 0 保证不开摘要路时基线一字不变。
    */
   summaryQuota?: number
+  /** PolicyMem 偏好规则回表名额（默认 0，关闭）。 */
+  policyQuota?: number
+  /** Timeline 时间线事件回表名额（默认 0，关闭）。 */
+  timelineQuota?: number
+  /** WorldModel 活跃状态回表名额（默认 0，关闭）。 */
+  worldStateQuota?: number
 }
 
 export interface MemoryHit {
@@ -319,6 +336,7 @@ export interface ContextManifestEntry {
   tokens: number
   kept: boolean
   dropReason?: string
+  delivery?: 'ephemeral-tail' | 'persistent'
 }
 
 export interface ContextManifestTierTokens {
@@ -367,6 +385,8 @@ export interface InjectionRecord {
   chains?: readonly string[]
   /** 仅装配器总账使用：因超预算被整链裁掉的链标识。 */
   droppedChains?: readonly string[]
+  /** 仅装配器总账使用：本轮以易失尾块方式送达（不落盘）的链标识。 */
+  ephemeralChains?: readonly string[]
   /** 本轮装配算出的 Tier 3 可用预算（token）。 */
   budgetTokens?: number
   /** Tier 0–3 各层 token 占比明细。 */
@@ -404,6 +424,8 @@ export interface RecordInjectionInput {
   chains?: readonly string[]
   /** 仅装配器总账：因超预算被整链裁掉的链标识。 */
   droppedChains?: readonly string[]
+  /** 仅装配器总账：本轮以易失尾块方式送达（不落盘）的链标识。 */
+  ephemeralChains?: readonly string[]
   budgetTokens?: number
   tierTokens?: ContextManifestTierTokens
   tier1Version?: string
@@ -475,12 +497,15 @@ export interface ForgetPlan {
   facts: string[]
   profiles: string[]
   summaries: string[]
+  policyRules: string[]
+  timelineEvents: string[]
+  worldStates: string[]
   vectors: number
   mentions: number
   orphanEntities: number
   sessionsToRebuild: string[]
   notFound: string[]
-  /** 级联得到的 fact/profile/summary id → 触发它的顶层 id（链式级联时也指向最顶层）。 */
+  /** 级联得到的 fact/profile/summary/认知投影 id → 触发它的顶层 id（链式级联时也指向最顶层）。 */
   causeOf: Record<string, string>
 }
 export interface ForgetResult {
@@ -516,4 +541,76 @@ export interface TurnEntityMention {
   name: string
   /** 全库提及数。枢纽实体（"Python" 之类）会把无关命中连成大卡，消费方据此跳过。 */
   mentionCount: number
+}
+
+/** P1-e PolicyMem 偏好规则行（`mem_policy_rules`）。 */
+export interface PolicyRuleRow {
+  ruleId: string
+  scope: string
+  origin: Origin
+  domain: string
+  ruleText: string
+  appliesWhen: string | null
+  pinned: boolean
+  provenance: Provenance
+  confirmationBasis: ConfirmationBasis
+  sourceTrust: SourceTrust
+  sourceTurnIds: string[]
+  sourceFactIds: string[]
+  confidence: number
+  updatedAtMs: number
+  retiredAtMs: number | null
+}
+
+/** P1-e Timeline 时间线事件行（`mem_timeline_events`）。 */
+export interface TimelineEventRow {
+  eventId: string
+  scope: string
+  origin: Origin
+  entityKey: string
+  eventSummary: string
+  occurredAtMs: number | null
+  occurredRaw: string | null
+  sessionId: string
+  sourceTrust: SourceTrust
+  sourceTurnIds: string[]
+  sourceFactIds: string[]
+  updatedAtMs: number
+}
+
+/** P1-e WorldModel 个人世界模型状态行（`mem_world_states`）。 */
+export interface WorldStateRow {
+  stateId: string
+  scope: string
+  origin: Origin
+  subject: string
+  slotKey: string
+  currentValue: string
+  previousStateId: string | null
+  status: 'active' | 'retired'
+  validFromMs: number | null
+  provenance: Provenance
+  confirmationBasis: ConfirmationBasis
+  pinned: boolean
+  sourceTrust: SourceTrust
+  sourceTurnIds: string[]
+  sourceFactIds: string[]
+  updatedAtMs: number
+  retiredAtMs: number | null
+}
+
+/** 认知编译器单模块产出统计。 */
+export interface CompileStageResult {
+  processed: number
+  written: number
+  retired: number
+  abortedByConflict: boolean
+  baseSeq: number
+}
+
+/** 认知编译器全量编排产出统计（PolicyMem → Timeline → WorldModel）。 */
+export interface CognitiveCompileResult {
+  policy: CompileStageResult
+  timeline: CompileStageResult
+  worldModel: CompileStageResult
 }

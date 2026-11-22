@@ -25,7 +25,9 @@
  *
  * 所有失败只写 stderr——巩固是后台事，绝不能影响前台对话。
  */
+import type { CostArbiter } from '../cost/index.ts'
 import type { Embedder, MemoryStore, TextGenerator } from '../memory/index.ts'
+import type { LocalGpuMutex } from './gpu-mutex.ts'
 
 export interface MemorySchedulerDeps {
   store: MemoryStore
@@ -38,6 +40,12 @@ export interface MemorySchedulerDeps {
    * 抽取（q38）是两个模型，探活/可用性各自判定。缺席时跳过嵌入阶段。
    */
   embedder?: () => Promise<Embedder | undefined>
+  /** 本机 GPU 硬互斥锁（P1-f）：前台流式期间让路并延后重排，不触发 generator/embedder。 */
+  gpuMutex?: LocalGpuMutex
+  /** 五路预算仲裁器（P1-f）：`cognitive-compile` 桶准入与用量记账。 */
+  arbiter?: CostArbiter
+  /** 是否在空闲轮次顺带执行 P1-e 认知投影编译，默认 false。 */
+  compileCognitive?: boolean
   /**
    * 情绪效价（-1..1）提供者（可选接收来源 turn 的发生时刻 `atMs`）。
    * **记忆库不 import 情感库**，所以由装配层接线；缺席或返回 undefined 时事实落 0.5（旧行为）。
@@ -77,6 +85,10 @@ export interface MemorySchedulerStats {
   /** 嵌入阶段累计补成的向量条数与失败条数。 */
   embedded: number
   embedFailed: number
+  /** 本机 GPU 硬互斥锁让路次数。 */
+  gpuDeferred: number
+  /** 预算仲裁器拒绝次数。 */
+  budgetSkipped: number
   lastError: string | null
   lastRunAtMs: number | null
   running: boolean
@@ -145,6 +157,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
   const stats: MemorySchedulerStats = {
     runs: 0, rulesTurns: 0, factsTurns: 0, factsAdded: 0,
     modelSkips: 0, embedded: 0, embedFailed: 0,
+    gpuDeferred: 0, budgetSkipped: 0,
     lastError: null, lastRunAtMs: null, running: false,
   }
   const abort = new AbortController()
@@ -178,48 +191,96 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
         rulesBudget = rules.stopped === 'budget'
       }
 
-      // 2. 事实抽取：生成器可用才跑。生成器自身/抽取失败都不影响规则成果。
-      //    `factsLimit === 0` = 这一路被显式关掉：连 `generator` 都不调用（探活也是一次
-      //    HTTP），也不记 `modelSkips`——「关闭」不是「模型缺席」。
-      if (factsLimit > 0 && deps.generator !== undefined && !abort.signal.aborted) {
-        let gen: TextGenerator | undefined
-        try { gen = await deps.generator() } catch { gen = undefined }
-        if (gen === undefined) {
-          stats.modelSkips++
+      // 2 & 3. 模型/GPU 阶段（事实抽取 + 向量补齐 + 可选认知编译）：
+      //          受本机 GPU 硬互斥锁（前台优先让路）与五路预算仲裁器（cognitive-compile）门控。
+      const wantsModelOrEmbed = (factsLimit > 0 && deps.generator !== undefined) || deps.embedder !== undefined
+      let gpuRelease: (() => void) | undefined
+      let arbiterLease: { ok: true; release(): void } | undefined
+      let allowModelStages = !abort.signal.aborted
+
+      if (allowModelStages && wantsModelOrEmbed && deps.gpuMutex !== undefined) {
+        if (deps.gpuMutex.isForegroundBusy()) {
+          stats.gpuDeferred++
+          allowModelStages = false
+          schedule(idleMs)
         } else {
-          const r = await deps.store.consolidateFacts({
-            generator: gen, limit: factsLimit, batchSize: factsBatch,
-            actor: 'system', signal: abort.signal,
-            // 情绪只在「刚结束一回合」时才对得上（那正是 turn-stopping 触发的这一档）；
-            // 启动 kick 补历史时拿到的是当下的情绪，属已知近似——
-            // 取舍写在 `memory/lifecycle.ts:importanceFromValence` 的注释里。
-            ...(deps.currentValence === undefined ? {} : { emotionValence: deps.currentValence }),
-          })
-          stats.factsTurns += r.turns
-          stats.factsAdded += r.added
-          // 事实层 backlog 还在或遇到并发冲突中止：马上排下一轮，别等下一次对话空闲。
-          if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
+          const permit = deps.gpuMutex.tryAcquireBackground('memory-scheduler')
+          if (permit === null) {
+            stats.gpuDeferred++
+            allowModelStages = false
+            schedule(idleMs)
+          } else {
+            gpuRelease = permit
+          }
         }
-      } else if (rulesBudget) {
-        schedule(500)
       }
 
-      // 3. 向量补齐：与模型阶段独立——嵌入后端缺席/失败不拖垮前两段的成果。
-      // kinds 显式含 turn：live 库量级小，且「咖啡→拿铁」式语义缺口在 turn 正文里。
-      if (deps.embedder !== undefined && !abort.signal.aborted) {
-        try {
-          const emb = await deps.embedder()
-          if (emb !== undefined) {
-            const r = await deps.store.embedPending({
-              embedder: emb, limit: embedLimit, kinds: ['fact', 'profile', 'turn'],
-            })
-            stats.embedded += r.embedded
-            stats.embedFailed += r.failed
-          }
-        } catch (e) {
-          stats.embedFailed++
-          log(`[prts] memory embed stage failed: ${e instanceof Error ? e.message : String(e)}`)
+      if (allowModelStages && wantsModelOrEmbed && deps.arbiter !== undefined) {
+        const lease = deps.arbiter.acquire('cognitive-compile')
+        if (!lease.ok) {
+          stats.budgetSkipped++
+          allowModelStages = false
+          gpuRelease?.()
+          gpuRelease = undefined
+        } else {
+          arbiterLease = lease
         }
+      }
+
+      try {
+        // 2. 事实抽取：生成器可用才跑。生成器自身/抽取失败都不影响规则成果。
+        //    `factsLimit === 0` = 这一路被显式关掉：连 `generator` 都不调用（探活也是一次
+        //    HTTP），也不记 `modelSkips`——「关闭」不是「模型缺席」。
+        let activeGen: TextGenerator | undefined
+        if (allowModelStages && factsLimit > 0 && deps.generator !== undefined && !abort.signal.aborted) {
+          try { activeGen = await deps.generator() } catch { activeGen = undefined }
+          if (activeGen === undefined) {
+            stats.modelSkips++
+          } else {
+            const r = await deps.store.consolidateFacts({
+              generator: activeGen, limit: factsLimit, batchSize: factsBatch,
+              actor: 'system', signal: abort.signal,
+              // 情绪只在「刚结束一回合」时才对得上（那正是 turn-stopping 触发的这一档）；
+              // 启动 kick 补历史时拿到的是当下的情绪，属已知近似——
+              // 取舍写在 `memory/lifecycle.ts:importanceFromValence` 的注释里。
+              ...(deps.currentValence === undefined ? {} : { emotionValence: deps.currentValence }),
+            })
+            stats.factsTurns += r.turns
+            stats.factsAdded += r.added
+            // 事实层 backlog 还在或遇到并发冲突中止：马上排下一轮，别等下一次对话空闲。
+            if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
+          }
+        } else if (rulesBudget) {
+          schedule(500)
+        }
+
+        // 2.5 可选认知投影编译（P1-e，仅当显式启用且未被 abort 时）
+        if (deps.compileCognitive === true && !abort.signal.aborted) {
+          await deps.store.compileCognitiveProjections({
+            ...(activeGen === undefined ? {} : { generator: activeGen }),
+          })
+        }
+
+        // 3. 向量补齐：与模型阶段独立——嵌入后端缺席/失败不拖垮前两段的成果。
+        // kinds 显式含 turn：live 库量级小，且「咖啡→拿铁」式语义缺口在 turn 正文里。
+        if (allowModelStages && deps.embedder !== undefined && !abort.signal.aborted) {
+          try {
+            const emb = await deps.embedder()
+            if (emb !== undefined) {
+              const r = await deps.store.embedPending({
+                embedder: emb, limit: embedLimit, kinds: ['fact', 'profile', 'turn'],
+              })
+              stats.embedded += r.embedded
+              stats.embedFailed += r.failed
+            }
+          } catch (e) {
+            stats.embedFailed++
+            log(`[prts] memory embed stage failed: ${e instanceof Error ? e.message : String(e)}`)
+          }
+        }
+      } finally {
+        arbiterLease?.release()
+        gpuRelease?.()
       }
 
       stats.runs++

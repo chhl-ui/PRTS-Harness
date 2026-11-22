@@ -35,7 +35,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { MemoryHit, MemoryStore } from '../memory/index.ts'
-import { DEFAULT_COOLDOWN_MS, type ProactiveMention, type ProactiveStore } from '../proactive/index.ts'
+import {
+  DEFAULT_COOLDOWN_MS,
+  type ProactiveMention,
+  type ProactiveStore,
+  type SilenceBudget,
+} from '../proactive/index.ts'
 
 /** 只用到 `on`——与 `memory-inject.ts` / `session-recall.ts` 同构，不把整个 Context 拖进依赖。 */
 export interface HookContext {
@@ -56,6 +61,8 @@ export interface ProactiveRecallDeps {
   minQueryChars?: number
   /** 总开关（V1-07 原文的硬要求），默认 true。 */
   enabled?: boolean
+  /** 统一沉默预算（ADR-09）：与 wake-clock 共享日上限、专注静默与退避。 */
+  silenceBudget?: SilenceBudget
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
   now?: () => number
 }
@@ -247,6 +254,10 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       // 变吵，与 turnKey 去重同一取舍。放行等于允许「负间隔连提」，与题面的
       // 「距上次提起的轮数 >= minTurnsBetween」直接矛盾（审查指出的原缺陷）。
       if (lastTurn !== null && (turn < lastTurn || turn - lastTurn < minTurnsBetween)) return decision
+      if (deps.silenceBudget !== undefined) {
+        const verdict = deps.silenceBudget.check({ channel: 'proactive-recall', nowMs: at })
+        if (!verdict.allow) return decision
+      }
 
       // 同会话去重：同一条旧事在一个会话里只提一次（重复提 = 复读）。
       const already = new Set(history.map((row) => row.memoryId))
@@ -277,6 +288,9 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       } catch (error) {
         console.error(`[prts] proactive recall: 留痕失败（注入照常）: ${message(error)}`)
       }
+      try {
+        deps.silenceBudget?.recordFired({ channel: 'proactive-recall', nowMs: at, refId: hit.id })
+      } catch { /* 统一沉默预算记账失败不撤注入 */ }
 
       return {
         ...decision,

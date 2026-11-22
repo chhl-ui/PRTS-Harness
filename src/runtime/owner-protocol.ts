@@ -83,7 +83,41 @@ export interface QueryArgs {
   all?: boolean
 }
 
-export type OwnerRequest = PromptRequest | ApprovalAnswerRequest | StatusRequest | AbortRequest | QueryRequest
+export type OwnerMutateOp =
+  | 'task.activate'
+  | 'task.pause'
+  | 'task.resume'
+  | 'task.unblock'
+  | 'task.cancel'
+  | 'task.accept'
+  | 'task.reject'
+  | 'task.bind'
+  | 'memory.pin'
+  | 'memory.unpin'
+  | 'silence.focus'
+  | 'persona.switch'
+  | 'skill.adopt'
+  | 'skill.retire'
+  | 'taint.clear'
+
+/**
+ * 控制面板确定性直操内核命令（ADR-14 / P2-a）：
+ * 仅在所有者命名管道上存在，固定 `{ kind: 'owner' }` actor，绝不进入模型工具面。
+ */
+export interface OwnerMutateRequest {
+  type: 'owner/mutate'
+  id: string
+  op: OwnerMutateOp | string
+  args?: Record<string, unknown>
+}
+
+export type OwnerRequest =
+  | PromptRequest
+  | ApprovalAnswerRequest
+  | StatusRequest
+  | AbortRequest
+  | QueryRequest
+  | OwnerMutateRequest
 
 // ---------------------------------------------------------------- 推送（服务端 → 客户端）
 
@@ -164,7 +198,57 @@ export interface ToolPush {
   isError?: boolean
 }
 
-export type OwnerPush = EventPush | ApprovalRequestPush | StatusPush | ErrorPush | ToolPush | QueryResultPush
+/**
+ * 后台 Actor 非阻塞动作卡推送（ADR-04 / P1-f）：
+ * 当后台长任务遇未授权动作并自动挂起转 `blocked` 时，向桌面端/远程端推送
+ * 动作卡供博士事后/非阻塞裁定（不阻塞前台终端与审批流）。
+ */
+export interface ActionCardPush {
+  type: 'action.card'
+  cardId: string
+  taskId: string
+  sessionId: string
+  tool: string
+  capabilities: readonly string[]
+  reason: string
+  phase: 'blocked'
+  createdAtMs: number
+}
+
+export type MutateErrorCode = 'bad-request' | 'unavailable' | 'conflict' | 'forbidden' | 'internal'
+
+export type OwnerMutateResultPush =
+  | { type: 'owner/mutate.result'; id: string; op: string; ok: true; data: unknown; receipt: string }
+  | {
+    type: 'owner/mutate.result'
+    id: string
+    op: string
+    ok: false
+    error: { code: MutateErrorCode; message: string }
+  }
+
+export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security'
+
+export interface StatePatchPush {
+  type: 'state/patch'
+  seq: number
+  domain: StatePatchDomain
+  op: string
+  patch: unknown
+  receipt: string
+  ts: number
+}
+
+export type OwnerPush =
+  | EventPush
+  | ApprovalRequestPush
+  | StatusPush
+  | ErrorPush
+  | ToolPush
+  | QueryResultPush
+  | ActionCardPush
+  | OwnerMutateResultPush
+  | StatePatchPush
 
 // ---------------------------------------------------------------- 推送构造器
 
@@ -193,6 +277,39 @@ export function toolPush(
   isError?: boolean,
 ): ToolPush {
   return { type: 'tool', phase, callId, name, detail, isError }
+}
+
+export function actionCardPush(card: Omit<ActionCardPush, 'type'>): ActionCardPush {
+  return { type: 'action.card', ...card }
+}
+
+export function ownerMutateResultPush(
+  id: string,
+  op: string,
+  data: unknown,
+  receipt: string,
+): OwnerMutateResultPush {
+  return { type: 'owner/mutate.result', id, op, ok: true, data, receipt }
+}
+
+export function ownerMutateErrorPush(
+  id: string,
+  op: string,
+  code: MutateErrorCode,
+  message: string,
+): OwnerMutateResultPush {
+  return { type: 'owner/mutate.result', id, op, ok: false, error: { code, message } }
+}
+
+export function statePatchPush(
+  seq: number,
+  domain: StatePatchDomain,
+  op: string,
+  patch: unknown,
+  receipt: string,
+  ts: number,
+): StatePatchPush {
+  return { type: 'state/patch', seq, domain, op, patch, receipt, ts }
 }
 
 export function errorPush(code: OwnerErrorCode, message: string): ErrorPush {
@@ -250,6 +367,18 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
         id: msg.id,
         what: msg.what as QueryWhat,
         ...(Object.keys(args).length === 0 ? {} : { args }),
+      }
+    }
+    case 'owner/mutate': {
+      if (typeof msg.id !== 'string' || msg.id === '') return null
+      if (typeof msg.op !== 'string' || msg.op === '') return null
+      const args = isObject(msg.args) ? { ...msg.args } : undefined
+      // 同 query 纪律：未知 op 交由服务端按 id 回 owner/mutate.result(ok:false, 'bad-request')。
+      return {
+        type: 'owner/mutate',
+        id: msg.id,
+        op: msg.op,
+        ...(args === undefined ? {} : { args }),
       }
     }
     default:

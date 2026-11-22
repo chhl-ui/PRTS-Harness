@@ -1,0 +1,17 @@
+/**
+ * 外部静态知识库 KB 公共入口（ADR-23 / P2-c）。
+ * 与对话记忆（`memory.sqlite`）彻底隔离：独立分块/增量/FTS5 trigram 检索，无时间衰减。
+ */
+export { KbStore, formatKbCitationsBlock } from './store.ts'
+export { chunkDocument, type ChunkOptions, type RawChunk } from './chunker.ts'
+export type {
+  KbChunk,
+  KbDocument,
+  KbIngestDirectoryOptions,
+  KbIngestDirectoryResult,
+  KbIngestInput,
+  KbIngestResult,
+  KbSearchHit,
+  KbSearchQuery,
+  KbSourceTrust,
+} from './types.ts'

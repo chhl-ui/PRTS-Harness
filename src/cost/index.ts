@@ -6,6 +6,19 @@ export {
   checkCostGate, renderCostReport, resolveCostCap, startOfLocalDay, windowLabel,
   type CostCapConfig, type CostCapResolution, type CostGateResult, type CostReportInput,
 } from './gate.ts'
+export {
+  ALL_ARBITER_LANES,
+  createCostArbiter,
+  resolveArbiterConfigFromEnv,
+  type ArbiterAcquireResult,
+  type ArbiterCheckResult,
+  type ArbiterDenyReason,
+  type ArbiterLane,
+  type CostArbiter,
+  type CostArbiterConfig,
+  type LaneBudgetConfig,
+  type LaneSnapshot,
+} from './arbiter.ts'
 export type {
   CostBucket, CostEntry, CostKind, CostRecordInput, CostStore, CostSummary, CostSummaryQuery, PriceTable,
 } from './types.ts'

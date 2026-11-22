@@ -1,0 +1,285 @@
+/**
+ * 所有者控制面板确定性直操处理器（`owner/mutate`，ADR-14 / P2-a）：
+ *
+ * 将控制面板发起的结构化直操（任务阶段、记忆钉住、专注静默、人格切换、技能采用/退役）
+ * 以固定 `{ kind: 'owner' }` actor 原子写入对应 Store，并通过回调发出：
+ * 1. `onPatch` → `state/patch`（单调 seq 增量状态同步）；
+ * 2. `onReceipt` → Tier 2 `[owner-ui]` 同步回执（让后续对话感知状态变化）。
+ *
+ * 硬边界：本模块绝不向模型工具面注册任何入口。
+ */
+import type { Authority } from '../authority/index.ts'
+import type { Ledger, TaskId, TaskSnapshot } from '../ledger/index.ts'
+import type { MemoryStore } from '../memory/index.ts'
+import type { PersonaStore } from '../persona/index.ts'
+import type { SilenceBudget } from '../proactive/index.ts'
+import type { SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
+import {
+  ownerMutateErrorPush,
+  ownerMutateResultPush,
+  type MutateErrorCode,
+  type OwnerMutateRequest,
+  type OwnerMutateResultPush,
+  type StatePatchDomain,
+} from './owner-protocol.ts'
+
+const OWNER = { kind: 'owner' } as const
+
+export interface OwnerMutatePatch {
+  domain: StatePatchDomain
+  op: string
+  patch: unknown
+  receipt: string
+  ts: number
+}
+
+export interface OwnerMutateDeps {
+  ledger?: Ledger
+  memory?: MemoryStore
+  persona?: PersonaStore
+  skills?: SkillStore
+  silenceBudget?: SilenceBudget
+  authority?: Authority
+  currentSessionId(): string
+  onPatch?: (patch: OwnerMutatePatch) => void
+  onReceipt?: (sessionId: string, receipt: string) => void
+}
+
+interface CodedError extends Error {
+  code: MutateErrorCode
+}
+
+function mutateError(code: MutateErrorCode, message: string): CodedError {
+  const err = new Error(message) as CodedError
+  err.code = code
+  return err
+}
+
+function requireStr(args: Record<string, unknown>, key: string): string {
+  const v = args[key]
+  if (typeof v !== 'string' || v.trim() === '') {
+    throw mutateError('bad-request', `缺少非空字符串参数 args.${key}`)
+  }
+  return v.trim()
+}
+
+function optionalStr(args: Record<string, unknown>, key: string): string | undefined {
+  const v = args[key]
+  if (v === undefined) return undefined
+  if (typeof v !== 'string') {
+    throw mutateError('bad-request', `args.${key} 必须是字符串`)
+  }
+  const t = v.trim()
+  return t === '' ? undefined : t
+}
+
+function requireBool(args: Record<string, unknown>, key: string): boolean {
+  const v = args[key]
+  if (typeof v !== 'boolean') {
+    throw mutateError('bad-request', `args.${key} 必须是布尔值`)
+  }
+  return v
+}
+
+function resolveRevision(args: Record<string, unknown>, currentRevision: number): number {
+  const raw = args.expectedRevision
+  if (raw === undefined) return currentRevision
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    throw mutateError('bad-request', 'args.expectedRevision 必须是非负整数')
+  }
+  return raw
+}
+
+function classifyCaughtError(err: unknown): { code: MutateErrorCode; message: string } {
+  const msg = err instanceof Error ? err.message : String(err)
+  const rawCode = (err as { code?: unknown } | null)?.code
+  if (rawCode === 'conflict' || rawCode === 'CONFLICT' || rawCode === 'STALE_REVISION') {
+    return { code: 'conflict', message: msg }
+  }
+  if (rawCode === 'forbidden' || rawCode === 'FORBIDDEN' || /^FORBIDDEN/i.test(msg)) {
+    return { code: 'forbidden', message: msg }
+  }
+  if (rawCode === 'unavailable') {
+    return { code: 'unavailable', message: msg }
+  }
+  if (
+    rawCode === 'bad-request'
+    || rawCode === 'NOT_FOUND'
+    || rawCode === 'INVALID_INPUT'
+    || rawCode === 'INVALID_TRANSITION'
+    || rawCode === 'TASK_LIMIT'
+    || rawCode === 'READ_ONLY'
+    || rawCode === 'UNEXPECTED_STEP'
+    || rawCode === 'STEP_NOT_STARTED'
+    || rawCode === 'TASK_STOPPED'
+    || rawCode === 'EVIDENCE_MISSING'
+    || rawCode === 'BUDGET_EXCEEDED'
+    || /不存在|已删除|已退役|must be|not found|Unknown|未知/i.test(msg)
+  ) {
+    return { code: 'bad-request', message: msg }
+  }
+  return { code: 'internal', message: msg }
+}
+
+export function createOwnerMutate(
+  deps: OwnerMutateDeps,
+): (req: OwnerMutateRequest) => Promise<OwnerMutateResultPush> {
+  const commit = (
+    req: OwnerMutateRequest,
+    domain: StatePatchDomain,
+    patch: unknown,
+    data: unknown,
+    receipt: string,
+  ): OwnerMutateResultPush => {
+    const ts = Date.now()
+    try {
+      deps.onPatch?.({ domain, op: req.op, patch, receipt, ts })
+    } catch (error) {
+      console.error(`[prts] owner-mutate onPatch failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try {
+      deps.onReceipt?.(deps.currentSessionId(), receipt)
+    } catch (error) {
+      console.error(`[prts] owner-mutate onReceipt failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return ownerMutateResultPush(req.id, req.op, data, receipt)
+  }
+
+  const requireLedger = (): Ledger => {
+    if (deps.ledger === undefined) throw mutateError('unavailable', '未配置任务账本')
+    return deps.ledger
+  }
+
+  const requireTask = (ledger: Ledger, taskId: string): TaskSnapshot => {
+    const snap = ledger.get(taskId as TaskId)
+    if (snap === null) throw mutateError('bad-request', `任务不存在：${taskId}`)
+    return snap
+  }
+
+  const requireSkill = (skills: SkillStore, skillId: string): SkillSnapshot => {
+    const snap = skills.get(skillId as SkillId)
+    if (snap === undefined) throw mutateError('bad-request', `技能不存在：${skillId}`)
+    return snap
+  }
+
+  return async (req: OwnerMutateRequest): Promise<OwnerMutateResultPush> => {
+    const args = req.args ?? {}
+    try {
+      switch (req.op) {
+        case 'task.activate': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.activate(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已激活 (active, rev=${task.revision})`)
+        }
+        case 'task.pause': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.pause(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已暂停 (paused, rev=${task.revision})`)
+        }
+        case 'task.resume': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.resume(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已恢复执行 (active, rev=${task.revision})`)
+        }
+        case 'task.unblock': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.unblock(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已由博士解除阻塞并恢复 active (rev=${task.revision})`)
+        }
+        case 'task.cancel': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.cancel(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已取消 (cancelled, rev=${task.revision})`)
+        }
+        case 'task.accept': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const task = ledger.ownerAccept({ id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已验收通过 (done, rev=${task.revision})`)
+        }
+        case 'task.reject': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const reason = requireStr(args, 'reason')
+          const task = ledger.ownerReject({ id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
+          return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 被验收驳回，退回 active（原因：${reason}）`)
+        }
+        case 'task.bind': {
+          const ledger = requireLedger()
+          const cur = requireTask(ledger, requireStr(args, 'taskId'))
+          const sid = optionalStr(args, 'sessionId') ?? deps.currentSessionId()
+          if (sid.trim() === '') throw mutateError('bad-request', 'task.bind 需要非空 sessionId（当前无活跃会话）')
+          const task = ledger.bindSession(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) }, sid)
+          return commit(req, 'tasks', { task, sessionId: sid }, { task, sessionId: sid }, `任务「${task.title}」(${task.id}) 已绑定至会话 ${sid}`)
+        }
+        case 'memory.pin': {
+          if (deps.memory === undefined) throw mutateError('unavailable', '记忆库未配置')
+          const factId = requireStr(args, 'factId')
+          const reason = optionalStr(args, 'reason')
+          deps.memory.pinFact({ actor: 'owner', factId, ...(reason === undefined ? {} : { reason }) })
+          const receipt = `记忆条目 ${factId} 已由博士永久钉住 (pinned=true)`
+          return commit(req, 'memory', { factId, pinned: true }, { factId, pinned: true }, receipt)
+        }
+        case 'memory.unpin': {
+          if (deps.memory === undefined) throw mutateError('unavailable', '记忆库未配置')
+          const factId = requireStr(args, 'factId')
+          const reason = optionalStr(args, 'reason')
+          deps.memory.unpinFact({ actor: 'owner', factId, ...(reason === undefined ? {} : { reason }) })
+          const receipt = `记忆条目 ${factId} 已解除永久钉住 (pinned=false)`
+          return commit(req, 'memory', { factId, pinned: false }, { factId, pinned: false }, receipt)
+        }
+        case 'silence.focus': {
+          if (deps.silenceBudget === undefined) throw mutateError('unavailable', '统一沉默预算未配置')
+          const active = requireBool(args, 'active')
+          deps.silenceBudget.setFocusSilent(active)
+          const snapshot = deps.silenceBudget.snapshot()
+          const receipt = active
+            ? '专注静默模式已开启（非承诺类主动打扰与唤醒暂停）'
+            : '专注静默模式已关闭（恢复正常主动节流）'
+          return commit(req, 'silence', { focusSilent: active, snapshot }, { focusSilent: active, snapshot }, receipt)
+        }
+        case 'persona.switch': {
+          if (deps.persona === undefined) throw mutateError('unavailable', '人格库未配置')
+          const preset = requireStr(args, 'preset')
+          const active = deps.persona.switchTo(OWNER, preset)
+          const receipt = `人格预设已切换为「${active}」`
+          return commit(req, 'persona', { active }, { active }, receipt)
+        }
+        case 'skill.adopt': {
+          if (deps.skills === undefined) throw mutateError('unavailable', '技能库未配置')
+          const cur = requireSkill(deps.skills, requireStr(args, 'skillId'))
+          const skill = deps.skills.adopt(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          return commit(req, 'skills', { skill }, { skill }, `技能「${skill.title}」(${skill.id}) 已采用 (active, rev=${skill.revision})`)
+        }
+        case 'skill.retire': {
+          if (deps.skills === undefined) throw mutateError('unavailable', '技能库未配置')
+          const cur = requireSkill(deps.skills, requireStr(args, 'skillId'))
+          const reason = requireStr(args, 'reason')
+          const skill = deps.skills.retire(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
+          return commit(req, 'skills', { skill }, { skill }, `技能「${skill.title}」(${skill.id}) 已退役（原因：${reason}）`)
+        }
+        case 'taint.clear': {
+          if (deps.authority === undefined) throw mutateError('unavailable', '授权器未配置')
+          const sid = optionalStr(args, 'sessionId') ?? deps.currentSessionId()
+          if (sid === '') throw mutateError('bad-request', '缺少非空 sessionId')
+          const taintId = optionalStr(args, 'taintId')
+          const cleared = deps.authority.clearSessionTaint(OWNER, sid, taintId)
+          const remaining = deps.authority.sessionTaintsOf(sid).length
+          const patchPayload = { sessionId: sid, cleared, remaining, tainted: remaining > 0 }
+          const receipt = `会话 ${sid} 已解除 ${cleared} 条外部污点标记（剩余 ${remaining} 条）`
+          return commit(req, 'security', patchPayload, patchPayload, receipt)
+        }
+        default:
+          return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)
+      }
+    } catch (error) {
+      const mapped = classifyCaughtError(error)
+      return ownerMutateErrorPush(req.id, req.op, mapped.code, mapped.message)
+    }
+  }
+}

@@ -15,6 +15,15 @@ export { cap, parseCapability, capabilityKey } from './capability.ts'
 export { normalizePath, realpathBestEffort, isWithin, resolveWorkspacePath } from './paths.ts'
 export type { WorkspacePathBounds } from './paths.ts'
 export { classify } from './classify.ts'
+export {
+  HIGH_PRIVILEGE_TOOL_PREFIXES,
+  minTrust,
+  isHighPrivilegeMutationTool,
+  classifyTaintCrossBoundary,
+  type TrustLevel,
+  type TaintRecord,
+  type TaintCrossBoundaryCategory,
+} from './taint-matrix.ts'
 export { DEFAULT_READ_ONLY_SUBPATHS } from './types.ts'
 export type { AuthorityErrorCode } from './errors.ts'
-export type { AuthorityConfig, Capability, Decision, GrantView, ToolCall } from './types.ts'
+export type { AuthorityConfig, Capability, Decision, GrantView, ToolCall, VerifierSessionOptions } from './types.ts'

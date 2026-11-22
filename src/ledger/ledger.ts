@@ -6,6 +6,12 @@ import { isAbsolute, resolve } from 'node:path'
 import { ZERO_HASH, appendChained, canonicalJson, chainHash, eventHash, sha256hex, verifyChainRows } from '../chain/index.ts'
 import { raise } from './errors.ts'
 import { applyEvent, usageExceeded } from './fold.ts'
+import {
+  REQUIRED_REPRO_FIELDS,
+  buildLineageDag,
+  checkReproCompleteness,
+  type ResearchLineageDag,
+} from './lineage.ts'
 import type {
   AcceptanceSpec,
   Actor,
@@ -138,6 +144,7 @@ const VERIFIER: Actor = { kind: 'system', component: 'verifier' }
 const BUDGET: Actor = { kind: 'system', component: 'budget' }
 const STOP: Actor = { kind: 'system', component: 'stop' }
 const RECOVERY: Actor = { kind: 'system', component: 'recovery' }
+const AUTHORITY: Actor = { kind: 'system', component: 'authority' }
 
 const REPRO_FIELDS = new Set(['command', 'codeSha256', 'inputSha256s', 'envFingerprint', 'seed', 'tolerance'])
 
@@ -365,23 +372,45 @@ export class Ledger {
     return rows.map((r) => this.toStep(r))
   }
 
+  private mapEvidenceRow(r: {
+    task_id: string
+    artifact_path: string
+    sha256: string
+    produced_by: string
+    recorded_at: number
+    repro_json?: string | null
+  }): EvidenceRecord {
+    const rec: EvidenceRecord = {
+      taskId: r.task_id as TaskId,
+      artifactPath: r.artifact_path,
+      sha256: r.sha256,
+      producedBy: r.produced_by,
+      recordedAt: r.recorded_at,
+    }
+    if (typeof r.repro_json === 'string' && r.repro_json !== '') {
+      rec.repro = JSON.parse(r.repro_json) as ReproCapsule
+    }
+    return rec
+  }
+
   evidence(taskId: TaskId): EvidenceRecord[] {
     const rows = this.db.prepare('SELECT * FROM evidence WHERE task_id = ? ORDER BY rowid').all(taskId) as {
       task_id: string; artifact_path: string; sha256: string; produced_by: string; recorded_at: number; repro_json?: string | null
     }[]
-    return rows.map((r) => {
-      const rec: EvidenceRecord = {
-        taskId: r.task_id as TaskId,
-        artifactPath: r.artifact_path,
-        sha256: r.sha256,
-        producedBy: r.produced_by,
-        recordedAt: r.recorded_at,
-      }
-      if (typeof r.repro_json === 'string' && r.repro_json !== '') {
-        rec.repro = JSON.parse(r.repro_json) as ReproCapsule
-      }
-      return rec
-    })
+    return rows.map((r) => this.mapEvidenceRow(r))
+  }
+
+  /** 全账本证据列表（按写入顺序），供跨任务科研血缘构图。 */
+  allEvidence(): EvidenceRecord[] {
+    const rows = this.db.prepare('SELECT * FROM evidence ORDER BY rowid').all() as {
+      task_id: string; artifact_path: string; sha256: string; produced_by: string; recorded_at: number; repro_json?: string | null
+    }[]
+    return rows.map((r) => this.mapEvidenceRow(r))
+  }
+
+  /** 构筑科研血缘图 DAG（传 taskId 取单任务子图，省略取全账本跨任务图）。 */
+  lineageGraph(taskId?: TaskId): ResearchLineageDag {
+    return buildLineageDag(taskId === undefined ? this.allEvidence() : this.evidence(taskId))
   }
 
   // ---------- 校验辅助 ----------
@@ -619,8 +648,33 @@ export class Ledger {
     })
   }
 
-  claimDone(actor: Actor, ref: TaskRef): TaskSnapshot {
-    return this.transition(actor, ref, 'claimDone', ['active'], 'task.done-claimed', {})
+  claimDone(actor: Actor, ref: TaskRef, opts?: { requireReproCapsule?: boolean }): TaskSnapshot {
+    if (!opts?.requireReproCapsule) {
+      return this.transition(actor, ref, 'claimDone', ['active'], 'task.done-claimed', {})
+    }
+    return this.tx(() => {
+      const row = this.mustTask(ref.id)
+      this.perm(actor, 'claimDone')
+      this.checkRevision(row, ref)
+      this.checkPhase(row, ['active'], 'claimDone')
+      const records = this.evidence(ref.id)
+      if (records.length === 0) {
+        raise(
+          'EVIDENCE_MISSING',
+          `claimDone: task ${row.task_id} requires complete repro capsule (no evidence attached; missing: ${REQUIRED_REPRO_FIELDS.join(', ')})`,
+        )
+      }
+      const results = records.map((ev) => checkReproCompleteness(ev.repro))
+      if (!results.some((r) => r.ok)) {
+        const firstMissing = results[0]?.missing ?? [...REQUIRED_REPRO_FIELDS]
+        raise(
+          'EVIDENCE_MISSING',
+          `claimDone: task ${row.task_id} requires complete repro capsule (0/${records.length} complete; missing: ${firstMissing.join(', ')})`,
+        )
+      }
+      this.appendEvent(row.task_id, row.revision + 1, 'task.done-claimed', actor, {})
+      return this.snapshot(row.task_id)
+    })
   }
 
   cancel(actor: Actor, ref: TaskRef): TaskSnapshot {
@@ -641,6 +695,22 @@ export class Ledger {
       const row = this.mustTask(taskId)
       if (TERMINAL.has(row.phase) || row.phase === 'stopped-by-owner') return null
       this.appendEvent(row.task_id, row.revision + 1, 'task.stopped', STOP, {})
+      return this.snapshot(row.task_id)
+    })
+  }
+
+  /**
+   * 后台 Actor 遇未授权动作时的系统级阻塞（固定 `system/authority` 通道，ADR-04 / P1-f）。
+   * 若任务已处于 `blocked`，幂等返回当前快照；`blocked.by` 落为 `'system'`，模型侧不可自解。
+   */
+  blockForApproval(taskId: TaskId, reason: { code: string; message: string }): TaskSnapshot {
+    Ledger.nonEmpty(reason?.code, 'reason.code')
+    Ledger.nonEmpty(reason?.message, 'reason.message')
+    return this.tx(() => {
+      const row = this.mustTask(taskId)
+      if (row.phase === 'blocked') return this.snapshot(row.task_id)
+      this.checkPhase(row, ['active'], 'blockForApproval')
+      this.appendEvent(row.task_id, row.revision + 1, 'task.blocked', AUTHORITY, reason)
       return this.snapshot(row.task_id)
     })
   }

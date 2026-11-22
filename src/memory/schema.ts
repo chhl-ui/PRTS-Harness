@@ -269,6 +269,71 @@ CREATE TABLE IF NOT EXISTS mem_mentions (
   PRIMARY KEY (entity_key, turn_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mentions_turn ON mem_mentions(turn_id);
+
+-- ---- 认知编译器三投影（P1-e / ADR-02 / E2）：链外派生投影 + FTS5 trigram ----
+
+CREATE TABLE IF NOT EXISTS mem_policy_rules (
+  rule_id            TEXT PRIMARY KEY,
+  scope              TEXT NOT NULL DEFAULT 'prts',
+  origin             TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live','benchmark')),
+  domain             TEXT NOT NULL,
+  rule_text          TEXT NOT NULL,
+  applies_when       TEXT,
+  pinned             INTEGER NOT NULL DEFAULT 0,
+  provenance         TEXT NOT NULL CHECK (provenance IN ('stated','inferred')),
+  confirmation_basis TEXT NOT NULL CHECK (confirmation_basis IN ('owner-stated','model-inferred','verifier')),
+  source_trust       TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
+  source_turn_ids    TEXT,
+  source_fact_ids    TEXT,
+  confidence         REAL NOT NULL DEFAULT 0.7 CHECK (confidence >= 0 AND confidence <= 1),
+  updated_at_ms      INTEGER NOT NULL,
+  retired_at_ms      INTEGER,
+  deleted_at_ms      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_policy_rules_active ON mem_policy_rules(scope, origin, domain, retired_at_ms, deleted_at_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts_policy_rules USING fts5(body, tokenize='trigram');
+
+CREATE TABLE IF NOT EXISTS mem_timeline_events (
+  event_id        TEXT PRIMARY KEY,
+  scope           TEXT NOT NULL DEFAULT 'prts',
+  origin          TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live','benchmark')),
+  entity_key      TEXT NOT NULL,
+  event_summary   TEXT NOT NULL,
+  occurred_at_ms  INTEGER,
+  occurred_raw    TEXT,
+  session_id      TEXT NOT NULL,
+  source_trust    TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
+  source_turn_ids TEXT,
+  source_fact_ids TEXT,
+  updated_at_ms   INTEGER NOT NULL,
+  deleted_at_ms   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_timeline_entity ON mem_timeline_events(scope, origin, entity_key, deleted_at_ms);
+CREATE INDEX IF NOT EXISTS idx_timeline_time ON mem_timeline_events(scope, occurred_at_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts_timeline USING fts5(body, tokenize='trigram');
+
+CREATE TABLE IF NOT EXISTS mem_world_states (
+  state_id           TEXT PRIMARY KEY,
+  scope              TEXT NOT NULL DEFAULT 'prts',
+  origin             TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live','benchmark')),
+  subject            TEXT NOT NULL,
+  slot_key           TEXT NOT NULL,
+  current_value      TEXT NOT NULL,
+  previous_state_id  TEXT,
+  status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+  valid_from_ms      INTEGER,
+  provenance         TEXT NOT NULL CHECK (provenance IN ('stated','inferred')),
+  confirmation_basis TEXT NOT NULL CHECK (confirmation_basis IN ('owner-stated','model-inferred','verifier')),
+  pinned             INTEGER NOT NULL DEFAULT 0,
+  source_trust       TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
+  source_turn_ids    TEXT,
+  source_fact_ids    TEXT,
+  updated_at_ms      INTEGER NOT NULL,
+  retired_at_ms      INTEGER,
+  deleted_at_ms      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_world_states_slot ON mem_world_states(scope, origin, subject, slot_key, status, deleted_at_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts_world_states USING fts5(body, tokenize='trigram');
 `
 
 /** 打开（或创建）记忆库。`secure_delete` 是设计稿 §八 第 15 条的硬要求。 */

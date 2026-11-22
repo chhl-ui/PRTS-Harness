@@ -63,3 +63,11 @@ export interface GrantView {
   /** null = 全局授予；非空 = 只对该会话生效。 */
   sessionId: string | null
 }
+
+/** Clean-Room Verifier 对抗式盲验子会话的读写隔离策略（ADR-06 / P2-b）。 */
+export interface VerifierSessionOptions {
+  workDir: string
+  allowReadPaths: readonly string[]
+  denyReadPaths: readonly string[]
+  parentSession?: string
+}

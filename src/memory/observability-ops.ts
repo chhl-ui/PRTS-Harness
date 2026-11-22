@@ -118,6 +118,7 @@ export function queryInjectionRecords(
       chain?: string
       chains?: string[]
       dropped_chains?: string[]
+      ephemeral_chains?: string[]
       budget_tokens?: number
       tier_tokens?: ContextManifestTierTokens
       tier1_version?: string
@@ -139,6 +140,7 @@ export function queryInjectionRecords(
       ...(p.chain === undefined ? {} : { chain: p.chain }),
       ...(p.chains === undefined ? {} : { chains: p.chains }),
       ...(p.dropped_chains === undefined ? {} : { droppedChains: p.dropped_chains }),
+      ...(p.ephemeral_chains === undefined ? {} : { ephemeralChains: p.ephemeral_chains }),
       ...(p.budget_tokens === undefined ? {} : { budgetTokens: p.budget_tokens }),
       ...(p.tier_tokens === undefined ? {} : { tierTokens: p.tier_tokens }),
       ...(p.tier1_version === undefined ? {} : { tier1Version: p.tier1_version }),

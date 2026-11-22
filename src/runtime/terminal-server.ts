@@ -36,7 +36,18 @@
  * 预期行为，衡量「是否停止接新活」的指标是**新回合起始数**，不是模型调用次数。
  */
 import type { Socket } from 'node:net'
+import type {
+  ActionCardPush,
+  OwnerMutateRequest,
+  OwnerMutateResultPush,
+  OwnerPhase,
+  OwnerPush,
+  QueryRequest,
+  QueryResultPush,
+  StatePatchPush,
+} from './owner-protocol.ts'
 import {
+  actionCardPush,
   approvalRequestPush,
   decodeOwnerRequest,
   encode,
@@ -44,11 +55,12 @@ import {
   eventPush,
   lineParser,
   listenPipe,
+  ownerMutateErrorPush,
   queryErrorPush,
+  statePatchPush,
   statusPush,
   toolPush,
 } from './owner-protocol.ts'
-import type { OwnerPhase, OwnerPush, QueryRequest, QueryResultPush } from './owner-protocol.ts'
 
 export interface ApprovalAskInfo {
   callId: string
@@ -80,6 +92,10 @@ export interface TerminalServer {
   pushTurnEnd(text: string): void
   /** 工具活动 → tool push（call/result）。 */
   pushTool(phase: 'call' | 'result', callId: string, name: string, detail: string, isError?: boolean): void
+  /** 后台 Actor 遇未授权动作并自动阻塞时推送非阻塞动作卡（ADR-04 / P1-f）。 */
+  pushActionCard(card: Omit<ActionCardPush, 'type'>): void
+  /** 工作台直操后推送单调增量状态补丁（ADR-14 / P2-a）。 */
+  pushStatePatch(patch: Omit<StatePatchPush, 'type' | 'seq'>): StatePatchPush
   /** 作为 ChatDeps.approvalChannel.ask 的实现。 */
   requestApproval(info: ApprovalAskInfo): Promise<boolean>
   /**
@@ -105,6 +121,11 @@ export interface TerminalServerOptions {
    * 一个查询不能把管道带崩。
    */
   onQuery?: (req: QueryRequest) => Promise<QueryResultPush>
+  /**
+   * 确定性直操处理器（`owner/mutate`，ADR-14 / P2-a）。
+   * 未注入时一律回 `owner/mutate.result(ok: false, 'unavailable')`。
+   */
+  onMutate?: (req: OwnerMutateRequest) => Promise<OwnerMutateResultPush>
 }
 
 /**
@@ -145,6 +166,9 @@ export function createTerminalServer(
    * 只缓存 host 类（delta / turn-end 是回合内产生的，没有客户端时本就不该发）。
    */
   const preamble: string[] = []
+  const pendingActionCards: Array<Omit<ActionCardPush, 'type'>> = []
+  const pendingPatches: StatePatchPush[] = []
+  let patchSeq = 0
   const PREAMBLE_LIMIT = 50
 
   const pipe = listenPipe(pipeName)
@@ -234,6 +258,20 @@ export function createTerminalServer(
       )
       return
     }
+    if (req.type === 'owner/mutate') {
+      // 控制面板直操同样走旁路：任意相位（含 awaiting-approval）皆可执行，不改审批状态机。
+      const handle = options.onMutate
+      if (handle === undefined) {
+        push(ownerMutateErrorPush(req.id, req.op, 'unavailable', '本服务端未启用确定性直操（owner/mutate）'))
+        return
+      }
+      void handle(req).then(
+        (res) => push(res),
+        (error) => push(ownerMutateErrorPush(req.id, req.op, 'internal',
+          error instanceof Error ? error.message : String(error))),
+      )
+      return
+    }
     if (req.type === 'approval.answer') {
       if (pending === undefined) {
         push(errorPush('stale-approval', '当前没有待审批请求'))
@@ -297,8 +335,10 @@ export function createTerminalServer(
     socket.on('data', lineParser((msg) => onLine(conn, msg), onBadLine))
     socket.on('close', () => onClientClose(conn))
     socket.on('error', () => onClientClose(conn))
-    // 补发客户端连上之前产生的宿主输出（开场白、未结任务提示），否则人会看到一片空白。
+    // 补发客户端连上之前产生的宿主输出（开场白、未结任务提示）、待处理动作卡与增量状态补丁。
     for (const text of preamble.splice(0)) push(eventPush('host', text))
+    for (const card of pendingActionCards.splice(0)) push(actionCardPush(card))
+    for (const p of pendingPatches.splice(0)) push(p)
     push(statusPush(phase))
     offerToAcceptor(makeLines(conn))
   })
@@ -322,6 +362,23 @@ export function createTerminalServer(
     pushTurnEnd(text: string): void { push(eventPush('turn-end', text)) },
     pushTool(phase, callId, name, detail, isError): void {
       push(toolPush(phase, callId, name, detail, isError))
+    },
+    pushActionCard(card: Omit<ActionCardPush, 'type'>): void {
+      if (client === undefined) {
+        if (pendingActionCards.length < PREAMBLE_LIMIT) pendingActionCards.push(card)
+        return
+      }
+      push(actionCardPush(card))
+    },
+    pushStatePatch(patch: Omit<StatePatchPush, 'type' | 'seq'>): StatePatchPush {
+      patchSeq += 1
+      const full = statePatchPush(patchSeq, patch.domain, patch.op, patch.patch, patch.receipt, patch.ts)
+      if (client === undefined) {
+        if (pendingPatches.length < PREAMBLE_LIMIT) pendingPatches.push(full)
+        return full
+      }
+      push(full)
+      return full
     },
     requestApproval(info: ApprovalAskInfo): Promise<boolean> {
       return new Promise<boolean>((resolve) => {

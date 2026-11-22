@@ -24,11 +24,14 @@ export interface Tier1Snapshot {
 export interface BuildTier1SnapshotOptions {
   maxPinned?: number
   maxTopics?: number
+  maxPolicyRules?: number
+  maxWorldStates?: number
   estimateTokens?: (text: string) => number
 }
 
 export function buildTier1SnapshotFromMemory(
-  store: Pick<MemoryStore, 'listPinnedFacts' | 'listTopics'>,
+  store: Pick<MemoryStore, 'listPinnedFacts' | 'listTopics'>
+    & Partial<Pick<MemoryStore, 'listPolicyRules' | 'listWorldStates'>>,
   opts: BuildTier1SnapshotOptions = {},
 ): Tier1Snapshot | null {
   const estimate = opts.estimateTokens ?? defaultEstimateTokens
@@ -47,7 +50,25 @@ export function buildTier1SnapshotFromMemory(
     topics = []
   }
 
-  if (pinned.length === 0 && topics.length === 0) return null
+  let policyRules: ReturnType<MemoryStore['listPolicyRules']> = []
+  if (typeof store.listPolicyRules === 'function') {
+    try {
+      policyRules = store.listPolicyRules({ limit: opts.maxPolicyRules ?? 20 })
+    } catch {
+      policyRules = []
+    }
+  }
+
+  let worldStates: ReturnType<MemoryStore['listWorldStates']> = []
+  if (typeof store.listWorldStates === 'function') {
+    try {
+      worldStates = store.listWorldStates({ limit: opts.maxWorldStates ?? 20 })
+    } catch {
+      worldStates = []
+    }
+  }
+
+  if (pinned.length === 0 && topics.length === 0 && policyRules.length === 0 && worldStates.length === 0) return null
 
   const lines: string[] = ['[长期稳定上下文·Tier1]（会话开场冻结，会话期间保持稳定）：']
   const rawEntries: Array<{ id: string; text: string }> = []
@@ -67,6 +88,24 @@ export function buildTier1SnapshotFromMemory(
     const line = `活跃主题目录：${summary}`
     lines.push(line)
     rawEntries.push({ id: 'topic-dir', text: summary })
+  }
+
+  if (policyRules.length > 0) {
+    lines.push('偏好与行为规则（PolicyMem）：')
+    for (const rule of policyRules) {
+      const line = `- [${rule.domain}] ${rule.ruleText}`
+      lines.push(line)
+      rawEntries.push({ id: rule.ruleId, text: line })
+    }
+  }
+
+  if (worldStates.length > 0) {
+    lines.push('当前世界状态（WorldModel）：')
+    for (const st of worldStates) {
+      const line = `- [${st.slotKey}] ${st.subject}: ${st.currentValue}`
+      lines.push(line)
+      rawEntries.push({ id: st.stateId, text: line })
+    }
   }
 
   const text = lines.join('\n')

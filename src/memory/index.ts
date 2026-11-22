@@ -81,3 +81,33 @@ export {
   organizeReading, renderReading,
   type ReadingDeps, type ReadingCard, type ReadingRender,
 } from './reading.ts'
+export {
+  compilePolicyRules,
+  listActivePolicyRules,
+  type CompilePolicyOptions,
+  type ListPolicyOptions,
+} from './policy-mem.ts'
+export {
+  compileTimeline,
+  queryTimeline,
+  type CompileTimelineOptions,
+  type QueryTimelineOptions,
+} from './timeline.ts'
+export {
+  compileWorldModel,
+  listActiveWorldStates,
+  getWorldStateHistory,
+  type CompileWorldModelOptions,
+  type ListWorldStatesOptions,
+} from './world-model.ts'
+export {
+  compileCognitiveProjections,
+  type CompileCognitiveOptions,
+} from './cognitive-compiler.ts'
+export type {
+  PolicyRuleRow,
+  TimelineEventRow,
+  WorldStateRow,
+  CompileStageResult,
+  CognitiveCompileResult,
+} from './types.ts'

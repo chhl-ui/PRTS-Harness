@@ -24,9 +24,11 @@
  * - 不传预算 = 不裁，保持旧行为。
  */
 import type { ContextManifestEntry, RecordInjectionInput } from '../memory/types.ts'
+import { DEFAULT_EPHEMERAL_CHAINS } from './ephemeral-tail.ts'
 import type { Tier1Snapshot } from './tier1-snapshot.ts'
 import { defaultEstimateTokens } from './token-budget.ts'
 
+export { DEFAULT_EPHEMERAL_CHAINS } from './ephemeral-tail.ts'
 export type { Tier1Snapshot, Tier1SnapshotEntry } from './tier1-snapshot.ts'
 
 export interface AssemblyBudget {
@@ -80,6 +82,13 @@ export interface AssemblyDeps {
   onDelivered?: (chains: readonly string[], sessionId: string) => void
   /** 裁剪顺序，低 → 高。默认 proactive 最先、memory 最后。 */
   dropOrder?: readonly string[]
+  /** 走易失尾块通道（不写 session.v4.jsonl）的 Tier 3 链标识，默认 `DEFAULT_EPHEMERAL_CHAINS`。 */
+  ephemeralChains?: readonly string[]
+  /**
+   * 接收本步裁剪后需通过易失尾块通道发送的消息（不含持久化链）。
+   * 传入本回调即开启分流；抛错时自动回落为保留进 `decision.messages`。
+   */
+  onEphemeralTail?: (sessionId: string, messages: readonly unknown[]) => void
 }
 
 interface HookContext {
@@ -182,10 +191,17 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
 
   const off = hookCtx.on('agent/pre-step', async (payload, next) => {
     const decision = await next() as Decision
-    if (decision.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+    const p = payload as { agent?: { session?: { id?: string } }; turn?: number; step?: number }
+    const sessionId = p.agent?.session?.id ?? ''
+    if (decision.kind !== 'enter' || !Array.isArray(decision.messages)) {
+      if (sessionId !== '' && deps.onEphemeralTail !== undefined) {
+        try {
+          deps.onEphemeralTail(sessionId, [])
+        } catch { /* 清理失败不影响拒签返回 */ }
+      }
+      return decision
+    }
     try {
-      const p = payload as { agent?: { session?: { id?: string } }; turn?: number; step?: number }
-      const sessionId = p.agent?.session?.id ?? ''
       const turn = typeof p.turn === 'number' ? p.turn : -1
       const step = typeof p.step === 'number' ? p.step : -1
 
@@ -280,6 +296,28 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
         }
       }
       const tier3Tokens = tier3CostOf(kept)
+      const retained = chains.filter((c) => !dropped.includes(c))
+
+      // 3.5) 易失尾块分流：仅对裁剪后仍保留、且属于 ephemeralSet 的 Tier 3 链执行；
+      // 抛错则回落为持久化进 decision.messages，绝不静默吞掉注入。
+      const ephemeralEnabled = deps.onEphemeralTail !== undefined && sessionId !== ''
+      const ephemeralSet = ephemeralEnabled ? new Set(deps.ephemeralChains ?? DEFAULT_EPHEMERAL_CHAINS) : undefined
+      let finalEntries = kept
+      let tailTransferred = false
+      if (ephemeralSet !== undefined) {
+        const ephemeralKept = kept.filter((e) => e.chain !== undefined && ephemeralSet.has(e.chain))
+        try {
+          deps.onEphemeralTail!(sessionId, ephemeralKept.map((e) => e.message))
+          tailTransferred = true
+          finalEntries = kept.filter((e) => e.chain === undefined || !ephemeralSet.has(e.chain))
+        } catch {
+          tailTransferred = false
+          finalEntries = kept
+        }
+      }
+      const deliveredEphemeralChains = ephemeralSet !== undefined
+        ? (tailTransferred ? retained.filter((c) => ephemeralSet.has(c)) : [])
+        : undefined
 
       // 4) 构造完整 Context Manifest（仅元数据，绝不含正文）。
       const manifestEntries: ContextManifestEntry[] = []
@@ -316,6 +354,9 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
       for (const e of tier3Injected) {
         const ch = e.chain as string
         const isKept = !droppedSet.has(ch)
+        const delivery = ephemeralSet !== undefined
+          ? (tailTransferred && ephemeralSet.has(ch) ? 'ephemeral-tail' : 'persistent')
+          : undefined
         manifestEntries.push({
           id: idOf(e.message) ?? `${ch}-unknown`,
           chain: ch,
@@ -323,6 +364,7 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
           tokens: estimate(textOf(e.message)),
           kept: isKept,
           ...(isKept ? {} : { dropReason: 'budget' }),
+          ...(delivery === undefined ? {} : { delivery }),
         })
       }
 
@@ -351,6 +393,7 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
           chain: 'assembly',
           chains,
           droppedChains: dropped,
+          ...(deliveredEphemeralChains === undefined ? {} : { ephemeralChains: deliveredEphemeralChains }),
           ...(budget === undefined ? {} : { budgetTokens: budget.maxTokens }),
           tierTokens: {
             tier0: tier0Tokens,
@@ -366,13 +409,16 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
 
       // 投递确认：只报**裁剪之后仍在**的链。单独 try/catch——回调失败不能让装配崩，
       // 更不能退化成「注入消失」。
-      const retained = chains.filter((c) => !dropped.includes(c))
       try {
         deps.onDelivered?.(retained, sessionId)
       } catch { /* 投递确认失败不阻断装配 */ }
 
-      const finalMessages = kept.map((e) => e.message)
-      if (finalMessages.length === decision.messages.length && workingMessages === decision.messages) {
+      const finalMessages = finalEntries.map((e) => e.message)
+      if (
+        finalMessages.length === decision.messages.length
+        && workingMessages === decision.messages
+        && finalMessages.every((m, idx) => m === decision.messages[idx])
+      ) {
         return decision
       }
       return { ...decision, messages: finalMessages }
@@ -385,6 +431,9 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
   return {
     clearSession(sessionId: string): void {
       frozenTier1.delete(sessionId)
+      try {
+        deps.onEphemeralTail?.(sessionId, [])
+      } catch { /* ignore */ }
     },
     tier1VersionFor(sessionId: string): string | undefined {
       return frozenTier1.get(sessionId)?.snapshot?.version

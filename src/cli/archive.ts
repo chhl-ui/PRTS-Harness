@@ -28,7 +28,17 @@ import { SkillStore } from '../skills/index.ts'
 const ARCHIVE_FORMAT = 1
 
 /** 需要核对条数的表。缺表时不报错（不同版本装的库表不完全一样），记为 -1。 */
-const MEMORY_TABLES = ['mem_turns', 'mem_facts', 'mem_intents', 'mem_profiles', 'mem_summaries', 'mem_vectors']
+const MEMORY_TABLES = [
+  'mem_turns',
+  'mem_facts',
+  'mem_intents',
+  'mem_profiles',
+  'mem_summaries',
+  'mem_vectors',
+  'mem_policy_rules',
+  'mem_timeline_events',
+  'mem_world_states',
+]
 const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks', 'evidence']
 /**
  * 人格库的表。为什么必须进归档：运行时的人格前缀取的是

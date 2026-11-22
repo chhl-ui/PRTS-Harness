@@ -26,10 +26,13 @@ import { loadApiKey } from './secret.ts'
 import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
 import { buildOwnerChatDeps } from './owner-chat-deps.ts'
-import { OWNER_ENDPOINT_FILE, ownerTermPipeName, queryErrorPush } from '../runtime/owner-protocol.ts'
-import type { QueryRequest, QueryResultPush } from '../runtime/owner-protocol.ts'
+import {
+  OWNER_ENDPOINT_FILE, ownerMutateErrorPush, ownerTermPipeName, queryErrorPush,
+  type OwnerMutateRequest, type OwnerMutateResultPush, type QueryRequest, type QueryResultPush,
+} from '../runtime/owner-protocol.ts'
 import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
 import { createOwnerQuery } from '../runtime/owner-query.ts'
+import { createOwnerMutate } from '../runtime/owner-mutate.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
 
@@ -65,10 +68,14 @@ const pipeName = ownerTermPipeName()
 // 只读查询的处理器要等 runtime 起来才有数据源，所以先留槽：就绪前一律回
 // unavailable（不是 error——客户端会把无 id 的 error 判成「不支持 query」并永久停用）。
 let handleQuery: ((req: QueryRequest) => Promise<QueryResultPush>) | undefined
+let handleMutate: ((req: OwnerMutateRequest) => Promise<OwnerMutateResultPush>) | undefined
 const term = createTerminalServer(pipeName, {
   onQuery: (req) => handleQuery === undefined
     ? Promise.resolve(queryErrorPush(req.id, req.what, 'unavailable', '运行时尚未就绪'))
     : handleQuery(req),
+  onMutate: (req) => handleMutate === undefined
+    ? Promise.resolve(ownerMutateErrorPush(req.id, req.op, 'unavailable', '运行时尚未就绪'))
+    : handleMutate(req),
 })
 
 // 2) 再原子发布。写 .tmp 再 rename，读方要么看不到文件、要么看到完整内容。
@@ -89,6 +96,7 @@ const app = await startRuntime({
 // M3：工具活动上通道——UI 侧的活动流水（桌面客户端与 chat:remote 都能看到
 // 模型调用的是哪个工具）。纯观测，不进入守卫/审批路径。
 const detachToolFeed = attachToolFeed(app.ctx, term)
+const offActionCards = app.backgroundActors.onActionCard((card) => term.pushActionCard(card))
 
 // 服务端会话 id：同一进程内多次 accept 共用它（重连沿用同一个会话与 agent），
 // 但**跨进程不能复用**。Windows 会快速回收 pid，「上次 serve 被杀、下次拿到同一个
@@ -107,6 +115,17 @@ handleQuery = createOwnerQuery({
   agents: app.ctx.get('agents') as QueryAgentRegistry | undefined,
   currentSessionId: () => currentSessionId,
   sandboxModeFor: app.sandboxModeFor,
+})
+handleMutate = createOwnerMutate({
+  ledger: app.ledger,
+  memory: app.memory,
+  persona: app.persona,
+  skills: app.skills,
+  silenceBudget: app.silenceBudget,
+  authority: app.authority,
+  currentSessionId: () => currentSessionId,
+  onPatch: (p) => term.pushStatePatch(p),
+  onReceipt: (sid, r) => app.ownerUiReceipts.enqueue(sid, r),
 })
 // 进程信号才整体退出；客户端断开不是退出理由（客户端寿命与运行时寿命解耦）。
 process.on('SIGINT', () => term.close())
@@ -144,6 +163,7 @@ try {
   // 3) 退出顺序与启动相反：先撤端点，再关管道。
   try { rmSync(endpointPath, { force: true }) } catch { /* 已被删 */ }
   detachToolFeed()
+  offActionCards()
   term.close()
   await app.dispose()
 }

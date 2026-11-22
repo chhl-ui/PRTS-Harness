@@ -54,6 +54,9 @@ export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
     facts: [],
     profiles: [],
     summaries: [],
+    policyRules: [],
+    timelineEvents: [],
+    worldStates: [],
     vectors: 0,
     mentions: 0,
     orphanEntities: 0,
@@ -65,6 +68,9 @@ export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
   const factSet = new Set<string>()
   const profSet = new Set<string>()
   const sumSet = new Set<string>()
+  const polSet = new Set<string>()
+  const tleSet = new Set<string>()
+  const wsSet = new Set<string>()
   const tops = new Set<string>()
   for (const id of ids) {
     const t = resolveForgetTarget(db, id)
@@ -90,9 +96,21 @@ export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
       if (!tops.has(r.summary_id) && !sumSet.has(r.summary_id)) plan.causeOf[r.summary_id] = turnId
       if (!tops.has(r.summary_id)) sumSet.add(r.summary_id)
     }
+    for (const r of db.prepare('SELECT rule_id FROM mem_policy_rules WHERE source_turn_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { rule_id: string }[]) {
+      if (!polSet.has(r.rule_id)) plan.causeOf[r.rule_id] = turnId
+      polSet.add(r.rule_id)
+    }
+    for (const r of db.prepare('SELECT event_id FROM mem_timeline_events WHERE source_turn_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { event_id: string }[]) {
+      if (!tleSet.has(r.event_id)) plan.causeOf[r.event_id] = turnId
+      tleSet.add(r.event_id)
+    }
+    for (const r of db.prepare('SELECT state_id FROM mem_world_states WHERE source_turn_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { state_id: string }[]) {
+      if (!wsSet.has(r.state_id)) plan.causeOf[r.state_id] = turnId
+      wsSet.add(r.state_id)
+    }
   }
-  // fact 级联：profiles 的 evidence_fact_ids 含该 fact_id。
-  // 链式级联 turn→fact→profile：profile 的 cause 回溯到那个顶层 turn。
+  // fact 级联：profiles 的 evidence_fact_ids 含该 fact_id，及三类认知投影的 source_fact_ids 含该 fact_id。
+  // 链式级联 turn→fact→profile/投影：派生项的 cause 回溯到那个顶层 turn。
   for (const factId of factSet) {
     const cause = plan.causeOf[factId] ?? factId
     const like = `%"${factId}"%`
@@ -100,11 +118,26 @@ export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
       if (!tops.has(r.profile_id) && !profSet.has(r.profile_id)) plan.causeOf[r.profile_id] = cause
       if (!tops.has(r.profile_id)) profSet.add(r.profile_id)
     }
+    for (const r of db.prepare('SELECT rule_id FROM mem_policy_rules WHERE source_fact_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { rule_id: string }[]) {
+      if (!polSet.has(r.rule_id)) plan.causeOf[r.rule_id] = cause
+      polSet.add(r.rule_id)
+    }
+    for (const r of db.prepare('SELECT event_id FROM mem_timeline_events WHERE source_fact_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { event_id: string }[]) {
+      if (!tleSet.has(r.event_id)) plan.causeOf[r.event_id] = cause
+      tleSet.add(r.event_id)
+    }
+    for (const r of db.prepare('SELECT state_id FROM mem_world_states WHERE source_fact_ids LIKE ? AND deleted_at_ms IS NULL').all(like) as { state_id: string }[]) {
+      if (!wsSet.has(r.state_id)) plan.causeOf[r.state_id] = cause
+      wsSet.add(r.state_id)
+    }
   }
   plan.turns = [...turnSet]
   plan.facts = [...factSet]
   plan.profiles = [...profSet]
   plan.summaries = [...sumSet]
+  plan.policyRules = [...polSet]
+  plan.timelineEvents = [...tleSet]
+  plan.worldStates = [...wsSet]
   if (turnSet.size > 0) {
     const slots = [...turnSet].map(() => '?').join(',')
     plan.mentions = (db.prepare(`SELECT count(*) AS c FROM mem_mentions WHERE turn_id IN (${slots})`).get(...turnSet) as { c: number }).c
@@ -192,6 +225,9 @@ export function executeForget(
       const factsOf = plan.facts.filter((f) => plan.causeOf[f] === topId)
       const profilesOf = plan.profiles.filter((p) => plan.causeOf[p] === topId)
       const sumsOf = plan.summaries.filter((x) => plan.causeOf[x] === topId)
+      const polsOf = plan.policyRules.filter((x) => plan.causeOf[x] === topId)
+      const tlesOf = plan.timelineEvents.filter((x) => plan.causeOf[x] === topId)
+      const wsOf = plan.worldStates.filter((x) => plan.causeOf[x] === topId)
       const ownerPairs: Array<[string, string]> = [
         [topId.startsWith('turn-') ? 'turn' : topId.startsWith('fact-') ? 'fact' : topId.startsWith('profile-') ? 'profile' : 'summary', topId],
         ...factsOf.map((i): [string, string] => ['fact', i]),
@@ -200,6 +236,9 @@ export function executeForget(
       return {
         profiles: profilesOf,
         summaries: sumsOf,
+        policy_rules: polsOf,
+        timeline_events: tlesOf,
+        world_states: wsOf,
         vectors: vectorsOf(ownerPairs),
         mentions: topId.startsWith('turn-')
           ? (db.prepare('SELECT count(*) AS c FROM mem_mentions WHERE turn_id = ?').get(topId) as { c: number }).c
@@ -236,6 +275,23 @@ export function executeForget(
       const rid = (db.prepare('SELECT rowid AS r FROM mem_profiles WHERE profile_id = ?').get(id) as { r: number } | undefined)?.r
       if (rid !== undefined) db.prepare('DELETE FROM mem_fts_profiles WHERE rowid = ?').run(rid)
       db.prepare('DELETE FROM mem_profiles WHERE profile_id = ?').run(id)
+    }
+    // policy_rules / timeline_events / world_states：删行 + FTS
+    for (const id of plan.policyRules) {
+      const rid = (db.prepare('SELECT rowid AS r FROM mem_policy_rules WHERE rule_id = ?').get(id) as { r: number } | undefined)?.r
+      if (rid !== undefined) db.prepare('DELETE FROM mem_fts_policy_rules WHERE rowid = ?').run(rid)
+      db.prepare('DELETE FROM mem_policy_rules WHERE rule_id = ?').run(id)
+    }
+    for (const id of plan.timelineEvents) {
+      const rid = (db.prepare('SELECT rowid AS r FROM mem_timeline_events WHERE event_id = ?').get(id) as { r: number } | undefined)?.r
+      if (rid !== undefined) db.prepare('DELETE FROM mem_fts_timeline WHERE rowid = ?').run(rid)
+      db.prepare('DELETE FROM mem_timeline_events WHERE event_id = ?').run(id)
+    }
+    for (const id of plan.worldStates) {
+      const rid = (db.prepare('SELECT rowid AS r FROM mem_world_states WHERE state_id = ?').get(id) as { r: number } | undefined)?.r
+      if (rid !== undefined) db.prepare('DELETE FROM mem_fts_world_states WHERE rowid = ?').run(rid)
+      db.prepare('UPDATE mem_world_states SET previous_state_id = NULL WHERE previous_state_id = ?').run(id)
+      db.prepare('DELETE FROM mem_world_states WHERE state_id = ?').run(id)
     }
     // summaries：删行 + FTS + 清正文（summaries 的 body 在 mem_bodies）
     for (const id of plan.summaries) {
@@ -290,7 +346,16 @@ export function executeForget(
     throw e
   }
   // 提交后做物理层收口：FTS 段合并（旧 token 仍在段里）+ WAL 截断（旧页还在文件里）。
-  for (const t of ['mem_fts_turns', 'mem_fts_facts', 'mem_fts_sessions', 'mem_fts_profiles', 'mem_fts_summaries']) {
+  for (const t of [
+    'mem_fts_turns',
+    'mem_fts_facts',
+    'mem_fts_sessions',
+    'mem_fts_profiles',
+    'mem_fts_summaries',
+    'mem_fts_policy_rules',
+    'mem_fts_timeline',
+    'mem_fts_world_states',
+  ]) {
     db.exec(`INSERT INTO ${t}(${t}) VALUES('optimize')`)
   }
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
