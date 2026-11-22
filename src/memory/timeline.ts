@@ -24,8 +24,22 @@ import type {
 
 const DEFAULT_SCOPE = 'prts'
 const MAX_ENTITIES_PER_TURN = 6
+const MAX_FTS_ENTITIES = 3
 const GENERIC_SUBJECTS = new Set(['我', '博士', '用户', 'user', 'assistant', 'system', 'i'])
 const CJK_BRACKET_QUOTE_RE = /[「《]([^」》\n]{2,40})[」》]/g
+const TIMELINE_QUERY_NOISE: ReadonlySet<string> = new Set([
+  'how', 'many', 'much', 'long', 'ago', 'day', 'days', 'week', 'weeks',
+  'month', 'months', 'year', 'years', 'last', 'recent', 'recently', 'before',
+  'after', 'since', 'first', 'second', 'third', 'time', 'times', 'date',
+  'passed', 'earlier', 'later', 'between', 'did', 'have', 'has', 'had',
+  'been', 'was', 'were', 'what', 'when', 'which', 'where', 'who', 'this',
+  'that', 'these', 'those', 'with', 'from', 'about', 'into', 'over', 'under',
+  'during', 'until', 'while', 'happened', 'happen', 'event', 'events',
+  'visit', 'visited', 'went', 'attend', 'attended', 'order', 'chronological',
+  'mention', 'mentioned', 'start', 'started', 'finish', 'finished', 'end', 'ended',
+  '多久', '几天', '几周', '几个月', '几年', '之前', '之后', '最近', '上次',
+  '多少', '经过', '已经', '时候', '时间', '顺序', '先发生', '后发生', '哪个', '哪些',
+])
 
 export interface CompileTimelineOptions {
   scope?: string
@@ -350,68 +364,161 @@ export function queryTimeline(db: DatabaseSync, opts: QueryTimelineOptions): Tim
   const limit = Math.max(1, opts.limit ?? 50)
   const originSlots = origins.map(() => '?').join(',')
 
-  const entityKeys = new Set<string>()
+  const anchoredKeys = new Set<string>()
   for (const k of opts.entityKeys ?? []) {
     const norm = normalizeKey(k)
-    if (norm !== '') entityKeys.add(norm)
+    if (norm !== '') anchoredKeys.add(norm)
   }
 
   const queryText = opts.text?.trim() ?? ''
   if (queryText !== '') {
     for (const ent of extractEntities(queryText)) {
-      entityKeys.add(ent.key)
+      anchoredKeys.add(ent.key)
     }
     CJK_BRACKET_QUOTE_RE.lastIndex = 0
     for (const m of queryText.matchAll(CJK_BRACKET_QUOTE_RE)) {
       const k = normalizeKey(m[1] ?? '')
-      if (k !== '') entityKeys.add(k)
+      if (k !== '') anchoredKeys.add(k)
     }
+  }
 
+  const entityKeys = new Set<string>()
+  const directEventIds = new Set<string>()
+  if (anchoredKeys.size > 0) {
+    const anchoredList = [...anchoredKeys]
+    const anchoredSlots = anchoredList.map(() => '?').join(',')
+    const anchoredMatches = db.prepare(
+      `SELECT DISTINCT entity_key AS ek
+         FROM mem_timeline_events
+        WHERE scope = ? AND origin IN (${originSlots}) AND deleted_at_ms IS NULL
+          AND entity_key IN (${anchoredSlots})`,
+    ).all(scope, ...origins, ...anchoredList) as Array<{ ek: string }>
+    for (const r of anchoredMatches) entityKeys.add(r.ek)
+  }
+
+  if (entityKeys.size === 0 && directEventIds.size === 0 && queryText !== '') {
     const tokens = tokenize(queryText)
-    const longTokens = tokens.filter((t) => [...t].length >= 3)
-    if (longTokens.length > 0) {
-      const ftsMatch = longTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+    const informativeTokens = tokens.filter(
+      (t) => [...t].length >= 3 && !TIMELINE_QUERY_NOISE.has(t.toLowerCase()),
+    )
+
+    if (informativeTokens.length > 0) {
+      const ftsMatch = informativeTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
       const matched = db.prepare(
-        `SELECT DISTINCT e.entity_key AS ek
+        `SELECT e.event_id AS eid, e.entity_key AS ek, e.event_summary AS summary, bm25(mem_fts_timeline) AS score
            FROM mem_fts_timeline
            JOIN mem_timeline_events e ON e.rowid = mem_fts_timeline.rowid
           WHERE mem_fts_timeline MATCH ?
             AND e.scope = ? AND e.origin IN (${originSlots}) AND e.deleted_at_ms IS NULL
-          LIMIT ?`,
-      ).all(ftsMatch, scope, ...origins, Math.max(8, limit)) as Array<{ ek: string }>
-      for (const r of matched) entityKeys.add(r.ek)
+          ORDER BY bm25(mem_fts_timeline) ASC
+          LIMIT 64`,
+      ).all(ftsMatch, scope, ...origins) as Array<{ eid: string; ek: string; summary: string; score: number }>
+
+      const lowerTokens = informativeTokens.map((t) => t.toLowerCase())
+      const entityStats = new Map<string, { maxTokenHits: number; bestScore: number }>()
+      const genericRows: Array<{ eid: string; hits: number; score: number }> = []
+
+      for (const r of matched) {
+        const hay = `${r.ek} ${r.summary}`.toLowerCase()
+        let hits = 0
+        for (const tok of lowerTokens) {
+          if (hay.includes(tok)) hits += 1
+        }
+        if (GENERIC_SUBJECTS.has(r.ek)) {
+          genericRows.push({ eid: r.eid, hits, score: r.score })
+          continue
+        }
+        const prev = entityStats.get(r.ek)
+        if (prev === undefined) {
+          entityStats.set(r.ek, { maxTokenHits: hits, bestScore: r.score })
+        } else {
+          if (hits > prev.maxTokenHits) prev.maxTokenHits = hits
+          if (r.score < prev.bestScore) prev.bestScore = r.score
+        }
+      }
+
+      const rankedEntities = [...entityStats.entries()]
+      const hasMultiEntityHit = lowerTokens.length >= 2 && rankedEntities.some(([, s]) => s.maxTokenHits >= 2)
+      const entityCandidates = hasMultiEntityHit
+        ? rankedEntities.filter(([, s]) => s.maxTokenHits >= 2)
+        : rankedEntities
+      entityCandidates.sort((a, b) => (b[1].maxTokenHits - a[1].maxTokenHits) || (a[1].bestScore - b[1].bestScore))
+      for (const [ek] of entityCandidates.slice(0, MAX_FTS_ENTITIES)) {
+        entityKeys.add(ek)
+      }
+
+      const hasAnyMultiHit = lowerTokens.length >= 2
+        && (hasMultiEntityHit || genericRows.some((g) => g.hits >= 2))
+      const genericCandidates = hasAnyMultiHit
+        ? genericRows.filter((g) => g.hits >= 2)
+        : genericRows
+      genericCandidates.sort((a, b) => (b.hits - a.hits) || (a.score - b.score))
+      const maxGeneric = Math.min(limit, 6)
+      for (const g of genericCandidates.slice(0, maxGeneric)) {
+        directEventIds.add(g.eid)
+      }
     }
 
-    if (entityKeys.size === 0 && tokens.length > 0) {
-      const shortClauses = tokens.slice(0, 6).map(() => "(e.entity_key LIKE ? ESCAPE '\\' OR e.event_summary LIKE ? ESCAPE '\\')")
-      const shortArgs = tokens.slice(0, 6).flatMap((t) => {
-        const pat = `%${t.replace(/[\\%_]/g, '\\$&')}%`
-        return [pat, pat]
-      })
-      const matched = db.prepare(
-        `SELECT DISTINCT e.entity_key AS ek
-           FROM mem_timeline_events e
-          WHERE e.scope = ? AND e.origin IN (${originSlots}) AND e.deleted_at_ms IS NULL
-            AND (${shortClauses.join(' OR ')})
-          LIMIT ?`,
-      ).all(scope, ...origins, ...shortArgs, Math.max(8, limit)) as Array<{ ek: string }>
-      for (const r of matched) entityKeys.add(r.ek)
+    if (entityKeys.size === 0 && directEventIds.size === 0 && tokens.length > 0) {
+      const shortTokens = tokens
+        .filter((t) => {
+          const lower = t.toLowerCase()
+          if (TIMELINE_QUERY_NOISE.has(lower)) return false
+          const len = [...lower].length
+          if (len !== 2) return false
+          return informativeTokens.length === 0 || /[\u4e00-\u9fff]/.test(lower)
+        })
+        .slice(0, 6)
+      if (shortTokens.length > 0) {
+        const shortClauses = shortTokens.map(() => "(e.entity_key LIKE ? ESCAPE '\\' OR e.event_summary LIKE ? ESCAPE '\\')")
+        const shortArgs = shortTokens.flatMap((t) => {
+          const pat = `%${t.replace(/[\\%_]/g, '\\$&')}%`
+          return [pat, pat]
+        })
+        const matched = db.prepare(
+          `SELECT e.event_id AS eid, e.entity_key AS ek
+             FROM mem_timeline_events e
+            WHERE e.scope = ? AND e.origin IN (${originSlots}) AND e.deleted_at_ms IS NULL
+              AND (${shortClauses.join(' OR ')})
+            LIMIT 24`,
+        ).all(scope, ...origins, ...shortArgs) as Array<{ eid: string; ek: string }>
+        const maxGeneric = Math.min(limit, 6)
+        for (const r of matched) {
+          if (GENERIC_SUBJECTS.has(r.ek)) {
+            if (directEventIds.size < maxGeneric) directEventIds.add(r.eid)
+          } else if (entityKeys.size < MAX_FTS_ENTITIES) {
+            entityKeys.add(r.ek)
+          }
+        }
+      }
     }
   }
 
-  if (entityKeys.size === 0) return []
+  if (entityKeys.size === 0 && directEventIds.size === 0) return []
 
-  const keyList = [...entityKeys]
-  const keySlots = keyList.map(() => '?').join(',')
+  const filterClauses: string[] = []
+  const queryParams: Array<string | number> = [scope, ...origins]
+  if (entityKeys.size > 0) {
+    const keyList = [...entityKeys]
+    filterClauses.push(`entity_key IN (${keyList.map(() => '?').join(',')})`)
+    queryParams.push(...keyList)
+  }
+  if (directEventIds.size > 0) {
+    const idList = [...directEventIds]
+    filterClauses.push(`event_id IN (${idList.map(() => '?').join(',')})`)
+    queryParams.push(...idList)
+  }
+  queryParams.push(limit)
+
   const rows = db.prepare(
     `SELECT event_id, scope, origin, entity_key, event_summary, occurred_at_ms, occurred_raw,
             session_id, source_trust, source_turn_ids, source_fact_ids, updated_at_ms
        FROM mem_timeline_events
       WHERE scope = ? AND origin IN (${originSlots}) AND deleted_at_ms IS NULL
-        AND entity_key IN (${keySlots})
+        AND (${filterClauses.join(' OR ')})
       ORDER BY COALESCE(occurred_at_ms, 0) ASC, event_id ASC
       LIMIT ?`,
-  ).all(scope, ...origins, ...keyList, limit) as Array<{
+  ).all(...queryParams) as Array<{
     event_id: string
     scope: string
     origin: Origin

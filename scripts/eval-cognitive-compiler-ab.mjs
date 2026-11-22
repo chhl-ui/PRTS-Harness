@@ -56,6 +56,7 @@ const EMBED_POLICY = process.env.EMBED_POLICY === '1'
 const POLICY_MIN_SIM = Number(process.env.POLICY_MIN_SIM ?? '0.50')
 const WORLD_MIN_SIM = Number(process.env.WORLD_MIN_SIM ?? '0.52')
 const CONC = Math.max(1, Number(process.env.CONC ?? (LOCAL_LLM ? '1' : '5')))
+const CHAT_TEMP = Number(process.env.CHAT_TEMP ?? (LOCAL_LLM ? '0' : '0.1'))
 const EXPLICIT_API_BASE = process.env.LOCAL_API_BASE ?? process.env.DEEPSEEK_API_BASE
 let API_BASE = (
   LOCAL_LLM
@@ -240,7 +241,7 @@ async function answerQuestion(q, contextText) {
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    temperature: 0.1,
+    temperature: CHAT_TEMP,
     maxTokens: (LOCAL_LLM && !LOCAL_DISABLE_THINKING) ? 2048 : 700,
     kind: 'chat',
   })

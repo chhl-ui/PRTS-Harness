@@ -947,3 +947,138 @@ test('CC7 P1 实体级提示词约束与 WorldModel 多值并存槽/单值覆盖
     assert.ok(prompt.includes(banned), `fact prompt must mention banned coarse slot ${banned}`)
   }
 })
+
+test('CC8 P2 Timeline: 锚定实体优先直取与多词共现/停用时间词去噪', () => {
+  const { store } = openTempStore('prts-p1e-cc8-')
+
+  // 1. 目标跨会话实体 Nordstrom（2 条不同时间事件）+ 3 条含泛时间词的无关干扰实体
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-n1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I stopped by Nordstrom and picked up a pair of running shoes.',
+    occurredAtMs: 1_700_000_000_000,
+  })
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-n2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Went back to Nordstrom during their anniversary sale for winter jackets.',
+    occurredAtMs: 1_700_800_000_000,
+  })
+
+  // 3 个含 last/months/ago/recent/visited 泛词的无关实体事件
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-noise1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I visited "Science Museum" last week and saw a planetarium show.',
+    occurredAtMs: 1_699_000_000_000,
+  })
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-noise2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Started "Meal Prep Sunday" several months ago to save weekday time.',
+    occurredAtMs: 1_699_100_000_000,
+  })
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-noise3',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'My friend recommended "Blue Bottle" during a recent coffee chat.',
+    occurredAtMs: 1_699_200_000_000,
+  })
+
+  // 2. FTS 纯多词共现场景（无专名/引号实体）：多词命中实体压倒单词干扰实体
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-pottery',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'signed up for a beginner pottery wheel glazing workshop on the weekend.',
+    occurredAtMs: 1_700_500_000_000,
+  })
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-wheel-noise',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'replaced the squeaky steering wheel cover on my bike months ago.',
+    occurredAtMs: 1_699_300_000_000,
+  })
+
+  const compiled = store.compileTimeline({ nowMs: 1_701_000_000_000 })
+  assert.equal(compiled.abortedByConflict, false)
+  assert.ok(compiled.written >= 7)
+
+  const nordstromChain = store.queryTimeline({
+    text: 'How many months have passed since my last Nordstrom sale visit?',
+    limit: 8,
+  })
+  assert.equal(nordstromChain.length, 2, `expected only 2 Nordstrom events, got ${nordstromChain.length}`)
+  assert.deepEqual(nordstromChain.map((e) => e.sessionId), ['s-cc8-n1', 's-cc8-n2'])
+  assert.ok(nordstromChain.every((e) => e.entityKey === 'nordstrom'))
+
+  const ftsMulti = store.queryTimeline({
+    text: 'pottery wheel glazing workshop',
+    limit: 8,
+  })
+  assert.equal(ftsMulti.length, 1, `expected only multi-token matching event, got ${ftsMulti.length}`)
+  assert.equal(ftsMulti[0]!.sessionId, 's-cc8-pottery')
+
+  // 3. GENERIC_SUBJECTS（博士/user）桶不整体展开，只返回实际多词命中的单条事件
+  const tLaundry = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-gen-1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'sorting my weekly laundry colors and detergent schedule.',
+    occurredAtMs: 1_698_000_000_000,
+  })
+  const tFishing = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-gen-2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'packed fly fishing flies and river waders for the weekend.',
+    occurredAtMs: 1_698_100_000_000,
+  })
+  const tBaking = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc8-gen-3',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'attended a baking class at a culinary school to make a birthday cake.',
+    occurredAtMs: 1_700_900_000_000,
+  })
+  for (const [tid, obj] of [
+    [tLaundry, 'weekly laundry schedule'],
+    [tFishing, 'fly fishing gear'],
+    [tBaking, 'baking class birthday cake'],
+  ] as const) {
+    store.assertFact({
+      actor: 'system',
+      subject: '博士',
+      predicate: '事件',
+      object: obj,
+      slot: `slot-${tid}`,
+      provenance: 'inferred',
+      confirmationBasis: 'model-inferred',
+      sourceTurnIds: [tid],
+    })
+  }
+  store.compileTimeline({ nowMs: 1_701_100_000_000 })
+
+  const genericRes = store.queryTimeline({
+    text: 'baking class culinary school birthday cake',
+    limit: 8,
+  })
+  assert.equal(genericRes.length, 1, `expected only matching generic-subject baking turn, got ${genericRes.length}`)
+  assert.equal(genericRes[0]!.sessionId, 's-cc8-gen-3')
+})
