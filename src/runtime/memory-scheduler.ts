@@ -255,20 +255,30 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
         }
 
         // 2.5 可选认知投影编译（P1-e，仅当显式启用且未被 abort 时）
+        // 单独 try/catch：编译失败不得阻断随后的向量补齐阶段。
         if (deps.compileCognitive === true && !abort.signal.aborted) {
-          await deps.store.compileCognitiveProjections({
-            ...(activeGen === undefined ? {} : { generator: activeGen }),
-          })
+          try {
+            await deps.store.compileCognitiveProjections({
+              ...(activeGen === undefined ? {} : { generator: activeGen }),
+            })
+          } catch (e) {
+            log(`[prts] cognitive projection compile failed: ${e instanceof Error ? e.message : String(e)}`)
+          }
         }
 
         // 3. 向量补齐：与模型阶段独立——嵌入后端缺席/失败不拖垮前两段的成果。
-        // kinds 显式含 turn：live 库量级小，且「咖啡→拿铁」式语义缺口在 turn 正文里。
+        // kinds 显式含 turn：live 库量级小，且「咖啡→拿铁」式语义缺口在 turn 正文里；
+        // 开启认知编译时一并补齐 policy_rule 与 world_state，供 Tier 3 语义门控召回。
         if (allowModelStages && deps.embedder !== undefined && !abort.signal.aborted) {
           try {
             const emb = await deps.embedder()
             if (emb !== undefined) {
+              const kinds: Array<'fact' | 'profile' | 'turn' | 'policy_rule' | 'world_state'> =
+                deps.compileCognitive === true
+                  ? ['fact', 'profile', 'turn', 'policy_rule', 'world_state']
+                  : ['fact', 'profile', 'turn']
               const r = await deps.store.embedPending({
-                embedder: emb, limit: embedLimit, kinds: ['fact', 'profile', 'turn'],
+                embedder: emb, limit: embedLimit, kinds,
               })
               stats.embedded += r.embedded
               stats.embedFailed += r.failed

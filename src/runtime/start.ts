@@ -935,10 +935,26 @@ async function wireBootedRuntime(params: {
     }
   }
 
+  // 认知编译器生产开关（默认开启，可由环境变量显式关闭）：
+  // - `PRTS_COGNITIVE_COMPILE=off` 跳过后台 PolicyMem/Timeline/WorldModel 投影与向量化；
+  // - `PRTS_COGNITIVE_RECALL=off` 回退关闭 Tier 3 认知检索配额与 `[认知记忆摘要]` 注入。
+  const cognitiveCompile = process.env.PRTS_COGNITIVE_COMPILE !== 'off'
+  const cognitiveRecall = process.env.PRTS_COGNITIVE_RECALL !== 'off'
+  const cognitiveRecallOpts = cognitiveRecall
+    ? {
+        policyQuota: 4,
+        timelineQuota: 4,
+        worldStateQuota: 4,
+        policyMinSim: 0.50,
+        worldStateMinSim: 0.52,
+      }
+    : {}
+
   const memoryTools = memory === undefined ? undefined : createMemoryTools(tools, {
     store: memory,
     ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
     ...(reranker === undefined ? {} : { reranker }),
+    ...cognitiveRecallOpts,
     // 摘要工具用的生成器：惰性构造，默认 Strata（OpenAI 兼容 /v1/chat/completions）。
     // 不在这里探活——启动时连不上本地模型不该阻断 boot；工具调用时失败会明确报错，
     // 模型看得到「摘要不可用」而不是拿到一个空成功。
@@ -1020,7 +1036,9 @@ async function wireBootedRuntime(params: {
         })()
         return Math.ceil((personaChars + backendLine.length) / 2) + listedTools * 120
       },
-      ...(memory === undefined ? {} : { buildTier1: () => buildTier1SnapshotFromMemory(memory) }),
+      ...(memory === undefined
+        ? {}
+        : { buildTier1: () => buildTier1SnapshotFromMemory(memory, { trustedOnly: true }) }),
       lastCacheReadTokens: (sid) => lastCacheReadBySession.get(sid),
       ...(memory === undefined
         ? {}
@@ -1159,6 +1177,8 @@ async function wireBootedRuntime(params: {
       store: memory, limit: injectLimit,
       budget: { maxTokens: injectBudgetTokens },
       includeOwnSession: (sessionId: string) => compactedSessions.has(sessionId),
+      ...cognitiveRecallOpts,
+      ...(cognitiveRecall ? { includeCognitiveContext: true } : {}),
       ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
       ...(reranker === undefined ? {} : { reranker }),
       // M→E「想起」（DESIGN-07）：注入成功 → 旧事实进上下文 → 轻微暖意。
@@ -1403,6 +1423,7 @@ async function wireBootedRuntime(params: {
     // 默认（`docs/TODO.md` §L L3/L4 实测缺陷），故改走专用解析函数。
     rulesMaxTurns: parseRulesMaxTurns(process.env.PRTS_CONSOLIDATE_RULES_MAX),
     factsLimit: parseFactsLimit(process.env.PRTS_CONSOLIDATE_FACTS_MAX),
+    compileCognitive: cognitiveCompile,
     // §G2 ② 第一处接线：写入时的情绪决定事实有多重。
     // 记忆库不 import 情感库（`emotion/store.ts:24` 的隔离约束），所以取值函数在这里接。
     // 取**窗口峰值**而不是瞬时余温（E，2026-11-14 实测）：`get()` 返回的是已按 3 小时

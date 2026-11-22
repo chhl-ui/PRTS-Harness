@@ -44,6 +44,12 @@ export interface MemoryToolDeps {
    * 与注入同口径：只重排候选池、不新增命中；抛错时保持原顺序。
    */
   reranker?: Reranker
+  /** 认知编译器 Tier 3 配额与余弦下限（默认 0 保持兼容，start.ts 默认打开）。 */
+  policyQuota?: number
+  timelineQuota?: number
+  worldStateQuota?: number
+  policyMinSim?: number
+  worldStateMinSim?: number
   /**
    * 惰性取文本生成器，供 `prts_memory_summarize` 使用。
    *
@@ -149,12 +155,20 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
       }
       // 有精排器时先扩池（limit*3）再重排截回；没有则维持原口径，一行不变。
       const pool = deps.reranker === undefined ? limit : Math.min(MAX_LIMIT * 3, limit * 3)
+      const policyQuota = deps.policyQuota ?? 0
+      const timelineQuota = deps.timelineQuota ?? 0
+      const worldStateQuota = deps.worldStateQuota ?? 0
+      const policyMinSim = deps.policyMinSim ?? 0.50
+      const worldStateMinSim = deps.worldStateMinSim ?? 0.52
       let hits = deps.store.search({
         text: query,
         limit: pool,
         // 显式写死 live：默认值在 store 里已是 ['live']，工具面再钉一次，
         // 避免将来有人改默认值把评测数据带进生产检索。
         includeOrigin: ['live'],
+        ...(policyQuota > 0 ? { policyQuota, policyMinSim } : {}),
+        ...(timelineQuota > 0 ? { timelineQuota } : {}),
+        ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
         ...(queryVector === undefined ? {} : { queryVector, semanticTopK: pool, semanticMinSim: deps.semanticMinSim ?? 0.25 }),
       })
 

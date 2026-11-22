@@ -106,6 +106,14 @@ export interface MemoryInjectionDeps {
    * 那既不是它们需要的，也改变了注入口径。
    */
   includeOwnSession?: (sessionId: string) => boolean
+  /** 认知编译器 Tier 3 配额（默认全 0 保持兼容，start.ts 默认打开）。 */
+  policyQuota?: number
+  timelineQuota?: number
+  worldStateQuota?: number
+  policyMinSim?: number
+  worldStateMinSim?: number
+  /** 在注入消息前拼入相关 PolicyMem / WorldModel / Timeline 紧凑摘要，默认 false。 */
+  includeCognitiveContext?: boolean
 }
 
 export interface MemoryInjection {
@@ -175,11 +183,97 @@ export function renderInjection(hits: MemoryHit[], deps: ReadingDeps = {}): stri
 
 /** 注入正文 header 的固定 token 开销：粗估（约 60 个中文字），取 100 留余量。 */
 const BUDGET_HEADER_TOKENS = 100
+const DEFAULT_POLICY_MIN_SIM = 0.50
+const DEFAULT_WORLD_STATE_MIN_SIM = 0.52
+
+function buildCognitiveContextBlock(
+  store: MemoryStore,
+  opts: {
+    query: string
+    queryVector?: number[]
+    policyMinSim: number
+    worldStateMinSim: number
+    maxTokens?: number
+    estimateTokens: (text: string) => number
+  },
+): string {
+  if (opts.maxTokens !== undefined && opts.maxTokens <= 0) return ''
+  const storeAny = store as Partial<Pick<MemoryStore, 'searchPolicyRules' | 'searchWorldStates' | 'queryTimeline'>>
+  const semanticOnly = opts.queryVector !== undefined
+  const lines: string[] = []
+
+  if (typeof storeAny.searchPolicyRules === 'function') {
+    try {
+      const rules = storeAny.searchPolicyRules({
+        origins: ['live'],
+        text: opts.query,
+        ...(opts.queryVector === undefined ? {} : { queryVector: opts.queryVector }),
+        minSim: opts.policyMinSim,
+        semanticOnly,
+        limit: 5,
+      })
+      for (const r of rules) {
+        lines.push(`- [偏好规则${r.pinned ? '/钉住' : ''} | ${r.domain}] ${r.ruleText}`)
+      }
+    } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
+  }
+
+  if (typeof storeAny.searchWorldStates === 'function') {
+    try {
+      const states = storeAny.searchWorldStates({
+        origins: ['live'],
+        text: opts.query,
+        ...(opts.queryVector === undefined ? {} : { queryVector: opts.queryVector }),
+        minSim: opts.worldStateMinSim,
+        semanticOnly,
+        limit: 6,
+      })
+      for (const w of states) {
+        lines.push(`- [当前状态 | ${w.subject}.${w.slotKey}] ${w.currentValue}`)
+      }
+    } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
+  }
+
+  if (typeof storeAny.queryTimeline === 'function') {
+    try {
+      const events = storeAny.queryTimeline({
+        origins: ['live'],
+        text: opts.query,
+        limit: 6,
+      })
+      for (const ev of events) {
+        const when = ev.occurredRaw !== null && ev.occurredRaw !== '' ? ` ${ev.occurredRaw}` : ''
+        lines.push(`- [相关时间线${when} | ${ev.entityKey}] ${ev.eventSummary}`)
+      }
+    } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
+  }
+
+  if (lines.length === 0) return ''
+  const header = '[认知记忆摘要]（来自长期认知投影，供优先参考；与原文冲突时以时间标注与原文为准）：'
+  if (opts.maxTokens === undefined) {
+    return [header, ...lines].join('\n')
+  }
+  if (opts.estimateTokens(header) > opts.maxTokens) return ''
+  const kept: string[] = []
+  for (const line of lines) {
+    const candidate = [header, ...kept, line].join('\n')
+    if (opts.estimateTokens(candidate) <= opts.maxTokens) {
+      kept.push(line)
+    }
+  }
+  return kept.length === 0 ? '' : [header, ...kept].join('\n')
+}
 
 export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectionDeps): MemoryInjection {
   const limit = deps.limit ?? 5
   const minQueryChars = deps.minQueryChars ?? 4
   const semanticMinSim = deps.semanticMinSim ?? 0.25
+  const policyQuota = deps.policyQuota ?? 0
+  const timelineQuota = deps.timelineQuota ?? 0
+  const worldStateQuota = deps.worldStateQuota ?? 0
+  const policyMinSim = deps.policyMinSim ?? DEFAULT_POLICY_MIN_SIM
+  const worldStateMinSim = deps.worldStateMinSim ?? DEFAULT_WORLD_STATE_MIN_SIM
+  const includeCognitiveContext = deps.includeCognitiveContext === true
   const correctionPins = deps.correctionPins ?? 2
   const correctionWindowMs = deps.correctionWindowMs ?? 30 * 86_400_000
   // 防同一 step 重放重复注入（waterfall 重试可对同一步触发多次）。
@@ -268,6 +362,9 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           // 那等于生产者白接。给 2 条：摘要压得比 turn 紧，冷启动时比碎片有用；
           // 具体去留仍由下面的精排决定。
           summaryQuota: 2,
+          ...(policyQuota > 0 ? { policyQuota, policyMinSim } : {}),
+          ...(timelineQuota > 0 ? { timelineQuota } : {}),
+          ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
           ...(queryVector === undefined ? {} : { queryVector, semanticTopK: limit * 3, semanticMinSim }),
         })
         .filter((h) => h.kind !== 'turn' || h.sessionId !== sessionId || includeOwnSession)
@@ -293,16 +390,31 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         .filter((h) => !seen.has(h.id))
       const pinnedIds = new Set(pinned.map((h) => h.id))
       const selected = [...pinned, ...ordered.filter((h) => !pinnedIds.has(h.id))].slice(0, limit)
-      // ③ 预算裁剪：header 是固定开销，先从预算里扣掉，避免「装了 N 条但算不下 header」。
-      // 未传 budget = 不限制（旧行为一字不变，默认接线前结果与历史一致）。
+      const estimateTokens = deps.budget?.estimateTokens ?? ((text: string) => Math.ceil(text.length / 2))
+      const cogMaxTokens = deps.budget === undefined
+        ? undefined
+        : Math.min(400, Math.floor(Math.max(0, deps.budget.maxTokens - BUDGET_HEADER_TOKENS) * 0.4))
+      const cognitiveBlock = includeCognitiveContext
+        ? buildCognitiveContextBlock(deps.store, {
+          query,
+          ...(queryVector === undefined ? {} : { queryVector }),
+          policyMinSim,
+          worldStateMinSim,
+          ...(cogMaxTokens === undefined ? {} : { maxTokens: cogMaxTokens }),
+          estimateTokens,
+        })
+        : ''
+      const cognitiveTokens = cognitiveBlock === '' ? 0 : estimateTokens(cognitiveBlock)
+      // ③ 预算裁剪：header 与可选认知摘要先从预算里扣掉，避免「装了 N 条但算不下 header」。
+      // 未传 budget 且未开认知摘要 = 不限制（旧行为一字不变，默认接线前结果与历史一致）。
       const hits = deps.budget === undefined
         ? selected
         : fitToBudget(
           selected,
-          Math.max(0, deps.budget.maxTokens - BUDGET_HEADER_TOKENS),
-          (h) => (deps.budget!.estimateTokens ?? ((text: string) => Math.ceil(text.length / 2)))(h.text),
+          Math.max(0, deps.budget.maxTokens - BUDGET_HEADER_TOKENS - cognitiveTokens),
+          (h) => estimateTokens(h.text),
         ).kept
-      if (hits.length === 0) {
+      if (hits.length === 0 && cognitiveBlock === '') {
         recordOnce(stepKey, {
           sessionId, turn, step, injected: 0, hitIds: [], kinds: {}, usedChars: 0, limit,
           outcome: 'skipped', reason: selected.length === 0 ? 'no-hit' : 'budget',
@@ -313,18 +425,22 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
       injectedSteps.add(stepKey)
       for (const h of hits) seen.add(h.id)
       injectedHitIds.set(sessionId, seen)
-      // 阅读阶段（roadmap P1）：补查 fact 元数据与 turn 实体提及，
-      // 把命中组织成主题/会话卡。失败降级平铺——归组是增强不是闸门。
-      let reading: ReadingDeps = {}
-      const factIds = hits.filter((h) => h.kind === 'fact').map((h) => h.id)
-      const turnIds = hits.filter((h) => h.kind === 'turn').map((h) => h.id)
-      try {
-        reading = {
-          ...(factIds.length > 0 ? { factMeta: deps.store.factMeta(factIds) } : {}),
-          ...(turnIds.length > 0 ? { turnEntities: deps.store.turnEntities(turnIds) } : {}),
-        }
-      } catch { /* 元数据补查失败退回平铺注入 */ }
-      const text = renderInjection(hits, reading)
+      let text = cognitiveBlock
+      if (hits.length > 0) {
+        // 阅读阶段（roadmap P1）：补查 fact 元数据与 turn 实体提及，
+        // 把命中组织成主题/会话卡。失败降级平铺——归组是增强不是闸门。
+        let reading: ReadingDeps = {}
+        const factIds = hits.filter((h) => h.kind === 'fact').map((h) => h.id)
+        const turnIds = hits.filter((h) => h.kind === 'turn').map((h) => h.id)
+        try {
+          reading = {
+            ...(factIds.length > 0 ? { factMeta: deps.store.factMeta(factIds) } : {}),
+            ...(turnIds.length > 0 ? { turnEntities: deps.store.turnEntities(turnIds) } : {}),
+          }
+        } catch { /* 元数据补查失败退回平铺注入 */ }
+        const renderedHits = renderInjection(hits, reading)
+        text = cognitiveBlock === '' ? renderedHits : `${cognitiveBlock}\n\n${renderedHits}`
+      }
       const injected = {
         id: `mem-${randomUUID()}`,
         role: 'user',
@@ -346,7 +462,9 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         outcome: 'injected',
       })
       // 旁路观测（想起情绪）：独立 try/catch——回调抛错不能把已算好的注入丢掉。
-      try { deps.onHits?.(hits, { sessionId, nowMs: (deps.now ?? Date.now)() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
+      if (hits.length > 0) {
+        try { deps.onHits?.(hits, { sessionId, nowMs: (deps.now ?? Date.now)() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
+      }
       return { ...decision, messages: [...decision.messages, injected] }
     } catch (error) {
       console.error(`[prts] memory inject failed: ${error instanceof Error ? error.message : String(error)}`)
