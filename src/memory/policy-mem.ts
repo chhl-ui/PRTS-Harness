@@ -12,8 +12,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { sha256hex } from '../chain/index.ts'
 import { normalizeSlotKey } from './correction.ts'
+import { cosineSimilarity, decodeVector } from './embedding.ts'
 import { extractJsonArray, type TextGenerator } from './generate.ts'
 import { commitWithBaseSeq, readMemoryHeadSeq, type WritebackScope } from './optimistic-writeback.ts'
+import { tokenize } from './tokenize.ts'
 import { coerceSourceTrust, minSourceTrust } from './trust.ts'
 import type {
   CompileStageResult,
@@ -87,13 +89,24 @@ function inferTurnPreferenceDomain(clause: string): string {
   return `pref-${sha256hex(s.replace(/\s+/g, ' ').trim()).slice(0, 8)}`
 }
 
+const CHITCHAT_PREF_FILLER_RE =
+  /^I\s+(?:really\s+)?(?:like|love)\s+(?:these|those|the)\s+(?:ideas?|tips?|suggestions?|concept|sound\s+of)\b/i
+
+function isChitchatPrefFiller(clause: string): boolean {
+  const trimmed = clause.trim()
+  if (trimmed.length < 16) return true
+  return CHITCHAT_PREF_FILLER_RE.test(trimmed)
+}
+
 function extractPreferenceClauses(text: string): string[] {
   const out = new Set<string>()
   for (const re of [ZH_PREF_CLAUSE_RE, EN_PREF_CLAUSE_RE]) {
     re.lastIndex = 0
     for (const m of text.matchAll(re)) {
       const clause = (m[1] ?? '').trim().replace(/^[，。！？；,.!?\s]+|[，。！？；,.!?\s]+$/g, '')
-      if (clause.length >= 4) out.add(clause)
+      if (clause.length < 4) continue
+      if (re === EN_PREF_CLAUSE_RE && isChitchatPrefFiller(clause)) continue
+      out.add(clause)
     }
   }
   return [...out]
@@ -388,12 +401,16 @@ export async function compilePolicyRules(
                 : 'model-inferred'
       const effectiveProvenance: Provenance = effectiveBasis === 'owner-stated' ? 'stated' : c.provenance
 
-      for (const old of activeRows) {
-        if (old.rule_id === c.ruleId) continue
-        if (old.pinned === 1 && !c.pinned && c.confirmationBasis !== 'owner-stated') continue
-        retireRule.run(now, old.rule_id)
-        deleteFts.run(old.rid)
-        retired += 1
+      const shouldRetireSameDomain =
+        c.pinned || c.confirmationBasis === 'owner-stated' || c.domain === 'response-format'
+      if (shouldRetireSameDomain) {
+        for (const old of activeRows) {
+          if (old.rule_id === c.ruleId) continue
+          if (old.pinned === 1 && !c.pinned && c.confirmationBasis !== 'owner-stated') continue
+          retireRule.run(now, old.rule_id)
+          deleteFts.run(old.rid)
+          retired += 1
+        }
       }
 
       if (existing !== undefined) {
@@ -450,40 +467,48 @@ export async function compilePolicyRules(
   }
 }
 
-export function listActivePolicyRules(db: DatabaseSync, opts: ListPolicyOptions = {}): PolicyRuleRow[] {
-  const scope = opts.scope ?? DEFAULT_SCOPE
-  const origins: Origin[] = opts.origins ?? (opts.origin !== undefined ? [opts.origin] : ['live'])
-  if (origins.length === 0) return []
-  const limit = Math.max(1, opts.limit ?? 50)
-  const originSlots = origins.map(() => '?').join(',')
-  const retiredFilter = opts.includeRetired ? '' : 'AND retired_at_ms IS NULL'
-  const rows = db.prepare(
-    `SELECT rule_id, scope, origin, domain, rule_text, applies_when, pinned,
-            provenance, confirmation_basis, source_trust, source_turn_ids,
-            source_fact_ids, confidence, updated_at_ms, retired_at_ms
-       FROM mem_policy_rules
-      WHERE scope = ? AND origin IN (${originSlots}) AND deleted_at_ms IS NULL ${retiredFilter}
-      ORDER BY pinned DESC, confidence DESC, updated_at_ms DESC, rule_id ASC
-      LIMIT ?`,
-  ).all(scope, ...origins, limit) as Array<{
-    rule_id: string
-    scope: string
-    origin: Origin
-    domain: string
-    rule_text: string
-    applies_when: string | null
-    pinned: number
-    provenance: Provenance
-    confirmation_basis: ConfirmationBasis
-    source_trust: string
-    source_turn_ids: string | null
-    source_fact_ids: string | null
-    confidence: number
-    updated_at_ms: number
-    retired_at_ms: number | null
-  }>
+export interface ListPolicyOptions {
+  scope?: string
+  origin?: Origin
+  origins?: Origin[]
+  limit?: number
+  includeRetired?: boolean
+}
 
-  return rows.map((r) => ({
+export interface SearchPolicyOptions {
+  text: string
+  scope?: string
+  origin?: Origin
+  origins?: Origin[]
+  limit?: number
+  /** 语义查询向量；传入时优先走余弦召回并与 FTS 去重合并，无命中不落回松散 LIKE。 */
+  queryVector?: ArrayLike<number>
+  /** 余弦相似度下限（仅传 queryVector 时生效，默认 0.50）。 */
+  minSim?: number
+  /** 为 true 且传 queryVector 时仅返回达阈值的向量命中，不混入 FTS 词干命中。 */
+  semanticOnly?: boolean
+}
+
+interface RawPolicyRuleRow {
+  rule_id: string
+  scope: string
+  origin: Origin
+  domain: string
+  rule_text: string
+  applies_when: string | null
+  pinned: number
+  provenance: Provenance
+  confirmation_basis: ConfirmationBasis
+  source_trust: string
+  source_turn_ids: string | null
+  source_fact_ids: string | null
+  confidence: number
+  updated_at_ms: number
+  retired_at_ms: number | null
+}
+
+function mapPolicyRuleRow(r: RawPolicyRuleRow): PolicyRuleRow {
+  return {
     ruleId: r.rule_id,
     scope: r.scope,
     origin: r.origin,
@@ -499,5 +524,137 @@ export function listActivePolicyRules(db: DatabaseSync, opts: ListPolicyOptions 
     confidence: r.confidence,
     updatedAtMs: r.updated_at_ms,
     retiredAtMs: r.retired_at_ms,
-  }))
+  }
+}
+
+function escapePolicyLike(s: string): string {
+  return s.replace(/[\\%_]/g, '\\$&')
+}
+
+export function listActivePolicyRules(db: DatabaseSync, opts: ListPolicyOptions = {}): PolicyRuleRow[] {
+  const scope = opts.scope ?? DEFAULT_SCOPE
+  const origins: Origin[] = opts.origins ?? (opts.origin !== undefined ? [opts.origin] : ['live'])
+  if (origins.length === 0) return []
+  const limit = Math.max(1, opts.limit ?? 50)
+  const originSlots = origins.map(() => '?').join(',')
+  const retiredFilter = opts.includeRetired ? '' : 'AND retired_at_ms IS NULL'
+  const rows = db.prepare(
+    `SELECT rule_id, scope, origin, domain, rule_text, applies_when, pinned,
+            provenance, confirmation_basis, source_trust, source_turn_ids,
+            source_fact_ids, confidence, updated_at_ms, retired_at_ms
+       FROM mem_policy_rules
+      WHERE scope = ? AND origin IN (${originSlots}) AND deleted_at_ms IS NULL ${retiredFilter}
+      ORDER BY pinned DESC, confidence DESC, updated_at_ms DESC, rule_id ASC
+      LIMIT ?`,
+  ).all(scope, ...origins, limit) as unknown as RawPolicyRuleRow[]
+
+  return rows.map(mapPolicyRuleRow)
+}
+
+/** 按查询相关性检索在役 PolicyMem 规则（传 queryVector 时走余弦 + FTS5 + minSim 门控；否则 FTS5 优先 + LIKE 兜底）。 */
+export function searchActivePolicyRules(db: DatabaseSync, opts: SearchPolicyOptions): PolicyRuleRow[] {
+  const scope = opts.scope ?? DEFAULT_SCOPE
+  const origins: Origin[] = opts.origins ?? (opts.origin !== undefined ? [opts.origin] : ['live'])
+  if (origins.length === 0) return []
+  const tokens = tokenize(opts.text)
+  const qv = opts.queryVector
+  const hasVec = qv !== undefined && qv.length > 0
+  if (tokens.length === 0 && !hasVec) return []
+  const limit = Math.max(1, opts.limit ?? 10)
+  const originSlots = origins.map(() => '?').join(',')
+  const longTokens = tokens.filter((t) => [...t].length >= 3)
+  const ftsMatch = longTokens.length === 0
+    ? null
+    : longTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+
+  const ftsRows: RawPolicyRuleRow[] = (ftsMatch === null || (hasVec && opts.semanticOnly === true)) ? [] : (
+    db.prepare(
+      `SELECT r.rule_id, r.scope, r.origin, r.domain, r.rule_text, r.applies_when, r.pinned,
+              r.provenance, r.confirmation_basis, r.source_trust, r.source_turn_ids,
+              r.source_fact_ids, r.confidence, r.updated_at_ms, r.retired_at_ms
+         FROM mem_fts_policy_rules
+         JOIN mem_policy_rules r ON r.rowid = mem_fts_policy_rules.rowid
+        WHERE mem_fts_policy_rules MATCH ?
+          AND r.scope = ? AND r.origin IN (${originSlots})
+          AND r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL
+        ORDER BY bm25(mem_fts_policy_rules) ASC, r.pinned DESC, r.confidence DESC
+        LIMIT ?`,
+    ).all(ftsMatch, scope, ...origins, limit) as unknown as RawPolicyRuleRow[]
+  )
+
+  if (hasVec) {
+    const minSim = typeof opts.minSim === 'number' && Number.isFinite(opts.minSim) ? opts.minSim : 0.50
+    const vecRows = db.prepare(
+      `SELECT r.rule_id, r.scope, r.origin, r.domain, r.rule_text, r.applies_when, r.pinned,
+              r.provenance, r.confirmation_basis, r.source_trust, r.source_turn_ids,
+              r.source_fact_ids, r.confidence, r.updated_at_ms, r.retired_at_ms,
+              v.vector
+         FROM mem_vectors v
+         JOIN mem_policy_rules r ON v.owner_kind = 'policy_rule' AND v.owner_id = r.rule_id
+        WHERE r.scope = ? AND r.origin IN (${originSlots})
+          AND r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL`,
+    ).all(scope, ...origins) as unknown as Array<RawPolicyRuleRow & { vector: Uint8Array }>
+
+    const semanticScored: Array<{ row: RawPolicyRuleRow; sim: number }> = []
+    for (const r of vecRows) {
+      let decoded: Float32Array
+      try {
+        decoded = decodeVector(r.vector)
+      } catch {
+        continue
+      }
+      if (decoded.length !== qv.length) continue
+      const sim = cosineSimilarity(qv, decoded)
+      if (sim >= minSim) semanticScored.push({ row: r, sim })
+    }
+    semanticScored.sort((a, b) => (b.sim - a.sim) || (b.row.pinned - a.row.pinned) || (b.row.confidence - a.row.confidence))
+
+    const seen = new Set<string>()
+    const merged: RawPolicyRuleRow[] = []
+    for (const s of semanticScored) {
+      if (merged.length >= limit) break
+      if (!seen.has(s.row.rule_id)) {
+        seen.add(s.row.rule_id)
+        merged.push(s.row)
+      }
+    }
+    for (const r of ftsRows) {
+      if (merged.length >= limit) break
+      if (!seen.has(r.rule_id)) {
+        seen.add(r.rule_id)
+        merged.push(r)
+      }
+    }
+    return merged.map(mapPolicyRuleRow)
+  }
+
+  let rows = ftsRows
+  if (rows.length === 0) {
+    const matchTokens = tokens.slice(0, 16)
+    const likeClauses = matchTokens.map(
+      () => "(r.domain LIKE ? ESCAPE '\\' OR r.rule_text LIKE ? ESCAPE '\\' OR COALESCE(r.applies_when, '') LIKE ? ESCAPE '\\')",
+    )
+    const matchScoreExpr = matchTokens.map(
+      () => `(CASE WHEN r.domain LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
+              + CASE WHEN r.rule_text LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
+              + CASE WHEN COALESCE(r.applies_when, '') LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`,
+    ).join(' + ')
+    const pats = matchTokens.flatMap((t) => {
+      const pat = `%${escapePolicyLike(t)}%`
+      return [pat, pat, pat]
+    })
+    rows = db.prepare(
+      `SELECT r.rule_id, r.scope, r.origin, r.domain, r.rule_text, r.applies_when, r.pinned,
+              r.provenance, r.confirmation_basis, r.source_trust, r.source_turn_ids,
+              r.source_fact_ids, r.confidence, r.updated_at_ms, r.retired_at_ms
+         FROM mem_policy_rules r
+        WHERE r.scope = ? AND r.origin IN (${originSlots})
+          AND r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL
+          AND (${likeClauses.join(' OR ')})
+        ORDER BY (${matchScoreExpr}) DESC, r.pinned DESC, r.confidence DESC, r.updated_at_ms DESC
+        LIMIT ?`,
+    ).all(scope, ...origins, ...pats, ...pats, limit) as unknown as RawPolicyRuleRow[]
+  }
+
+  return rows.map(mapPolicyRuleRow)
 }

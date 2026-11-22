@@ -85,8 +85,10 @@ export {
 export {
   compilePolicyRules,
   listActivePolicyRules,
+  searchActivePolicyRules,
   type CompilePolicyOptions,
   type ListPolicyOptions,
+  type SearchPolicyOptions,
 } from './policy-mem.ts'
 export {
   compileTimeline,
@@ -95,11 +97,15 @@ export {
   type QueryTimelineOptions,
 } from './timeline.ts'
 export {
+  canonicalizeSubjectNorm,
+  isAdditiveWorldSlot,
   compileWorldModel,
   listActiveWorldStates,
+  searchActiveWorldStates,
   getWorldStateHistory,
   type CompileWorldModelOptions,
   type ListWorldStatesOptions,
+  type SearchWorldStatesOptions,
 } from './world-model.ts'
 export {
   compileCognitiveProjections,

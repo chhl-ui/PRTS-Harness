@@ -19,7 +19,7 @@ import { exportArchive, importArchive } from '../../src/cli/archive.ts'
 import { initCoreDb } from '../../src/core/init.ts'
 import { EmotionStore } from '../../src/emotion/index.ts'
 import { Ledger } from '../../src/ledger/index.ts'
-import { MemoryStore } from '../../src/memory/index.ts'
+import { MemoryStore, buildFactPrompt } from '../../src/memory/index.ts'
 import { PersonaStore } from '../../src/persona/index.ts'
 import { buildTier1SnapshotFromMemory } from '../../src/runtime/tier1-snapshot.ts'
 import { SkillStore } from '../../src/skills/index.ts'
@@ -445,5 +445,505 @@ test('CC4 Orchestrator + Archive + Rebuild + Tier1 向后兼容版本哈希稳�
     assert.ok(restored.listWorldStates().length >= 1, 'rebuildProjections must preserve WorldModel')
   } finally {
     restored.close()
+  }
+})
+
+test('CC5 主语别名归一化、无validFromMs时间回填、防淹没权重、相关检索与 Tier1 trustedOnly', async () => {
+  const { store } = openTempStore('prts-p1e-cc5-')
+
+  // 1. 主语别名（'user' 与 '博士'）+ 省略 validFromMs（靠 mem_turns.occurred_at_ms 排定先后）
+  const tOld = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc5-old',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I usually do yoga twice a week at the downtown studio.',
+    occurredAtMs: 1_700_000_000_000,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: 'user',
+    predicate: 'schedule',
+    object: 'twice a week',
+    slot: '瑜伽练习',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tOld],
+  })
+
+  // 先写入一条较晚的对话，但故意让 facts 记录顺序倒过来检验时间戳排序
+  const tNew = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc5-new',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Actually I upgraded my routine and do yoga three times a week now.',
+    occurredAtMs: 1_700_500_000_000,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: 'schedule',
+    object: 'three times a week',
+    slot: '瑜伽练习',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tNew],
+  })
+
+  // 无关噪音：一条高权重的偏好/时间线上下文 + 一条 owner-stated/pinned 核心约束 + 一条 model-inferred 杂项约束
+  const tNoisePref = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc5-noise-1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I prefer table-top board games for weekend evenings.',
+    occurredAtMs: 1_700_100_000_000,
+  })
+  const tNoiseTimeline = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc5-noise-2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'At 「Bluebottle Cafe」 I discussed weekend travel and bought roasted beans.',
+    occurredAtMs: 1_700_200_000_000,
+  })
+  const tTarget = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc5-target',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'My weekend standup comedy club recommendation is Punch Line in San Francisco.',
+    occurredAtMs: 1_700_300_000_000,
+  })
+  store.assertFact({
+    actor: 'owner',
+    subject: '博士',
+    predicate: '通信规范',
+    object: '所有回答使用中文并给出精确路径',
+    slot: 'response-format',
+    provenance: 'stated',
+    confirmationBasis: 'owner-stated',
+    pinned: true,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '兴趣标签',
+    object: 'table-top board games fan',
+    slot: 'board-game',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tNoisePref],
+  })
+
+  await store.compileCognitiveProjections({ nowMs: 1_700_600_000_000 })
+
+  // 1a. 同槽主语别名折叠为 1 条活跃态，旧值退役，双方查询都看到 2 步历史
+  const activeYoga = store.listWorldStates({ limit: 50 }).filter((w) => w.slotKey === '瑜伽练习')
+  assert.equal(activeYoga.length, 1, 'user and 博士 in same slot must collapse into 1 active state')
+  assert.equal(activeYoga[0]!.currentValue, 'three times a week')
+  assert.equal(activeYoga[0]!.validFromMs, 1_700_500_000_000, 'validFromMs must backfill from turn occurred_at_ms')
+
+  const histByDr = store.worldStateHistory('博士', '瑜伽练习')
+  const histByUser = store.worldStateHistory('user', '瑜伽练习')
+  assert.equal(histByDr.length, 2)
+  assert.equal(histByUser.length, 2)
+  assert.equal(histByDr[0]!.status, 'retired')
+  assert.equal(histByDr[0]!.currentValue, 'twice a week')
+  assert.equal(histByDr[1]!.status, 'active')
+  assert.equal(histByDr[1]!.currentValue, 'three times a week')
+
+  // 2. 防淹没：无关 PolicyMem / Timeline 不得把直达字面命中挤出 #1
+  const hits = store.search({
+    text: 'standup comedy club recommendation Punch Line',
+    limit: 8,
+    policyQuota: 4,
+    timelineQuota: 4,
+    worldStateQuota: 4,
+  })
+  const turnHits = hits.filter((h) => h.kind === 'turn')
+  assert.equal(turnHits[0]?.id, tTarget, 'direct FTS turn hit must rank #1 ahead of unrelated cognitive expansions')
+  assert.ok(tNoisePref !== tTarget && tNoiseTimeline !== tTarget)
+
+  // 3. searchPolicyRules / searchWorldStates 相关检索 + Tier 1 trustedOnly 隔离推断噪声
+  const relRules = store.searchPolicyRules({ text: 'board games evenings', limit: 5 })
+  assert.ok(relRules.some((r) => r.ruleText.includes('board games')), 'searchPolicyRules should retrieve relevant rule')
+
+  const relStates = store.searchWorldStates({ text: '瑜伽练习', limit: 5 })
+  assert.equal(relStates.length, 1)
+  assert.equal(relStates[0]!.currentValue, 'three times a week')
+
+  const fullTier1 = buildTier1SnapshotFromMemory(store)
+  assert.ok(fullTier1 !== null && fullTier1.text.includes('twice a week') === false)
+  assert.ok(fullTier1.text.includes('three times a week'), 'default Tier1 includes model-inferred states for compat')
+
+  const trustedTier1 = buildTier1SnapshotFromMemory(store, { trustedOnly: true })
+  assert.ok(trustedTier1 !== null)
+  assert.ok(trustedTier1.text.includes('所有回答使用中文'), 'trustedOnly Tier1 keeps owner-stated/pinned')
+  assert.equal(trustedTier1.text.includes('three times a week'), false, 'trustedOnly Tier1 must exclude model-inferred WorldModel')
+  assert.equal(trustedTier1.text.includes('board games'), false, 'trustedOnly Tier1 must exclude model-inferred PolicyMem')
+})
+
+test('CC6 PolicyMem 本地向量召回、minSim 门控与 L4 vectors 级联清理', async () => {
+  const { store, dbPath } = openTempStore('prts-p1e-cc6-')
+
+  const tComedy = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6-comedy',
+    turnIndex: 0,
+    speaker: 'user',
+    text: "I prefer stand-up comedy specials like John Mulaney's Kid Gorgeous on weekends.",
+    occurredAtMs: 1_700_000_000_000,
+    sourceTrust: 'owner',
+  })
+  store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6-chore',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Yesterday I washed the car and reorganized garage storage bins.',
+    occurredAtMs: 1_700_100_000_000,
+  })
+
+  await store.compilePolicyRules({ nowMs: 1_700_200_000_000 })
+
+  const mockEmbedder = {
+    model: 'mock-bge-m3',
+    async embed(texts: string[]): Promise<number[][]> {
+      return texts.map((txt) => (
+        /stand-up comedy|mulaney/i.test(txt) ? [1, 0, 0, 0] : [0, 0, 1, 0]
+      ))
+    },
+  }
+  const embRes = await store.embedPending({
+    embedder: mockEmbedder,
+    kinds: ['policy_rule'],
+    limit: 50,
+  })
+  assert.ok(embRes.embedded >= 1 && embRes.failed === 0)
+
+  // 1. 零字面重叠提问 + 对齐向量 -> 命中 PolicyMem 并召回源 turn
+  const hitRules = store.searchPolicyRules({
+    text: 'Can you recommend a show or movie tonight?',
+    queryVector: [0.95, 0.05, 0, 0],
+    minSim: 0.45,
+    limit: 5,
+  })
+  assert.ok(hitRules.some((r) => /stand-up comedy/i.test(r.ruleText)), 'semantic searchPolicyRules should match zero-overlap preference')
+
+  const hits = store.search({
+    text: 'Can you recommend a show or movie tonight?',
+    queryVector: [0.95, 0.05, 0, 0],
+    policyQuota: 4,
+    policyMinSim: 0.45,
+    limit: 8,
+  })
+  const recalled = hits.find((h) => h.id === tComedy)
+  assert.ok(recalled !== undefined, 'PolicyMem semantic recall must surface zero-overlap source turn')
+  assert.ok(
+    recalled.recallPath === 'policy-expand' || (recalled.recallPaths ?? []).includes('policy-expand'),
+  )
+
+  // 2. 正交向量（sim < 0.45）且无 FTS 命中 -> 严格门控返回空，不得退化到兜底灌噪声
+  const missRules = store.searchPolicyRules({
+    text: 'Should I repaint the garage shelving units?',
+    queryVector: [0, 1, 0, 0],
+    minSim: 0.45,
+    limit: 5,
+  })
+  assert.equal(missRules.length, 0, 'orthogonal queryVector below minSim must return empty rules')
+
+  // 3. L4 forget() 级联清理 policy_rule 对应的 mem_vectors
+  const plan = store.planForget([tComedy])
+  assert.ok(plan.vectors >= 1, 'ForgetPlan must count derived policy_rule vector')
+  const fRes = store.forget([tComedy], 'owner')
+  assert.equal(fRes.ok, true)
+
+  const raw = new DatabaseSync(dbPath, { readOnly: true })
+  const vecCnt = (raw.prepare(`SELECT count(*) AS c FROM mem_vectors WHERE owner_kind = 'policy_rule'`).get() as { c: number }).c
+  raw.close()
+  assert.equal(vecCnt, 0, 'L4 forget must delete policy_rule vectors from mem_vectors')
+
+  // 4. 同域 model-inferred 规则共存不互相退役 + 闲聊寒暄句不进 PolicyMem + WorldModel 语义向量入 Top-8
+  const { store: s2 } = openTempStore('prts-p1e-cc6-b-')
+  const tPool = s2.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6b-1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I like hotels with a rooftop pool and great skyline view.',
+    occurredAtMs: 1_700_000_000_000,
+  })
+  s2.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6b-2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I like these ideas! Also I prefer rooms with a fireplace.',
+    occurredAtMs: 1_700_050_000_000,
+  })
+  s2.assertFact({
+    actor: 'system',
+    subject: 'user',
+    predicate: '偏好',
+    object: '带屋顶泳池和城市夜景',
+    slot: '酒店设施偏好',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tPool],
+  })
+  s2.assertFact({
+    actor: 'system',
+    subject: 'user',
+    predicate: '偏好',
+    object: '带壁炉的房间',
+    slot: '酒店设施偏好',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+  })
+
+  // WorldModel 装备事实（无 literal 重叠提问 "accessories for my photography setup"）+ 9 条弱字面 FTS 干扰轮
+  const tGear = s2.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6b-gear',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I just upgraded to a Sony A7R IV full-frame body for mountain trips.',
+    occurredAtMs: 1_700_080_000_000,
+  })
+  s2.assertFact({
+    actor: 'system',
+    subject: 'user',
+    predicate: '设备型号',
+    object: 'Sony A7R IV',
+    slot: '相机型号',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tGear],
+  })
+  const tDirectFts = s2.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc6b-direct',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Here are several camera accessories that complement a current photography setup cleanly.',
+    occurredAtMs: 1_700_090_000_000,
+  })
+  let tWeakOverlap = ''
+  for (let i = 0; i < 8; i++) {
+    const tid = s2.recordTurn({
+      actor: 'system',
+      sessionId: `s-cc6b-weak-${i}`,
+      turnIndex: 0,
+      speaker: 'user',
+      text: `Note #${i}: looking for photography setup tips or random accessory note.`,
+      occurredAtMs: 1_700_010_000_000 + i * 1000,
+    })
+    if (i === 0) tWeakOverlap = tid
+  }
+  s2.assertFact({
+    actor: 'system',
+    subject: 'user',
+    predicate: '摄影辅助',
+    object: 'photography setup generic strap',
+    slot: '相机配件杂项',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tWeakOverlap],
+  })
+
+  await s2.compilePolicyRules({ nowMs: 1_700_100_000_000 })
+  s2.compileWorldModel({ nowMs: 1_700_100_000_000 })
+
+  const activeHotelRules = s2.listPolicyRules({ limit: 50 }).filter((r) => r.domain === '酒店设施偏好')
+  assert.equal(activeHotelRules.length, 2, 'non-exclusive model-inferred rules in same domain must coexist')
+  assert.equal(
+    s2.listPolicyRules({ limit: 50 }).some((r) => /^I like these ideas!?$/i.test(r.ruleText)),
+    false,
+    'chitchat filler must be excluded from PolicyMem',
+  )
+
+  const wsEmbedder = {
+    model: 'mock-bge-m3-ws',
+    async embed(texts: string[]): Promise<number[][]> {
+      return texts.map((txt) => (
+        /Sony A7R IV|相机型号|photography setup/i.test(txt) ? [1, 0, 0, 0] : [0, 0, 1, 0]
+      ))
+    },
+  }
+  await s2.embedPending({ embedder: wsEmbedder, kinds: ['policy_rule', 'world_state'], limit: 100 })
+  const wsHits = s2.searchWorldStates({
+    text: 'accessories for my photography setup',
+    queryVector: [0.95, 0.05, 0, 0],
+    minSim: 0.52,
+    limit: 5,
+  })
+  assert.ok(wsHits.some((w) => w.currentValue === 'Sony A7R IV'))
+
+  const top8 = s2.search({
+    text: 'accessories for my photography setup',
+    queryVector: [0.95, 0.05, 0, 0],
+    policyQuota: 4,
+    worldStateQuota: 4,
+    worldStateMinSim: 0.52,
+    limit: 8,
+  })
+  const turnIdsTop8 = top8.filter((h) => h.kind === 'turn').map((h) => h.id)
+  assert.equal(turnIdsTop8[0], tDirectFts, 'direct rank-1 FTS turn must stay #1 ahead of semantic WorldModel boost (rankFloor prevents stacking)')
+  assert.ok(turnIdsTop8.includes(tGear), 'semantic WorldModel equipment turn must enter top-8 ahead of weak FTS noise')
+})
+
+test('CC7 P1 实体级提示词约束与 WorldModel 多值并存槽/单值覆盖槽分化', () => {
+  const { store, dbPath } = openTempStore('prts-p1e-cc7-')
+
+  // 1. 多值并存槽（课程、酒店设施偏好）的 model-inferred 事实并存活跃不互相退役，且均在 FTS 中可检
+  const tCocktail = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-1',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I take a cocktail-making class on Fridays.',
+    occurredAtMs: 1_700_000_000_000,
+  })
+  const tJapanese = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-2',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Started Japanese language classes this month.',
+    occurredAtMs: 1_700_100_000_000,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '正在学习',
+    object: 'cocktail-making class on Fridays',
+    slot: '课程',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tCocktail],
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '正在学习',
+    object: 'Japanese language classes',
+    slot: '课程',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tJapanese],
+  })
+
+  const tPool = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-3',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Prefer hotels with a rooftop pool.',
+    occurredAtMs: 1_700_050_000_000,
+  })
+  const tFireplace = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-4',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Also love rooms with a fireplace.',
+    occurredAtMs: 1_700_150_000_000,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '偏好',
+    object: '带屋顶泳池',
+    slot: '酒店设施偏好',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tPool],
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '偏好',
+    object: '带壁炉',
+    slot: '酒店设施偏好',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tFireplace],
+  })
+
+  // 2. 标量单值覆盖槽（居住地、5K个人最好成绩）仍正确退役旧值并保留演进链
+  const tCityOld = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-5',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I live in Chicago.',
+    occurredAtMs: 1_700_000_000_000,
+  })
+  const tCityNew = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc7-6',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'Moved to Melbourne.',
+    occurredAtMs: 1_700_200_000_000,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '居住在',
+    object: 'Chicago',
+    slot: '居住地',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tCityOld],
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '居住在',
+    object: 'Melbourne',
+    slot: '居住地',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: [tCityNew],
+  })
+
+  const first = store.compileWorldModel({ nowMs: 1_700_300_000_000 })
+  assert.equal(first.abortedByConflict, false)
+
+  const activeCourses = store.listWorldStates({ limit: 50 }).filter((w) => w.slotKey === '课程')
+  assert.equal(activeCourses.length, 2, 'additive slot 课程 must keep both inferred courses active')
+  assert.ok(activeCourses.some((w) => w.currentValue.includes('cocktail-making')))
+  assert.ok(activeCourses.some((w) => w.currentValue.includes('Japanese')))
+
+  const activeHotel = store.listWorldStates({ limit: 50 }).filter((w) => w.slotKey === '酒店设施偏好')
+  assert.equal(activeHotel.length, 2, 'additive slot 酒店设施偏好 must keep rooftop pool and fireplace coexisting')
+
+  const raw = new DatabaseSync(dbPath, { readOnly: true })
+  const ftsCocktail = (raw.prepare(`SELECT count(*) AS c FROM mem_fts_world_states WHERE mem_fts_world_states MATCH '"cocktail"'`).get() as { c: number }).c
+  raw.close()
+  assert.equal(ftsCocktail, 1, 'coexisting additive state must remain indexed in mem_fts_world_states')
+
+  const cityHist = store.worldStateHistory('博士', '居住地')
+  assert.equal(cityHist.length, 2)
+  assert.equal(cityHist[0]!.status, 'retired')
+  assert.equal(cityHist[0]!.currentValue, 'Chicago')
+  assert.equal(cityHist[1]!.status, 'active')
+  assert.equal(cityHist[1]!.currentValue, 'Melbourne')
+  assert.equal(cityHist[1]!.previousStateId, cityHist[0]!.stateId)
+
+  // 3. 多值并存槽幂等重跑不重复插入
+  const second = store.compileWorldModel({ nowMs: 1_700_350_000_000 })
+  assert.equal(second.written, 0)
+  assert.equal(second.retired, 0)
+  assert.equal(store.listWorldStates({ limit: 50 }).filter((w) => w.slotKey === '课程').length, 2)
+
+  // 4. buildFactPrompt 包含统一主语「博士」约束与禁止泛槽提示
+  const prompt = buildFactPrompt([{ index: 0, speaker: 'user', text: 'I like stand-up comedy.' }])
+  assert.ok(prompt.includes('用户本人统一写「博士」'))
+  for (const banned of ['课程', '活动', '兴趣爱好']) {
+    assert.ok(prompt.includes(banned), `fact prompt must mention banned coarse slot ${banned}`)
   }
 })

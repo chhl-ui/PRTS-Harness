@@ -59,8 +59,10 @@ import {
 import {
   compilePolicyRules,
   listActivePolicyRules,
+  searchActivePolicyRules,
   type CompilePolicyOptions,
   type ListPolicyOptions,
+  type SearchPolicyOptions,
 } from './policy-mem.ts'
 import {
   compileTimeline,
@@ -70,11 +72,15 @@ import {
 } from './timeline.ts'
 import { coerceSourceTrust, isValidSourceTrust, minSourceTrust } from './trust.ts'
 import {
+  canonicalizeSubjectNorm,
   compileWorldModel,
+  findRetiredStateTurnIds,
   getWorldStateHistory,
   listActiveWorldStates,
+  searchActiveWorldStates,
   type CompileWorldModelOptions,
   type ListWorldStatesOptions,
+  type SearchWorldStatesOptions,
 } from './world-model.ts'
 import type {
   ActorKind, AssertFactInput, CognitiveCompileResult, CompileStageResult, ConfirmationBasis, CreateIntentInput,
@@ -957,6 +963,7 @@ export class MemoryStore {
             confirmationBasis: 'model-inferred',
             origin: 'live',
             ...(derivedTrust === 'local' ? {} : { sourceTrust: derivedTrust }),
+            ...(turnAtMs === undefined ? {} : { validFromMs: turnAtMs }),
             // 只有来源 turn 显式带更正标记才开同槽取代——这是「新值顶替旧值」
             // 与「同槽并存取值」在字符串层唯一可分的证据（correction.ts 头部）。
             ...(srcTurn === undefined ? {} : { sourceTurnIds: [srcTurn.tid] }),
@@ -1314,13 +1321,13 @@ export class MemoryStore {
     // 排名融合是这个顾虑的正面解法，而不是绕开它。
     const RRF_K = 60
     const fused = new Map<string, { hit: MemoryHit; rrf: number }>()
-    const rank = (hits: MemoryHit[], path: RecallPath, weight = 1): void => {
+    const mergeRecall = (hits: MemoryHit[], path: RecallPath, weight: number, mode: 'add' | 'max'): void => {
       hits.forEach((h, i) => {
         const add = weight / (RRF_K + i + 1)
         const prev = fused.get(h.id)
         if (prev === undefined) fused.set(h.id, { hit: { ...h, recallPath: path, recallPaths: [path] }, rrf: add })
         else {
-          prev.rrf += add
+          prev.rrf = mode === 'max' ? Math.max(prev.rrf, add) : prev.rrf + add
           // 多路召回时记全来源：只留首次标签会让「向量是否真的立功」无法回答，
           // 而这正是本轮改动要回答的问题。
           const paths = prev.hit.recallPaths ?? [prev.hit.recallPath]
@@ -1330,6 +1337,12 @@ export class MemoryStore {
           }
         }
       })
+    }
+    const rank = (hits: MemoryHit[], path: RecallPath, weight = 1): void => {
+      mergeRecall(hits, path, weight, 'add')
+    }
+    const rankFloor = (hits: MemoryHit[], path: RecallPath, weight = 1): void => {
+      mergeRecall(hits, path, weight, 'max')
     }
 
     const ftsMatch = longTokens.length === 0
@@ -1524,49 +1537,86 @@ export class MemoryStore {
     rank(expandedTurns, 'summary-expand', SUMMARY_EXPAND_WEIGHT)
 
     // ---- 认知编译器三投影回表展开（P1-e / ADR-02）：默认 0 关闭，保证 479 题基线零漂移 ----
-    const POLICY_EXPAND_WEIGHT = 1.5
-    const policyQuota = q.policyQuota ?? 0
-    if (policyQuota > 0) {
-      const ftsPolRows = ftsMatch === null ? [] : (
-        this.db.prepare(
-          `SELECT r.source_turn_ids
-             FROM mem_fts_policy_rules
-             JOIN mem_policy_rules r ON r.rowid = mem_fts_policy_rules.rowid
-            WHERE mem_fts_policy_rules MATCH ?
-              AND r.scope = ? AND r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL
-              AND r.origin IN (${originSlots})
-            ORDER BY bm25(mem_fts_policy_rules)
-            LIMIT ?`,
-        ).all(ftsMatch, scope, ...origins, policyQuota * 4) as Array<{ source_turn_ids: string | null }>
-      )
-      let policyTurnIds = collectSourceTurnIds(ftsPolRows)
-      if (policyTurnIds.length === 0) {
-        const activeRules = listActivePolicyRules(this.db, { scope, origins, limit: policyQuota * 2 })
-        const seen = new Set<string>()
-        const fallbackIds: string[] = []
-        for (const r of activeRules) {
-          for (const tid of r.sourceTurnIds) {
-            if (tid !== '' && !seen.has(tid)) {
-              seen.add(tid)
-              fallbackIds.push(tid)
-            }
+    const POLICY_EXPAND_WEIGHT = 0.15
+    const POLICY_SEMANTIC_EXPAND_WEIGHT = 0.94
+    const POLICY_FALLBACK_WEIGHT = 0.08
+    const collectRuleTurnIds = (rules: readonly PolicyRuleRow[]): string[] => {
+      const seen = new Set<string>()
+      const ids: string[] = []
+      for (const r of rules) {
+        for (const tid of r.sourceTurnIds) {
+          if (tid !== '' && !seen.has(tid)) {
+            seen.add(tid)
+            ids.push(tid)
           }
         }
-        policyTurnIds = fallbackIds
       }
-      const policyExpanded = this.expandTurnsByIds(
-        policyTurnIds.slice(0, policyQuota * 4),
-        scope,
-        origins,
-        originSlots,
-        nowMs,
-        temporalBoostFor,
-        'policy-expand',
-      )
-      rank(policyExpanded, 'policy-expand', POLICY_EXPAND_WEIGHT)
+      return ids
+    }
+    const policyQuota = q.policyQuota ?? 0
+    if (policyQuota > 0) {
+      const hasPolicyVec = q.queryVector !== undefined && q.queryVector.length > 0
+      if (hasPolicyVec) {
+        const matchedRules = searchActivePolicyRules(this.db, {
+          text: q.text,
+          scope,
+          origins,
+          limit: 4,
+          queryVector: q.queryVector,
+          minSim: q.policyMinSim ?? 0.50,
+          semanticOnly: true,
+        })
+        if (matchedRules.length > 0) {
+          const policyTurnIds = collectRuleTurnIds(matchedRules).slice(0, 2)
+          const policyExpanded = this.expandTurnsByIds(
+            policyTurnIds,
+            scope,
+            origins,
+            originSlots,
+            nowMs,
+            temporalBoostFor,
+            'policy-expand',
+          )
+          rankFloor(policyExpanded, 'policy-expand', POLICY_SEMANTIC_EXPAND_WEIGHT)
+        }
+      } else {
+        const matchedRules = searchActivePolicyRules(this.db, {
+          text: q.text,
+          scope,
+          origins,
+          limit: policyQuota * 2,
+        })
+        const expandCap = policyQuota * 2
+        if (matchedRules.length > 0) {
+          const policyTurnIds = collectRuleTurnIds(matchedRules).slice(0, expandCap)
+          const policyExpanded = this.expandTurnsByIds(
+            policyTurnIds,
+            scope,
+            origins,
+            originSlots,
+            nowMs,
+            temporalBoostFor,
+            'policy-expand',
+          )
+          rank(policyExpanded, 'policy-expand', POLICY_EXPAND_WEIGHT)
+        } else {
+          const activeRules = listActivePolicyRules(this.db, { scope, origins, limit: policyQuota * 2 })
+          const policyTurnIds = collectRuleTurnIds(activeRules).slice(0, expandCap)
+          const policyExpanded = this.expandTurnsByIds(
+            policyTurnIds,
+            scope,
+            origins,
+            originSlots,
+            nowMs,
+            temporalBoostFor,
+            'policy-expand',
+          )
+          rank(policyExpanded, 'policy-expand', POLICY_FALLBACK_WEIGHT)
+        }
+      }
     }
 
-    const TIMELINE_EXPAND_WEIGHT = 1.5
+    const TIMELINE_EXPAND_WEIGHT = 0.12
     const timelineQuota = q.timelineQuota ?? 0
     if (timelineQuota > 0) {
       const tlEvents = queryTimeline(this.db, { scope, origins, text: q.text, limit: timelineQuota * 4 })
@@ -1581,7 +1631,7 @@ export class MemoryStore {
         }
       }
       const timelineExpanded = this.expandTurnsByIds(
-        tlTurnIds.slice(0, timelineQuota * 4),
+        tlTurnIds.slice(0, timelineQuota * 2),
         scope,
         origins,
         originSlots,
@@ -1589,60 +1639,94 @@ export class MemoryStore {
         temporalBoostFor,
         'timeline-expand',
       )
-      rank(timelineExpanded, 'timeline-expand', TIMELINE_EXPAND_WEIGHT)
+      rankFloor(timelineExpanded, 'timeline-expand', TIMELINE_EXPAND_WEIGHT)
     }
 
-    const WORLD_STATE_EXPAND_WEIGHT = 2.0
+    const WORLD_STATE_EXPAND_WEIGHT = 0.25
+    const WORLD_STATE_SEMANTIC_EXPAND_WEIGHT = 0.94
     const worldStateQuota = q.worldStateQuota ?? 0
+    let retiredWorldTurnIds: Set<string> | null = null
     if (worldStateQuota > 0) {
-      let wsRows: Array<{ source_turn_ids: string | null }> = ftsMatch === null ? [] : (
-        this.db.prepare(
-          `SELECT w.source_turn_ids
-             FROM mem_fts_world_states
-             JOIN mem_world_states w ON w.rowid = mem_fts_world_states.rowid
-            WHERE mem_fts_world_states MATCH ?
-              AND w.scope = ? AND w.deleted_at_ms IS NULL
-              AND w.status = 'active' AND w.retired_at_ms IS NULL
-              AND w.origin IN (${originSlots})
-            ORDER BY bm25(mem_fts_world_states)
-            LIMIT ?`,
-        ).all(ftsMatch, scope, ...origins, worldStateQuota * 4) as Array<{ source_turn_ids: string | null }>
-      )
-      if (wsRows.length === 0 && tokens.length > 0) {
-        const matchTokens = tokens.slice(0, 16)
-        const likeClauses = matchTokens.map(
-          () => "(w.subject LIKE ? ESCAPE '\\' OR w.slot_key LIKE ? ESCAPE '\\' OR w.current_value LIKE ? ESCAPE '\\')",
+      const hasWsVec = q.queryVector !== undefined && q.queryVector.length > 0
+      const semanticStates = hasWsVec
+        ? searchActiveWorldStates(this.db, {
+            text: q.text,
+            scope,
+            origins,
+            limit: 4,
+            queryVector: q.queryVector,
+            minSim: q.worldStateMinSim ?? 0.52,
+            semanticOnly: true,
+          })
+        : []
+      const semWsTurnIds: string[] = []
+      const semWsTurnSet = new Set<string>()
+      for (const st of semanticStates) {
+        for (const tid of st.sourceTurnIds) {
+          if (tid !== '' && !semWsTurnSet.has(tid)) {
+            semWsTurnSet.add(tid)
+            semWsTurnIds.push(tid)
+          }
+        }
+      }
+      const topSemWsTurnIds = semWsTurnIds.slice(0, 2)
+      const topSemWsTurnSet = new Set(topSemWsTurnIds)
+      if (topSemWsTurnIds.length > 0) {
+        const wsSemExpanded = this.expandTurnsByIds(
+          topSemWsTurnIds,
+          scope,
+          origins,
+          originSlots,
+          nowMs,
+          temporalBoostFor,
+          'world-state-expand',
         )
-        const matchScoreExpr = matchTokens.map(
-          () => `(CASE WHEN w.slot_key LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
-                  + CASE WHEN w.current_value LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END
-                  + CASE WHEN w.subject LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`,
-        ).join(' + ')
-        const pats = matchTokens.flatMap((t) => {
-          const pat = `%${escapeLike(t)}%`
-          return [pat, pat, pat]
-        })
-        wsRows = this.db.prepare(
-          `SELECT w.source_turn_ids
-             FROM mem_world_states w
-            WHERE w.scope = ? AND w.deleted_at_ms IS NULL
-              AND w.status = 'active' AND w.retired_at_ms IS NULL
-              AND w.origin IN (${originSlots})
-              AND (${likeClauses.join(' OR ')})
-            ORDER BY (${matchScoreExpr}) DESC, w.pinned DESC, w.updated_at_ms DESC
-            LIMIT ?`,
-        ).all(scope, ...origins, ...pats, ...pats, worldStateQuota * 4) as Array<{ source_turn_ids: string | null }>
+        rankFloor(wsSemExpanded, 'world-state-expand', WORLD_STATE_SEMANTIC_EXPAND_WEIGHT)
+      }
+
+      const matchedStates = searchActiveWorldStates(this.db, {
+        text: q.text,
+        scope,
+        origins,
+        limit: worldStateQuota * 2,
+      })
+      const activeWsTurnIds: string[] = []
+      const activeWsTurnSet = new Set<string>(topSemWsTurnSet)
+      const pairKeys = new Set<string>()
+      const pairs: Array<{ subjectNorm: string; slotKey: string }> = []
+      for (const st of [...semanticStates, ...matchedStates]) {
+        if (st.pinned || st.confirmationBasis === 'owner-stated') {
+          const subjectNorm = canonicalizeSubjectNorm(st.subject)
+          const pk = `${subjectNorm}\u0000${st.slotKey}`
+          if (!pairKeys.has(pk)) {
+            pairKeys.add(pk)
+            pairs.push({ subjectNorm, slotKey: st.slotKey })
+          }
+        }
+        for (const tid of st.sourceTurnIds) {
+          if (tid !== '' && !activeWsTurnSet.has(tid)) {
+            activeWsTurnSet.add(tid)
+            activeWsTurnIds.push(tid)
+          }
+        }
       }
       const wsExpanded = this.expandTurnsByIds(
-        collectSourceTurnIds(wsRows).slice(0, worldStateQuota * 4),
+        activeWsTurnIds.slice(0, worldStateQuota * 2),
         scope,
         origins,
         originSlots,
         nowMs,
         temporalBoostFor,
         'world-state-expand',
-      ).map((h) => ({ ...h, score: h.score * 2.5 }))
-      rank(wsExpanded, 'world-state-expand', WORLD_STATE_EXPAND_WEIGHT)
+      )
+      if (hasWsVec) rankFloor(wsExpanded, 'world-state-expand', WORLD_STATE_EXPAND_WEIGHT)
+      else rank(wsExpanded, 'world-state-expand', WORLD_STATE_EXPAND_WEIGHT)
+
+      if (pairs.length > 0) {
+        const retired = findRetiredStateTurnIds(this.db, { scope, origins, pairs })
+        for (const activeId of activeWsTurnSet) retired.delete(activeId)
+        if (retired.size > 0) retiredWorldTurnIds = retired
+      }
     }
 
     // ---- 路 3：向量语义近邻（v2.17）----
@@ -1999,6 +2083,15 @@ export class MemoryStore {
       }
     }
 
+    // 被匹配活跃 WorldState 同槽退役前驱的来源 turn，必须在全部直达路（含 LIKE）之后降权，
+    // 防止旧状态字面词多、把取代它的当前活跃状态挤出前列（CC3）。
+    if (retiredWorldTurnIds !== null) {
+      for (const tid of retiredWorldTurnIds) {
+        const entry = fused.get(tid)
+        if (entry !== undefined) entry.rrf *= 0.1
+      }
+    }
+
     // 分组名额：fact 与 turn 分开取，避免一方挤满（见 MemoryQuery.factQuota 的注释）。
     // 名额是上限不是固定值——fact 不足时缺口给 turn，fact 为空时行为与不带配额完全一致。
     const scored = [...fused.values()]
@@ -2131,6 +2224,36 @@ export class MemoryStore {
           LIMIT ?`,
       ).all(opts.embedder.model, roomTurn) as unknown as Array<{ id: string; text: string }>
       for (const r of rows) pending.push({ ownerKind: 'turn', ownerId: r.id, text: r.text })
+    }
+
+    const roomPolicy = limit - pending.length
+    if (kinds.includes('policy_rule') && roomPolicy > 0) {
+      const rows = this.db.prepare(
+        `SELECT r.rule_id AS id,
+                r.domain || ' ' || r.rule_text || COALESCE(' ' || r.applies_when, '') AS text
+           FROM mem_policy_rules r
+           LEFT JOIN mem_vectors v ON v.owner_kind = 'policy_rule' AND v.owner_id = r.rule_id
+          WHERE r.deleted_at_ms IS NULL AND r.retired_at_ms IS NULL
+            AND (v.owner_id IS NULL OR v.model != ?)
+          ORDER BY r.rule_id
+          LIMIT ?`,
+      ).all(opts.embedder.model, roomPolicy) as unknown as Array<{ id: string; text: string }>
+      for (const r of rows) pending.push({ ownerKind: 'policy_rule', ownerId: r.id, text: r.text })
+    }
+
+    const roomWorld = limit - pending.length
+    if (kinds.includes('world_state') && roomWorld > 0) {
+      const rows = this.db.prepare(
+        `SELECT w.state_id AS id,
+                w.subject || ' ' || w.slot_key || ' ' || w.current_value AS text
+           FROM mem_world_states w
+           LEFT JOIN mem_vectors v ON v.owner_kind = 'world_state' AND v.owner_id = w.state_id
+          WHERE w.deleted_at_ms IS NULL AND w.status = 'active' AND w.retired_at_ms IS NULL
+            AND (v.owner_id IS NULL OR v.model != ?)
+          ORDER BY w.state_id
+          LIMIT ?`,
+      ).all(opts.embedder.model, roomWorld) as unknown as Array<{ id: string; text: string }>
+      for (const r of rows) pending.push({ ownerKind: 'world_state', ownerId: r.id, text: r.text })
     }
 
     if (pending.length === 0) return { embedded: 0, failed: 0 }
@@ -2836,6 +2959,11 @@ export class MemoryStore {
     return listActivePolicyRules(this.db, opts)
   }
 
+  /** 按查询相关性检索在役 PolicyMem 规则。 */
+  searchPolicyRules(opts: SearchPolicyOptions): PolicyRuleRow[] {
+    return searchActivePolicyRules(this.db, opts)
+  }
+
   /** P1-e Timeline：从跨会话对话与事实编译时间线骨架。 */
   compileTimeline(opts: CompileTimelineOptions = {}): CompileStageResult {
     return compileTimeline(this.db, opts)
@@ -2854,6 +2982,11 @@ export class MemoryStore {
   /** P1-e WorldModel：查询活跃状态快照（已排除 retired）。 */
   listWorldStates(opts: ListWorldStatesOptions = {}): WorldStateRow[] {
     return listActiveWorldStates(this.db, opts)
+  }
+
+  /** 按查询相关性检索活跃 WorldModel 状态。 */
+  searchWorldStates(opts: SearchWorldStatesOptions): WorldStateRow[] {
+    return searchActiveWorldStates(this.db, opts)
   }
 
   /** P1-e WorldModel：查询某主题某槽位的完整状态演进史。 */

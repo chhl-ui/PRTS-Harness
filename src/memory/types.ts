@@ -265,10 +265,14 @@ export interface MemoryQuery {
   summaryQuota?: number
   /** PolicyMem 偏好规则回表名额（默认 0，关闭）。 */
   policyQuota?: number
+  /** 给 queryVector 时 PolicyMem 向量语义召回的余弦相似度下限（默认 0.50）。 */
+  policyMinSim?: number
   /** Timeline 时间线事件回表名额（默认 0，关闭）。 */
   timelineQuota?: number
   /** WorldModel 活跃状态回表名额（默认 0，关闭）。 */
   worldStateQuota?: number
+  /** 给 queryVector 时 WorldModel 向量语义召回的余弦相似度下限（默认 0.52）。 */
+  worldStateMinSim?: number
 }
 
 export interface MemoryHit {
@@ -483,7 +487,7 @@ export interface CreateIntentInput {
  * 但默认值仍**不含** turn：它是 24.6 万级，全量向量化约 44 分钟，不能因为「类型允许了」
  * 就让既有调用方在某次例行补齐里突然跑满一小时。要 turn 必须显式传 `kinds: ['turn']`。
  */
-export type VectorOwnerKind = 'fact' | 'profile' | 'turn'
+export type VectorOwnerKind = 'fact' | 'profile' | 'turn' | 'policy_rule' | 'world_state'
 
 export interface MemoryEventRow {
   seq: number

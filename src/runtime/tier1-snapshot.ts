@@ -26,6 +26,8 @@ export interface BuildTier1SnapshotOptions {
   maxTopics?: number
   maxPolicyRules?: number
   maxWorldStates?: number
+  /** 仅收录 pinned 或 owner-stated 规则/状态，跳过 model-inferred（按查询在 Tier 3 动态检索）。 */
+  trustedOnly?: boolean
   estimateTokens?: (text: string) => number
 }
 
@@ -50,19 +52,36 @@ export function buildTier1SnapshotFromMemory(
     topics = []
   }
 
+  const trustedOnly = opts.trustedOnly === true
+  const maxPolicyRules = opts.maxPolicyRules ?? 20
   let policyRules: ReturnType<MemoryStore['listPolicyRules']> = []
   if (typeof store.listPolicyRules === 'function') {
     try {
-      policyRules = store.listPolicyRules({ limit: opts.maxPolicyRules ?? 20 })
+      policyRules = store.listPolicyRules({
+        limit: trustedOnly ? Math.max(200, maxPolicyRules) : maxPolicyRules,
+      })
+      if (trustedOnly) {
+        policyRules = policyRules
+          .filter((r) => r.pinned || r.confirmationBasis === 'owner-stated')
+          .slice(0, maxPolicyRules)
+      }
     } catch {
       policyRules = []
     }
   }
 
+  const maxWorldStates = opts.maxWorldStates ?? 20
   let worldStates: ReturnType<MemoryStore['listWorldStates']> = []
   if (typeof store.listWorldStates === 'function') {
     try {
-      worldStates = store.listWorldStates({ limit: opts.maxWorldStates ?? 20 })
+      worldStates = store.listWorldStates({
+        limit: trustedOnly ? Math.max(200, maxWorldStates) : maxWorldStates,
+      })
+      if (trustedOnly) {
+        worldStates = worldStates
+          .filter((s) => s.pinned || s.confirmationBasis === 'owner-stated')
+          .slice(0, maxWorldStates)
+      }
     } catch {
       worldStates = []
     }

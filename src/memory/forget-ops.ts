@@ -147,11 +147,13 @@ export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
     ).get(...turnSet, ...turnSet) as { c: number }).c
     plan.sessionsToRebuild = (db.prepare(`SELECT DISTINCT session_id AS s FROM mem_turns WHERE turn_id IN (${slots})`).all(...turnSet) as { s: string }[]).map((r) => r.s)
   }
-  // vectors：所有被删 owner（turn/fact/profile）各算一行
+  // vectors：所有被删 owner（turn/fact/profile/policy_rule/world_state）各算一行
   const owners: Array<[string, string]> = [
     ...plan.turns.map((i): [string, string] => ['turn', i]),
     ...plan.facts.map((i): [string, string] => ['fact', i]),
     ...plan.profiles.map((i): [string, string] => ['profile', i]),
+    ...plan.policyRules.map((i): [string, string] => ['policy_rule', i]),
+    ...plan.worldStates.map((i): [string, string] => ['world_state', i]),
   ]
   for (const [k, i] of owners) {
     plan.vectors += (db.prepare('SELECT count(*) AS c FROM mem_vectors WHERE owner_kind = ? AND owner_id = ?').get(k, i) as { c: number }).c
@@ -305,6 +307,8 @@ export function executeForget(
       ...plan.turns.map((x): [string, string] => ['turn', x]),
       ...plan.facts.map((x): [string, string] => ['fact', x]),
       ...plan.profiles.map((x): [string, string] => ['profile', x]),
+      ...plan.policyRules.map((x): [string, string] => ['policy_rule', x]),
+      ...plan.worldStates.map((x): [string, string] => ['world_state', x]),
     ]) db.prepare('DELETE FROM mem_vectors WHERE owner_kind = ? AND owner_id = ?').run(k, i)
     // 删除是所有者低频操作（forget 流程），重建索引比维护删除墓碑简单且不会漏。
     // 重建后 `search` 会先走 SQL 降级路径，直到下一次 `warmVectorIndex()`。
