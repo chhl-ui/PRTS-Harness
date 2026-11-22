@@ -23,7 +23,11 @@
  * - 不动非注入消息（用户消息、DSH runtime context 等 id 不匹配任何前缀）。
  * - 不传预算 = 不裁，保持旧行为。
  */
-import type { RecordInjectionInput } from '../memory/types.ts'
+import type { ContextManifestEntry, RecordInjectionInput } from '../memory/types.ts'
+import type { Tier1Snapshot } from './tier1-snapshot.ts'
+import { defaultEstimateTokens } from './token-budget.ts'
+
+export type { Tier1Snapshot, Tier1SnapshotEntry } from './tier1-snapshot.ts'
 
 export interface AssemblyBudget {
   maxTokens: number
@@ -31,12 +35,33 @@ export interface AssemblyBudget {
   estimateTokens?: (text: string) => number
 }
 
+export interface AssemblyStepContext {
+  sessionId: string
+  turn: number
+  step: number
+  tier0Tokens: number
+  tier1Tokens: number
+  tier2Tokens: number
+  usedTokens: number
+}
+
 export interface AssemblyDeps {
   /**
    * 总预算。传函数时在每次装配时求值——`start.ts` 里真正的预算在注册点之后才算出，
-   * 且未来可能随会话/模型变化。
+   * 且未来可能随会话/模型/Tier 0–2 实际占用变化。
    */
-  budget?: AssemblyBudget | (() => AssemblyBudget | undefined)
+  budget?: AssemblyBudget | ((ctx: AssemblyStepContext) => AssemblyBudget | undefined)
+  /** 估测 Tier 0（system prompt + 工具 Schema）的 token 占用。 */
+  estimateTier0Tokens?: (payload: unknown) => number
+  /** 估测 Tier 2（会话历史对话窗，不含 tier1-）的 token 占用。 */
+  estimateTier2Tokens?: (payload: unknown, currentMessages: readonly unknown[]) => number
+  /**
+   * 会话开场构造 Tier 1 冻结快照（P1-b）。同一 `sessionId` 只调用一次并冻结，
+   * 会话期间不再更新内容以保护 Prompt Cache 前缀。
+   */
+  buildTier1?: (sessionId: string) => Tier1Snapshot | null | undefined
+  /** 读取该会话最近一次观测到的模型 `cache_read_tokens`。 */
+  lastCacheReadTokens?: (sessionId: string) => number | undefined
   /** 写装配总账；抛错不得影响本轮装配。 */
   record?: (input: RecordInjectionInput) => void
   /**
@@ -67,9 +92,10 @@ type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
  * 注入消息 id 前缀 → 链标识。与七条注入器的 `id: \`<prefix>-${randomUUID()}\`` 同源
  * （memory-inject.ts:285 / skill-inject.ts:140 / intent-trigger.ts:106 /
  * emotion-inject.ts:73 / session-recall.ts:242 / task-reminder.ts:204 /
- * proactive-recall.ts:286）。
+ * proactive-recall.ts:286），外加 Tier 1 开场冻结快照 `tier1-`。
  */
 const PREFIX_TO_CHAIN: readonly (readonly [string, string])[] = [
+  ['tier1-', 'tier1'],
   ['mem-', 'memory'],
   ['skill-', 'skill'],
   ['intent-', 'intent'],
@@ -79,18 +105,25 @@ const PREFIX_TO_CHAIN: readonly (readonly [string, string])[] = [
   ['proactive-', 'proactive'],
 ]
 
-/** 裁剪顺序：低 → 高。memory 是记忆主通道，最后才动。 */
+/** 裁剪顺序：低 → 高。memory 是记忆主通道，最后才动。Tier 1 冻结快照不在 Tier 3 裁剪名单内。 */
 const DEFAULT_DROP_ORDER: readonly string[] = [
   'proactive', 'task-reminder', 'intent', 'emotion', 'session-recall', 'skill', 'memory',
 ]
 
 export interface Assembly {
+  clearSession(sessionId: string): void
+  tier1VersionFor(sessionId: string): string | undefined
   dispose(): void
 }
 
-function chainOf(message: unknown): string | undefined {
+function idOf(message: unknown): string | undefined {
   const id = (message as { id?: unknown } | undefined)?.id
-  if (typeof id !== 'string') return undefined
+  return typeof id === 'string' ? id : undefined
+}
+
+function chainOf(message: unknown): string | undefined {
+  const id = idOf(message)
+  if (id === undefined) return undefined
   for (const [prefix, chain] of PREFIX_TO_CHAIN) {
     if (id.startsWith(prefix)) return chain
   }
@@ -111,9 +144,41 @@ function textOf(message: unknown): string {
     .join(' ')
 }
 
+function nonNegativeFinite(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
+}
+
+function fallbackTier2Tokens(
+  payload: unknown,
+  currentMessages: readonly unknown[],
+  estimate: (text: string) => number,
+): number {
+  const session = (payload as { agent?: { session?: { deriveMessages?: () => unknown[] } } } | undefined)?.agent?.session
+  if (typeof session?.deriveMessages !== 'function') return 0
+  let derived: unknown[]
+  try {
+    derived = session.deriveMessages()
+  } catch {
+    return 0
+  }
+  if (!Array.isArray(derived)) return 0
+  const currentIds = new Set<string>()
+  for (const m of currentMessages) {
+    const id = idOf(m)
+    if (id !== undefined) currentIds.add(id)
+  }
+  let total = 0
+  for (const m of derived) {
+    const id = idOf(m)
+    if (id !== undefined && (id.startsWith('tier1-') || currentIds.has(id))) continue
+    total += estimate(textOf(m))
+  }
+  return total
+}
+
 export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): Assembly {
-  const defaultEstimate = (text: string): number => Math.ceil(text.length / 2)
   const dropOrder = deps.dropOrder ?? DEFAULT_DROP_ORDER
+  const frozenTier1 = new Map<string, { snapshot: Tier1Snapshot | null; injected: boolean }>()
 
   const off = hookCtx.on('agent/pre-step', async (payload, next) => {
     const decision = await next() as Decision
@@ -124,26 +189,150 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
       const turn = typeof p.turn === 'number' ? p.turn : -1
       const step = typeof p.step === 'number' ? p.step : -1
 
-      const entries = decision.messages.map((message) => ({ message, chain: chainOf(message) }))
-      const injected = entries.filter((e) => e.chain !== undefined)
-      const chains = [...new Set(injected.map((e) => e.chain as string))]
-      const usedChars = injected.reduce((n, e) => n + textOf(e.message).length, 0)
+      // 1) Tier 1 会话开场冻结：仅在首次见到该 sessionId 时快照一次；若非空且尚未注入，插到 Tier 3 之前。
+      let workingMessages = decision.messages
+      if (deps.buildTier1 !== undefined && sessionId !== '') {
+        let state = frozenTier1.get(sessionId)
+        if (state === undefined) {
+          let snap: Tier1Snapshot | null = null
+          try {
+            snap = deps.buildTier1(sessionId) ?? null
+          } catch {
+            snap = null
+          }
+          state = { snapshot: snap, injected: false }
+          frozenTier1.set(sessionId, state)
+        }
+        if (state.snapshot !== null && state.snapshot.text.trim() !== '' && !state.injected) {
+          const tier1Msg = {
+            id: `tier1-${state.snapshot.version}`,
+            role: 'user',
+            content: [{ type: 'text', text: state.snapshot.text }],
+            source: { kind: 'user' },
+          }
+          const firstTier3Idx = workingMessages.findIndex((m) => {
+            const ch = chainOf(m)
+            return ch !== undefined && ch !== 'tier1'
+          })
+          if (firstTier3Idx >= 0) {
+            workingMessages = [
+              ...workingMessages.slice(0, firstTier3Idx),
+              tier1Msg,
+              ...workingMessages.slice(firstTier3Idx),
+            ]
+          } else {
+            workingMessages = [...workingMessages, tier1Msg]
+          }
+          state.injected = true
+        }
+      }
+
+      const frozenState = sessionId === '' ? undefined : frozenTier1.get(sessionId)
+      const tier1Snapshot = frozenState?.snapshot ?? null
+
+      // 2) Tier 0–2 实际占用估算（不触发二次 buildTier1）。
+      const preEstimate = (typeof deps.budget === 'object' ? deps.budget.estimateTokens : undefined) ?? defaultEstimateTokens
+      let tier0Tokens = 0
+      if (deps.estimateTier0Tokens !== undefined) {
+        try {
+          tier0Tokens = nonNegativeFinite(deps.estimateTier0Tokens(payload))
+        } catch {
+          tier0Tokens = 0
+        }
+      }
+      const tier1Tokens = tier1Snapshot === null ? 0 : preEstimate(tier1Snapshot.text)
+      let tier2Tokens = 0
+      if (deps.estimateTier2Tokens !== undefined) {
+        try {
+          tier2Tokens = nonNegativeFinite(deps.estimateTier2Tokens(payload, workingMessages))
+        } catch {
+          tier2Tokens = 0
+        }
+      } else {
+        tier2Tokens = fallbackTier2Tokens(payload, workingMessages, preEstimate)
+      }
+      const usedTokens = tier0Tokens + tier1Tokens + tier2Tokens
+
+      const budget = typeof deps.budget === 'function'
+        ? deps.budget({ sessionId, turn, step, tier0Tokens, tier1Tokens, tier2Tokens, usedTokens })
+        : deps.budget
+      const estimate = budget?.estimateTokens ?? defaultEstimateTokens
+
+      // 3) Tier 3 识别与按链裁剪（永不裁非注入消息与 tier1）。
+      const entries = workingMessages.map((message) => ({ message, chain: chainOf(message) }))
+      const tier3Injected = entries.filter((e) => e.chain !== undefined && e.chain !== 'tier1')
+      const chains = [...new Set(tier3Injected.map((e) => e.chain as string))]
+      const usedChars = tier3Injected.reduce((n, e) => n + textOf(e.message).length, 0)
 
       let kept = entries
       const dropped: string[] = []
-      const budget = typeof deps.budget === 'function' ? deps.budget() : deps.budget
+      const tier3CostOf = (list: typeof entries): number => list
+        .filter((e) => e.chain !== undefined && e.chain !== 'tier1')
+        .reduce((n, e) => n + estimate(textOf(e.message)), 0)
       if (budget !== undefined) {
-        const estimate = budget.estimateTokens ?? defaultEstimate
-        const costOf = (list: typeof entries): number => list
-          .filter((e) => e.chain !== undefined)
-          .reduce((n, e) => n + estimate(textOf(e.message)), 0)
-        let used = costOf(kept)
+        let used = tier3CostOf(kept)
         for (const chain of dropOrder) {
           if (used <= budget.maxTokens) break
           if (!kept.some((e) => e.chain === chain)) continue
           kept = kept.filter((e) => e.chain !== chain)
           dropped.push(chain)
-          used = costOf(kept)
+          used = tier3CostOf(kept)
+        }
+      }
+      const tier3Tokens = tier3CostOf(kept)
+
+      // 4) 构造完整 Context Manifest（仅元数据，绝不含正文）。
+      const manifestEntries: ContextManifestEntry[] = []
+      if (tier0Tokens > 0) {
+        manifestEntries.push({ id: 'tier0-system', chain: 'tier0', tier: 0, tokens: tier0Tokens, kept: true })
+      }
+      if (tier1Snapshot !== null) {
+        if (tier1Snapshot.entries.length > 0) {
+          for (const item of tier1Snapshot.entries) {
+            manifestEntries.push({
+              id: item.id,
+              chain: 'tier1',
+              tier: 1,
+              version: item.version ?? tier1Snapshot.version,
+              tokens: item.tokens,
+              kept: true,
+            })
+          }
+        } else {
+          manifestEntries.push({
+            id: `tier1-${tier1Snapshot.version}`,
+            chain: 'tier1',
+            tier: 1,
+            version: tier1Snapshot.version,
+            tokens: tier1Tokens,
+            kept: true,
+          })
+        }
+      }
+      if (tier2Tokens > 0) {
+        manifestEntries.push({ id: 'tier2-history', chain: 'tier2', tier: 2, tokens: tier2Tokens, kept: true })
+      }
+      const droppedSet = new Set(dropped)
+      for (const e of tier3Injected) {
+        const ch = e.chain as string
+        const isKept = !droppedSet.has(ch)
+        manifestEntries.push({
+          id: idOf(e.message) ?? `${ch}-unknown`,
+          chain: ch,
+          tier: 3,
+          tokens: estimate(textOf(e.message)),
+          kept: isKept,
+          ...(isKept ? {} : { dropReason: 'budget' }),
+        })
+      }
+
+      let cacheReadTokens: number | undefined
+      if (deps.lastCacheReadTokens !== undefined && sessionId !== '') {
+        try {
+          const v = deps.lastCacheReadTokens(sessionId)
+          if (typeof v === 'number' && Number.isFinite(v) && v >= 0) cacheReadTokens = v
+        } catch {
+          cacheReadTokens = undefined
         }
       }
 
@@ -162,6 +351,16 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
           chain: 'assembly',
           chains,
           droppedChains: dropped,
+          ...(budget === undefined ? {} : { budgetTokens: budget.maxTokens }),
+          tierTokens: {
+            tier0: tier0Tokens,
+            tier1: tier1Tokens,
+            tier2: tier2Tokens,
+            tier3: tier3Tokens,
+          },
+          ...(tier1Snapshot === null ? {} : { tier1Version: tier1Snapshot.version }),
+          entries: manifestEntries,
+          ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
         })
       } catch { /* 观测失败不阻断装配 */ }
 
@@ -172,13 +371,27 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
         deps.onDelivered?.(retained, sessionId)
       } catch { /* 投递确认失败不阻断装配 */ }
 
-      if (kept.length === decision.messages.length) return decision
-      return { ...decision, messages: kept.map((e) => e.message) }
+      const finalMessages = kept.map((e) => e.message)
+      if (finalMessages.length === decision.messages.length && workingMessages === decision.messages) {
+        return decision
+      }
+      return { ...decision, messages: finalMessages }
     } catch {
       // 装配器自身崩了不能阻断对话：退回未裁剪的 decision。
       return decision
     }
   })
 
-  return { dispose: off }
+  return {
+    clearSession(sessionId: string): void {
+      frozenTier1.delete(sessionId)
+    },
+    tier1VersionFor(sessionId: string): string | undefined {
+      return frozenTier1.get(sessionId)?.snapshot?.version
+    },
+    dispose(): void {
+      frozenTier1.clear()
+      off()
+    },
+  }
 }

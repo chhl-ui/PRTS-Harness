@@ -4,13 +4,10 @@
  * `/budget`、`/step-retry`、`/step-end`，以及 `renderTaskLine` / `describeOpenTasks`
  * 与验收结局→情感/经验事实（DESIGN-05 / DESIGN-08）回写。
  */
-import { join } from 'node:path'
-import { EmotionStore } from '../../emotion/index.ts'
 import type { Ledger, TaskSnapshot } from '../../ledger/index.ts'
 import { createEmotionSignals } from '../../runtime/emotion-signals.ts'
 import { selectOutcomeMood, type OutcomeMoodSelection } from '../../runtime/emotion-skill-outcome.ts'
 import { buildExperienceFact, type ExperienceSkill } from '../../runtime/memory-experience.ts'
-import { SkillStore } from '../../skills/index.ts'
 import type { ChatDeps } from '../chat.ts'
 import { skillShortId } from './skill-command.ts'
 
@@ -203,35 +200,38 @@ function targetRef(deps: ChatDeps, id: string, sessionId: string): { id: never; 
 
 /** 验收/驳回 → 情绪（DESIGN-05）与经验事实（DESIGN-08）。 */
 function recordOutcomeEmotion(deps: ChatDeps, taskId: string, kind: 'accept' | 'reject', reason: string): void {
-  let store: EmotionStore | undefined
-  try {
-    store = EmotionStore.open(process.env.PRTS_EMOTION_DB ?? join(deps.dataRoot, 'emotion.sqlite'))
-    let selected: OutcomeMoodSelection | null = null
-    let experienceSkills: ExperienceSkill[] = []
-    let skills: SkillStore | undefined
+  let selected: OutcomeMoodSelection | null = null
+  let experienceSkills: ExperienceSkill[] = []
+  if (deps.skills !== undefined) {
     try {
-      skills = SkillStore.open(process.env.PRTS_SKILLS_DB ?? join(deps.dataRoot, 'skills.sqlite'))
+      const skills = deps.skills
       selected = selectOutcomeMood(skills.offers(), taskId, kind === 'accept' ? 'success' : 'failure')
       if (selected !== null) {
-        experienceSkills = selected.skillIds.map((id) => ({ id, title: skills?.get(id)?.title }))
+        experienceSkills = selected.skillIds.map((id) => ({ id, title: skills.get(id)?.title }))
       }
-    } catch { /* 技能库读失败按无技能处理 */ } finally { skills?.close() }
-    if (selected !== null) {
-      const ids = selected.skillIds.map(skillShortId).join('、')
-      store.update(
-        { kind: 'system', component: 'skill-outcome' },
-        {
-          ...selected.mood,
-          reason: `任务 ${taskId} ${kind === 'accept' ? '验收通过' : `被驳回：${reason}`}；在场技能：${ids}`,
-        },
-      )
-      recordExperienceFact(deps, taskId, kind, experienceSkills)
-    } else {
-      const signals = createEmotionSignals({ store })
-      if (kind === 'accept') signals.onOwnerAccept(reason)
-      else signals.onOwnerReject(reason)
-    }
-  } catch { /* 情绪写失败不影响裁决 */ } finally { store?.close() }
+    } catch { /* 技能库读失败按无技能处理 */ }
+  }
+  if (deps.emotion !== undefined) {
+    try {
+      if (selected !== null) {
+        const ids = selected.skillIds.map(skillShortId).join('、')
+        deps.emotion.update(
+          { kind: 'system', component: 'skill-outcome' },
+          {
+            ...selected.mood,
+            reason: `任务 ${taskId} ${kind === 'accept' ? '验收通过' : `被驳回：${reason}`}；在场技能：${ids}`,
+          },
+        )
+      } else {
+        const signals = createEmotionSignals({ store: deps.emotion })
+        if (kind === 'accept') signals.onOwnerAccept(reason)
+        else signals.onOwnerReject(reason)
+      }
+    } catch { /* 情绪写失败不影响裁决与经验事实 */ }
+  }
+  if (selected !== null) {
+    recordExperienceFact(deps, taskId, kind, experienceSkills)
+  }
 }
 
 function recordExperienceFact(

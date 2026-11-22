@@ -197,8 +197,8 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
           })
           stats.factsTurns += r.turns
           stats.factsAdded += r.added
-          // 事实层 backlog 还在：马上排下一轮，别等下一次对话空闲。
-          if (r.stop === 'budget' || rulesBudget) schedule(500)
+          // 事实层 backlog 还在或遇到并发冲突中止：马上排下一轮，别等下一次对话空闲。
+          if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
         }
       } else if (rulesBudget) {
         schedule(500)

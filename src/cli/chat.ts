@@ -19,6 +19,9 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
+import type { PersonaStore } from '../persona/index.ts'
+import type { SkillStore } from '../skills/index.ts'
+import type { EmotionStore } from '../emotion/index.ts'
 import { listSessions, renderSessionLine } from '../runtime/session-table.ts'
 import {
   renderRetentionSummary, resolveRetentionDays, summarizeSessions,
@@ -271,6 +274,10 @@ export interface ChatDeps {
   ledger?: Ledger
   /** 记忆库句柄；未提供时 /memory /forget /correct 报不可用。 */
   memory?: MemoryStore
+  /** 人格、技能、情绪库共享单句柄（未提供时对应命令报不可用或跳过）。 */
+  persona?: PersonaStore
+  skills?: SkillStore
+  emotion?: EmotionStore
   /** core.sqlite 路径；forget 用它在同库记 K4 删除。 */
   dbPath?: string
   /**

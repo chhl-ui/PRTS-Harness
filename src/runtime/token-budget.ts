@@ -96,6 +96,50 @@ export function resolveTokenBudget(input: TokenBudgetInput): number {
   return Math.max(0, Math.floor(Math.min(configuredMax, window - overhead - usedTokens)))
 }
 
+/** 通用 token 估算（与 memory-inject 同一口径：`ceil(chars / 2)`）。 */
+export function defaultEstimateTokens(text: string): number {
+  return Math.ceil(text.length / 2)
+}
+
+export interface TierBudgetInput {
+  contextWindow?: number | null
+  configMaxTokens?: number | null
+  outputReserve?: number
+  safetyMargin?: number
+  unknownBudgetTokens?: number
+  tier0Tokens?: number
+  tier1Tokens?: number
+  tier2Tokens?: number
+}
+
+export interface TierBudgetResult {
+  tier0: number
+  tier1: number
+  tier2: number
+  usedTokens: number
+  tier3Budget: number
+}
+
+/**
+ * Tier 0–2 实际占用汇总 → Tier 3 可用预算（P1-b）。
+ * 各层非法/负值各自按 0 处理，再经 `resolveTokenBudget` 对齐同一公式与下限夹断。
+ */
+export function resolveTierBudget(input: TierBudgetInput): TierBudgetResult {
+  const tier0 = nonNegativeOr(input.tier0Tokens, 0)
+  const tier1 = nonNegativeOr(input.tier1Tokens, 0)
+  const tier2 = nonNegativeOr(input.tier2Tokens, 0)
+  const usedTokens = tier0 + tier1 + tier2
+  const tier3Budget = resolveTokenBudget({
+    contextWindow: input.contextWindow,
+    configMaxTokens: input.configMaxTokens,
+    outputReserve: input.outputReserve,
+    safetyMargin: input.safetyMargin,
+    unknownBudgetTokens: input.unknownBudgetTokens,
+    usedTokens,
+  })
+  return { tier0, tier1, tier2, usedTokens, tier3Budget }
+}
+
 export interface FitResult<T> {
   /** 按原顺序保留的前缀。 */
   kept: T[]

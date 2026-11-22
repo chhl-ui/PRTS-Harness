@@ -215,26 +215,37 @@ export class AuditLog {
   private readonly db: DatabaseSync
   private readonly now: () => number
   private readonly readOnly: boolean
+  private readonly ownsDb: boolean
 
-  private constructor(db: DatabaseSync, now: () => number, readOnly: boolean) {
-    this.db = db; this.now = now; this.readOnly = readOnly
+  private constructor(db: DatabaseSync, now: () => number, readOnly: boolean, ownsDb = true) {
+    this.db = db; this.now = now; this.readOnly = readOnly; this.ownsDb = ownsDb
   }
 
   static open(dbPath: string, opts?: { now?: () => number; readOnly?: boolean }): AuditLog {
     if (opts?.readOnly) {
       const db = new DatabaseSync(dbPath, { readOnly: true })
       db.exec('PRAGMA busy_timeout = 5000')
-      return new AuditLog(db, opts.now ?? (() => Date.now()), true)
+      return new AuditLog(db, opts.now ?? (() => Date.now()), true, true)
     }
     const db = new DatabaseSync(dbPath)
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec(SCHEMA)
     migrateSessionScope(db)
-    return new AuditLog(db, opts?.now ?? (() => Date.now()), false)
+    return new AuditLog(db, opts?.now ?? (() => Date.now()), false, true)
   }
 
-  close(): void { this.db.close() }
+  /** 基于调用方持有的 core.sqlite 连接构造 AuditLog；close() 不关闭外部连接。 */
+  static fromDb(db: DatabaseSync, opts?: { now?: () => number; readOnly?: boolean }): AuditLog {
+    const readOnly = Boolean(opts?.readOnly)
+    if (!readOnly) {
+      db.exec(SCHEMA)
+      migrateSessionScope(db)
+    }
+    return new AuditLog(db, opts?.now ?? (() => Date.now()), readOnly, false)
+  }
+
+  close(): void { if (this.ownsDb) this.db.close() }
 
   private tx<T>(fn: () => T): T {
     if (this.readOnly) raise('READ_ONLY', 'audit log opened read-only')

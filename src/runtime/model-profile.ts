@@ -62,10 +62,27 @@ const DEFAULT_PROFILE_ID: ModelProfileId = 'deepseek'
 /** 文件名（写在数据根下，与 `terminal.endpoint` 同级）。 */
 export const MODEL_PROFILE_FILE = 'model-profile.json'
 
+export interface LocalFallbackConfig {
+  enabled: boolean
+  targetProfile: ModelProfileId
+  safeContextWindow: number
+  disableDualLoop: boolean
+  enforceGpuMutex: boolean
+}
+
+export const DEFAULT_LOCAL_FALLBACK: Readonly<LocalFallbackConfig> = {
+  enabled: false,
+  targetProfile: 'strata',
+  safeContextWindow: 65_536,
+  disableDualLoop: true,
+  enforceGpuMutex: true,
+}
+
 /** 磁盘上的形状；只存 id 与被覆盖的字段，预设本体仍在代码里。 */
 interface StoredProfile {
   profile?: unknown
   contextWindow?: unknown
+  localFallback?: unknown
 }
 
 export function listProfiles(): readonly ModelProfile[] {
@@ -114,12 +131,32 @@ export function readProfileIfPresent(dataRoot: string): ModelProfile | undefined
   return readProfile(dataRoot)
 }
 
+function readRawStoredProfile(dataRoot: string): StoredProfile | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dataRoot, MODEL_PROFILE_FILE), 'utf8')) as unknown
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as StoredProfile
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeRawStoredProfile(dataRoot: string, next: StoredProfile): void {
+  mkdirSync(dataRoot, { recursive: true })
+  const target = join(dataRoot, MODEL_PROFILE_FILE)
+  const tmp = `${target}.tmp`
+  writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+  renameSync(tmp, target)
+}
+
 /** 写入选择（原子：写 .tmp 再 rename）。非法 id 抛错——写入路径要大声失败。 */
 export function writeProfile(dataRoot: string, id: unknown, contextWindow?: number): ModelProfile {
   if (typeof id !== 'string' || !MODEL_PROFILES.some((p) => p.id === id)) {
     throw new Error(`未知的模型预设：${String(id)}`)
   }
   const profile = resolveProfile(id)
+  const prev = readRawStoredProfile(dataRoot)
   const next: StoredProfile = { profile: profile.id }
   if (contextWindow !== undefined) {
     if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
@@ -127,12 +164,84 @@ export function writeProfile(dataRoot: string, id: unknown, contextWindow?: numb
     }
     next.contextWindow = Math.floor(contextWindow)
   }
-  mkdirSync(dataRoot, { recursive: true })
-  const target = join(dataRoot, MODEL_PROFILE_FILE)
-  const tmp = `${target}.tmp`
-  writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
-  renameSync(tmp, target)
+  if (prev?.localFallback !== undefined) {
+    next.localFallback = prev.localFallback
+  }
+  writeRawStoredProfile(dataRoot, next)
   return readProfile(dataRoot)
+}
+
+export function resolveLocalFallback(
+  stored?: Partial<LocalFallbackConfig>,
+  env: Record<string, string | undefined> = process.env,
+): LocalFallbackConfig {
+  const out: LocalFallbackConfig = { ...DEFAULT_LOCAL_FALLBACK }
+  if (stored !== null && typeof stored === 'object' && !Array.isArray(stored)) {
+    if (typeof stored.enabled === 'boolean') out.enabled = stored.enabled
+    if (typeof stored.targetProfile === 'string' && MODEL_PROFILES.some((p) => p.id === stored.targetProfile)) {
+      out.targetProfile = stored.targetProfile
+    }
+    if (typeof stored.safeContextWindow === 'number' && Number.isFinite(stored.safeContextWindow) && stored.safeContextWindow > 0) {
+      out.safeContextWindow = Math.floor(stored.safeContextWindow)
+    }
+    if (typeof stored.disableDualLoop === 'boolean') out.disableDualLoop = stored.disableDualLoop
+    if (typeof stored.enforceGpuMutex === 'boolean') out.enforceGpuMutex = stored.enforceGpuMutex
+  }
+  const rawToggle = env.PRTS_LOCAL_FALLBACK?.trim().toLowerCase()
+  if (rawToggle === '1' || rawToggle === 'true') out.enabled = true
+  else if (rawToggle === '0' || rawToggle === 'false') out.enabled = false
+
+  const rawWin = env.PRTS_LOCAL_SAFE_WINDOW === undefined ? Number.NaN : Number(env.PRTS_LOCAL_SAFE_WINDOW)
+  if (Number.isFinite(rawWin) && rawWin > 0) out.safeContextWindow = Math.floor(rawWin)
+  return out
+}
+
+export function readLocalFallback(
+  dataRoot: string,
+  env: Record<string, string | undefined> = process.env,
+): LocalFallbackConfig {
+  const stored = readRawStoredProfile(dataRoot)
+  const raw = stored?.localFallback
+  const partial = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Partial<LocalFallbackConfig>
+    : undefined
+  return resolveLocalFallback(partial, env)
+}
+
+export function writeLocalFallback(
+  dataRoot: string,
+  patch: Partial<LocalFallbackConfig>,
+): LocalFallbackConfig {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('localFallback 配置必须是对象')
+  }
+  if (patch.targetProfile !== undefined && !MODEL_PROFILES.some((p) => p.id === patch.targetProfile)) {
+    throw new Error(`未知的降级目标预设：${String(patch.targetProfile)}`)
+  }
+  if (
+    patch.safeContextWindow !== undefined
+    && (typeof patch.safeContextWindow !== 'number' || !Number.isFinite(patch.safeContextWindow) || patch.safeContextWindow <= 0)
+  ) {
+    throw new Error(`安全上下文窗口必须是正整数：${String(patch.safeContextWindow)}`)
+  }
+  for (const flag of ['enabled', 'disableDualLoop', 'enforceGpuMutex'] as const) {
+    if (patch[flag] !== undefined && typeof patch[flag] !== 'boolean') {
+      throw new Error(`localFallback.${flag} 必须是布尔值`)
+    }
+  }
+
+  const prev = readRawStoredProfile(dataRoot) ?? {}
+  const prevRawFb = prev.localFallback !== null && typeof prev.localFallback === 'object' && !Array.isArray(prev.localFallback)
+    ? prev.localFallback as Partial<LocalFallbackConfig>
+    : {}
+  const merged = resolveLocalFallback({ ...prevRawFb, ...patch }, {})
+  const next: StoredProfile = {
+    ...(prev.profile === undefined ? {} : { profile: prev.profile }),
+    ...(prev.contextWindow === undefined ? {} : { contextWindow: prev.contextWindow }),
+    localFallback: merged,
+  }
+  writeRawStoredProfile(dataRoot, next)
+  return merged
 }
 
 /**

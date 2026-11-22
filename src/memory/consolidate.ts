@@ -17,6 +17,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { extractEntities, type ExtractedEntity } from './extract.ts'
 import { extractJsonArray, type TextGenerator } from './generate.ts'
+import { commitWithBaseSeq, readMemoryHeadSeq } from './optimistic-writeback.ts'
 import { writeProfile } from './write.ts'
 
 const DEFAULT_SCOPE = 'prts'
@@ -291,6 +292,8 @@ export interface ConsolidateModelOptions {
   maxTurns?: number
   origin?: 'live' | 'benchmark'
   signal?: AbortSignal
+  /** 写入冲突最大重试次数，默认 2。 */
+  maxConflictRetries?: number
 }
 
 export interface ConsolidateModelResult {
@@ -298,8 +301,10 @@ export interface ConsolidateModelResult {
   turns: number
   failed: number
   cursor: number
+  conflicts?: number
+  retries?: number
   /** `failed` 表示模型调用出错，游标**未推进**，下次重跑同一批。 */
-  stopped: 'done' | 'budget' | 'cancelled' | 'failed'
+  stopped: 'done' | 'budget' | 'cancelled' | 'failed' | 'conflict'
 }
 
 /**
@@ -319,11 +324,14 @@ export async function consolidateProfiles(
   const batchTurns = Math.max(1, opts.batchTurns ?? 60)
   const maxTurns = Math.max(0, opts.maxTurns ?? 600)
   const origin = opts.origin ?? 'live'
+  const maxRetries = Math.max(0, Math.floor(opts.maxConflictRetries ?? 2))
 
   let cursor = readConsolidationCursor(db, cursorScope)
   let profiles = 0
   let turns = 0
   let failed = 0
+  let conflicts = 0
+  let retries = 0
   let stopped: ConsolidateModelResult['stopped'] = 'done'
 
   const upsertCursor = db.prepare(
@@ -335,59 +343,104 @@ export async function consolidateProfiles(
        budget_spent = mem_consolidation.budget_spent + excluded.budget_spent`,
   )
 
+  const isAborted = (): boolean => opts.signal?.aborted === true
+
   for (;;) {
-    if (opts.signal?.aborted === true) { stopped = 'cancelled'; break }
+    if (isAborted()) { stopped = 'cancelled'; break }
     if (turns >= maxTurns) { stopped = 'budget'; break }
 
     const limit = Math.min(batchTurns, maxTurns - turns)
     // turn 的 scope 恒为 'prts'，与游标 scope 无关——游标只是「处理到哪」的记账
-    const batch = db.prepare(
+    const origBatch = db.prepare(
       `SELECT t.rowid AS rid, t.turn_id AS turnId, t.session_id AS sessionId, b.body AS body
          FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.scope = ? AND t.rowid > ? AND t.deleted_at_ms IS NULL
           AND b.body IS NOT NULL AND b.body != ''
         ORDER BY t.rowid LIMIT ?`,
     ).all(DEFAULT_SCOPE, cursor, limit) as unknown as Array<{ rid: number; turnId: string; sessionId: string; body: string }>
-    if (batch.length === 0) { stopped = 'done'; break }
+    if (origBatch.length === 0) { stopped = 'done'; break }
 
-    const text = batch.map((t, i) => `[${i}] (${t.sessionId}) ${t.body.slice(0, 300)}`).join('\n')
-    let raw: string
-    try {
-      // 2026-11-02 修复：此前模板里的 ${PROFILE_PROMPT} 与 ${text} 在写入文件时
-      // 被 shell 剥掉，模型实际收到的是一段几乎为空的 prompt——管线自提交起
-      // 就没真正工作过（假 generator 不看 prompt，测试因此全程绿灯）。
-      raw = await opts.generator.generate(`${PROFILE_PROMPT}\n\nTurns:\n${text}`)
-    } catch {
-      failed += batch.length
-      stopped = 'failed'
-      break // 不推进游标：下次重跑同一批
-    }
-    const arr = extractJsonArray(raw)
+    const origRids = origBatch.map((r) => r.rid)
+    const batchLastRid = origBatch[origBatch.length - 1]!.rid
+    const placeholders = origRids.map(() => '?').join(',')
+    const selectBatchSql =
+      `SELECT t.rowid AS rid, t.turn_id AS turnId, t.session_id AS sessionId, b.body AS body
+         FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
+        WHERE t.rowid IN (${placeholders}) AND t.deleted_at_ms IS NULL
+          AND b.body IS NOT NULL AND b.body != ''
+        ORDER BY t.rowid`
 
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      for (const p of arr) {
-        const o = p as { subject?: unknown; aspect?: unknown; profile?: unknown }
-        if (typeof o.profile !== 'string' || o.profile.trim() === '') continue
-        writeProfile(db, {
-          subject: String(o.subject ?? 'user').slice(0, 60),
-          aspect: String(o.aspect ?? 'preference').slice(0, 60),
-          profileText: o.profile.slice(0, 600),
-          origin,
-        })
-        profiles++
+    let abortedOnConflict = false
+    let batchFailed = false
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (isAborted()) { stopped = 'cancelled'; break }
+      const baseSeq = readMemoryHeadSeq(db)
+      const batch = db.prepare(selectBatchSql).all(...origRids) as unknown as Array<{
+        rid: number; turnId: string; sessionId: string; body: string
+      }>
+      if (batch.length === 0) {
+        upsertCursor.run(cursorScope, batchLastRid, Date.now(), 0)
+        cursor = batchLastRid
+        break
       }
-      const newCursor = batch[batch.length - 1].rid
-      upsertCursor.run(cursorScope, newCursor, Date.now(), batch.length)
-      db.exec('COMMIT')
-      cursor = newCursor
+
+      const text = batch.map((t, i) => `[${i}] (${t.sessionId}) ${t.body.slice(0, 300)}`).join('\n')
+      let raw: string
+      try {
+        // 2026-11-02 修复：此前模板里的 ${PROFILE_PROMPT} 与 ${text} 在写入文件时
+        // 被 shell 剥掉，模型实际收到的是一段几乎为空的 prompt——管线自提交起
+        // 就没真正工作过（假 generator 不看 prompt，测试因此全程绿灯）。
+        raw = await opts.generator.generate(`${PROFILE_PROMPT}\n\nTurns:\n${text}`)
+      } catch {
+        failed += batch.length
+        stopped = 'failed'
+        batchFailed = true
+        break // 不推进游标：下次重跑同一批
+      }
+      const arr = extractJsonArray(raw)
+
+      const commitRes = commitWithBaseSeq(
+        db,
+        baseSeq,
+        { sourceTurnIds: batch.map((b) => b.turnId) },
+        () => {
+          let added = 0
+          for (const p of arr) {
+            const o = p as { subject?: unknown; aspect?: unknown; profile?: unknown }
+            if (typeof o.profile !== 'string' || o.profile.trim() === '') continue
+            writeProfile(db, {
+              subject: String(o.subject ?? 'user').slice(0, 60),
+              aspect: String(o.aspect ?? 'preference').slice(0, 60),
+              profileText: o.profile.slice(0, 600),
+              origin,
+            })
+            added++
+          }
+          upsertCursor.run(cursorScope, batchLastRid, Date.now(), batch.length)
+          return added
+        },
+      )
+
+      if (!commitRes.ok) {
+        conflicts++
+        if (attempt < maxRetries) {
+          retries++
+          continue
+        }
+        abortedOnConflict = true
+        stopped = 'conflict'
+        break
+      }
+
+      profiles += commitRes.value
+      cursor = batchLastRid
       turns += batch.length
-      if (batch.length < limit) { stopped = 'done'; break }
-    } catch (e) {
-      db.exec('ROLLBACK')
-      throw e
+      break
     }
+
+    if (stopped === 'cancelled' || abortedOnConflict || batchFailed) break
+    if (origBatch.length < limit) { stopped = 'done'; break }
   }
 
-  return { profiles, turns, failed, cursor, stopped }
+  return { profiles, turns, failed, cursor, conflicts, retries, stopped }
 }

@@ -25,16 +25,20 @@ export async function runForget(deps: ChatDeps, arg: string): Promise<void> {
   const yes = arg.endsWith('--yes') || arg.includes(' --yes')
   const ids = arg.replace(/--yes/g, '').split(',').map((x) => x.trim()).filter((x) => x !== '')
   if (ids.length === 0) { deps.out('[prts] 用法：/forget <id,...> [--yes]\n'); return }
-  let audit: AuditLog | undefined
+  let audit = yes ? deps.authority?.auditLog : undefined
+  let ownedAudit: AuditLog | undefined
   try {
-    if (yes && deps.dbPath !== undefined) audit = AuditLog.open(deps.dbPath)
+    if (yes && audit === undefined && deps.dbPath !== undefined) {
+      ownedAudit = AuditLog.open(deps.dbPath)
+      audit = ownedAudit
+    }
     const r = forgetFlow({
       store: deps.memory, audit,
       sessionsRoot: join(deps.dataRoot, 'dsh-home', 'sessions'),
       ids, confirm: yes,
     })
     deps.out(r.message + '\n')
-  } finally { audit?.close() }
+  } finally { ownedAudit?.close() }
 }
 
 export async function runForgetSession(deps: ChatDeps, arg: string): Promise<void> {
@@ -53,12 +57,16 @@ export async function runForgetSession(deps: ChatDeps, arg: string): Promise<voi
     deps.out(lines.join('\n') + '\n')
     return
   }
-  let audit: AuditLog | undefined
+  let audit = deps.authority?.auditLog
+  let ownedAudit: AuditLog | undefined
   try {
-    if (deps.dbPath !== undefined) audit = AuditLog.open(deps.dbPath)
+    if (audit === undefined && deps.dbPath !== undefined) {
+      ownedAudit = AuditLog.open(deps.dbPath)
+      audit = ownedAudit
+    }
     const r = purgeSessions({ sessionsRoot, sessionIds: ids, audit })
     deps.out(r.message + '\n')
-  } finally { audit?.close() }
+  } finally { ownedAudit?.close() }
 }
 
 /**
@@ -99,9 +107,13 @@ export async function runSessionsPrune(deps: ChatDeps, arg: string): Promise<voi
     deps.onIdle?.()
     return
   }
-  let audit: AuditLog | undefined
+  let audit = deps.authority?.auditLog
+  let ownedAudit: AuditLog | undefined
   try {
-    if (deps.dbPath !== undefined) audit = AuditLog.open(deps.dbPath)
+    if (audit === undefined && deps.dbPath !== undefined) {
+      ownedAudit = AuditLog.open(deps.dbPath)
+      audit = ownedAudit
+    }
     const r = purgeSessions({ sessionsRoot, sessionIds: usage.expired, audit })
     const head = `[prts] 按 ${parsed.days} 天保留期清理：${usage.expired.length} 个候选，删成 ${r.purged.length} 个`
     deps.out(`${head}。\n`)
@@ -109,7 +121,7 @@ export async function runSessionsPrune(deps: ChatDeps, arg: string): Promise<voi
   } catch (error) {
     deps.out(`[prts] 清理失败：${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
-    audit?.close()
+    ownedAudit?.close()
   }
   deps.onIdle?.()
 }

@@ -6,6 +6,7 @@
  * 设计稿 §八 不变量 1、2。
  */
 import type { DatabaseSync } from 'node:sqlite'
+import { coerceSourceTrust } from './trust.ts'
 import type { MemoryEventRow } from './types.ts'
 
 interface FactAssertedPayload {
@@ -24,6 +25,8 @@ interface FactAssertedPayload {
   importance: number
   valid_from_ms: number | null
   valid_to_ms: number | null
+  pinned?: boolean
+  source_trust?: string
 }
 
 export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
@@ -50,8 +53,8 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
           `INSERT INTO mem_facts (
              fact_id, scope, subject, predicate, identity_key, body_ref, valid_from_ms, valid_to_ms,
              recorded_at_ms, provenance, confirmation_basis, origin, confidence,
-             revision, applicable_when, retention_class, source_turn_ids, importance, slot
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             revision, applicable_when, retention_class, source_turn_ids, importance, slot, pinned, source_trust
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(fact_id) DO NOTHING`,
         ).run(
           p.fact_id, e.scope, p.subject, p.predicate, identityKey, p.body_ref,
@@ -60,6 +63,8 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
           1, p.applicable_when, p.retention_class,
           JSON.stringify(p.source_turn_ids ?? []), p.importance,
           (p as { slot?: string | null }).slot ?? null,
+          p.pinned === true ? 1 : 0,
+          coerceSourceTrust(p.source_trust, 'local'),
         )
       }
       // FTS 是投影的一部分，与 mem_facts 同一事务同步。索引文本含 subject / predicate /
@@ -87,8 +92,8 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
         `INSERT INTO mem_facts (
            fact_id, scope, subject, predicate, identity_key, body_ref, valid_from_ms, valid_to_ms,
            recorded_at_ms, provenance, confirmation_basis, origin, confidence,
-           revision, applicable_when, retention_class, source_turn_ids, importance, slot
-         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           revision, applicable_when, retention_class, source_turn_ids, importance, slot, pinned, source_trust
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(fact_id) DO NOTHING`,
       ).run(
         p.new_fact_id, e.scope, p.subject, p.predicate,
@@ -100,6 +105,8 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
         1, p.applicable_when ?? null, p.retention_class,
         JSON.stringify(p.source_turn_ids ?? []), p.importance,
         (p as { slot?: string | null }).slot ?? null,
+        p.pinned === true ? 1 : 0,
+        coerceSourceTrust(p.source_trust, 'local'),
       )
       const rid = (db.prepare('SELECT rowid AS r FROM mem_facts WHERE fact_id = ?')
         .get(p.new_fact_id) as { r: number } | undefined)?.r
@@ -111,9 +118,9 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
         db.prepare('INSERT INTO mem_fts_facts(rowid, body) VALUES (?,?)')
           .run(rid, `${p.subject} ${p.predicate} ${(p as { slot?: string | null }).slot ?? ''} ${obj}`)
       }
-      // 旧行退役 + 指向新行——纠正可逆靠 superseded_by 找回旧值。
+      // 旧行退役 + 指向新行——纠正可逆靠 superseded_by 找回旧值；旧行不再保留钉住标记。
       db.prepare(
-        `UPDATE mem_facts SET retired_at_ms = ?, superseded_by = ?
+        `UPDATE mem_facts SET retired_at_ms = ?, superseded_by = ?, pinned = 0, proposed_pin = 0
           WHERE fact_id = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL`,
       ).run(e.recorded_at_ms, p.new_fact_id, p.fact_id)
       break
@@ -162,6 +169,27 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
       ).run(p.access_count, p.last_access_ms, p.fact_id)
       break
     }
+    case 'fact.pinned': {
+      const p = JSON.parse(e.payload_json) as { fact_id: string }
+      db.prepare(
+        'UPDATE mem_facts SET pinned = 1, proposed_pin = 0 WHERE fact_id = ? AND deleted_at_ms IS NULL',
+      ).run(p.fact_id)
+      break
+    }
+    case 'fact.unpinned': {
+      const p = JSON.parse(e.payload_json) as { fact_id: string }
+      db.prepare(
+        'UPDATE mem_facts SET pinned = 0 WHERE fact_id = ? AND deleted_at_ms IS NULL',
+      ).run(p.fact_id)
+      break
+    }
+    case 'fact.pin-proposed': {
+      const p = JSON.parse(e.payload_json) as { fact_id: string }
+      db.prepare(
+        'UPDATE mem_facts SET proposed_pin = 1 WHERE fact_id = ? AND deleted_at_ms IS NULL AND pinned = 0',
+      ).run(p.fact_id)
+      break
+    }
     case 'turn.recorded': {
       const p = JSON.parse(e.payload_json) as {
         turn_id: string
@@ -172,17 +200,21 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
         body_ref: string
         origin: 'live' | 'benchmark'
         is_evidence: boolean
+        source_trust?: string
+        spoken_offset?: number | null
       }
       // 正文由 store 在事件前写入 mem_bodies；投影这里只写 mem_turns。
       db.prepare(
         `INSERT INTO mem_turns (
            turn_id, scope, session_id, turn_index, external_id, speaker, body_ref,
-           occurred_at_ms, occurred_raw, origin, is_evidence
-         ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           occurred_at_ms, occurred_raw, origin, is_evidence, source_trust, spoken_offset
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(turn_id) DO NOTHING`,
       ).run(
         p.turn_id, e.scope, p.session_id, p.turn_index, p.external_id, p.speaker, p.body_ref,
         e.occurred_at_ms, e.occurred_raw, p.origin, p.is_evidence ? 1 : 0,
+        coerceSourceTrust(p.source_trust, 'local'),
+        typeof p.spoken_offset === 'number' && Number.isFinite(p.spoken_offset) ? p.spoken_offset : null,
       )
       // 与 mem_turns 同一事务同步全文索引；rowid 对齐，检索时据此 JOIN 回投影。
       const rid = (db.prepare('SELECT rowid AS r FROM mem_turns WHERE turn_id = ?')
@@ -247,7 +279,7 @@ export function applyMemoryEvent(db: DatabaseSync, e: MemoryEventRow): void {
         // 索引也是派生项。正文清了但索引留着，检索仍能命中已删条目——
         // §5.3 L237「删除覆盖检索索引与派生摘要」要的正是这一条。
         if (row !== undefined) db.prepare('DELETE FROM mem_fts_facts WHERE rowid = ?').run(row.r)
-        db.prepare('UPDATE mem_facts SET body_ref = NULL, deleted_at_ms = ? WHERE fact_id = ?')
+        db.prepare('UPDATE mem_facts SET body_ref = NULL, deleted_at_ms = ?, pinned = 0, proposed_pin = 0 WHERE fact_id = ?')
           .run(e.recorded_at_ms, p.target_id)
       } else if (p.target_kind === 'turn') {
         const row = db.prepare('SELECT rowid AS r, body_ref FROM mem_turns WHERE turn_id = ?')

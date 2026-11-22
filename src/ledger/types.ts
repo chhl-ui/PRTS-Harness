@@ -76,12 +76,22 @@ export interface StepRecord {
   outputRef?: string
 }
 
+export interface ReproCapsule {
+  command?: string
+  codeSha256?: string
+  inputSha256s?: Record<string, string>
+  envFingerprint?: string
+  seed?: string | number
+  tolerance?: number | string
+}
+
 export interface EvidenceRecord {
   taskId: TaskId
   artifactPath: string
   sha256: string
   producedBy: string
   recordedAt: number
+  repro?: ReproCapsule
 }
 
 /** ledger_events 表行（导出/导入与校验用的完整形态）。 */

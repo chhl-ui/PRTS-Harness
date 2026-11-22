@@ -45,12 +45,20 @@ import {
   queryInjectionRecords,
   queryLonelyFacts,
 } from './observability-ops.ts'
+import {
+  detectWritebackConflicts,
+  hasProtectedSlotOwner,
+  readMemoryHeadSeq,
+  type WritebackConflict,
+  type WritebackScope,
+} from './optimistic-writeback.ts'
+import { coerceSourceTrust, isValidSourceTrust, minSourceTrust } from './trust.ts'
 import type {
-  ActorKind, AssertFactInput, CreateIntentInput, FactMeta, ImportStats, InjectionRecord, IntentRow,
-  IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, RecallPath,
+  ActorKind, AssertFactInput, ConfirmationBasis, CreateIntentInput, FactMeta, ImportStats, InjectionRecord, IntentRow,
+  IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, PinnedFactView, Provenance, RecallPath,
   RecordInjectionInput, RecordTurnInput, RecentTurn,
   ForgetPlan, ForgetResult,
-  TurnEntityMention, VectorOwnerKind,
+  SourceTrust, TurnEntityMention, VectorOwnerKind,
 } from './types.ts'
 
 const SCOPE = 'prts'
@@ -302,6 +310,15 @@ export class MemoryStore {
    * `body_sha256`——这样删除时清 body 即可，链保持完整（设计稿 §七 路线 D）。
    */
   assertFact(input: AssertFactInput): string {
+    if (input.pinned === true && input.actor !== 'owner') {
+      throw new Error('FORBIDDEN: only owner can pin facts')
+    }
+    if (input.sourceTrust !== undefined && !isValidSourceTrust(input.sourceTrust)) {
+      throw new Error(`assertFact: invalid sourceTrust ${String(input.sourceTrust)}`)
+    }
+    if (input.sourceTrust === 'owner' && input.actor !== 'owner') {
+      throw new Error('FORBIDDEN: only owner can write sourceTrust=owner')
+    }
     const now = Date.now()
     const factId = `fact-${randomUUID()}`
     const bodyRef = `body-${randomUUID()}`
@@ -331,6 +348,8 @@ export class MemoryStore {
       valid_to_ms: input.validToMs ?? null,
       // 规范化后空串统一落 NULL——「无槽」与「空槽」在库层不区分。
       slot: input.slot === undefined ? null : normalizeSlotKey(input.slot) || null,
+      ...(input.pinned === true ? { pinned: true } : {}),
+      ...(input.sourceTrust === undefined ? {} : { source_trust: input.sourceTrust }),
       // DESIGN-08 记忆↔学习：派生来源（taskId + 结局 seq）只在提供时进载荷。
       // fold 的 fact.asserted 不读这两个字段（投影无对应列）→ 重建不变；
       // 缺省时不写键，旧调用方的载荷逐字节不变。
@@ -363,15 +382,16 @@ export class MemoryStore {
       const slotKey = payload.slot
       if (input.supersedeSameSlot === true && typeof slotKey === 'string' && slotKey !== '') {
         const slot = this.db.prepare(
-          `SELECT fact_id, confirmation_basis FROM mem_facts
+          `SELECT fact_id, confirmation_basis, pinned FROM mem_facts
              WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
                AND fact_id <> ? AND identity_key <> ?
                AND lower(trim(subject)) = ? AND lower(trim(slot)) = ?`,
         ).all(
           SCOPE, factId, payload.identity_key,
           input.subject.trim().toLowerCase(), slotKey,
-        ) as Array<{ fact_id: string; confirmation_basis: string }>
+        ) as Array<{ fact_id: string; confirmation_basis: string; pinned: number }>
         for (const row of slot) {
+          if (row.pinned !== 0 && input.actor !== 'owner') continue
           if (input.confirmationBasis === 'model-inferred' && row.confirmation_basis !== 'model-inferred') continue
           this.appendEvent({
             kind: 'fact.retired',
@@ -514,6 +534,7 @@ export class MemoryStore {
         WHERE scope = ? AND origin = 'live'
           AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
           AND retention_class <> 'permanent'
+          AND pinned = 0
           AND recorded_at_ms <= ?
         ORDER BY recorded_at_ms ASC
         LIMIT ?`,
@@ -726,6 +747,8 @@ export class MemoryStore {
     batchSize?: number
     actor?: ActorKind
     signal?: AbortSignal
+    /** 写入冲突最大重试次数，默认 2。 */
+    maxConflictRetries?: number
     /**
      * 写入时的情绪效价（-1..1）提供者。
      *
@@ -744,16 +767,19 @@ export class MemoryStore {
     added: number
     skipped: number
     cursor: number
-    stop: 'done' | 'budget' | 'cancelled'
+    conflicts: number
+    retries: number
+    stop: 'done' | 'budget' | 'cancelled' | 'conflict'
   }> {
     const limit = Math.max(1, opts.limit ?? 200)
     const batchSize = Math.max(1, opts.batchSize ?? 20)
     const actor = opts.actor ?? 'system'
+    const maxRetries = Math.max(0, Math.floor(opts.maxConflictRetries ?? 2))
     let cursor = this.factCursor()
     const before = this.countFacts()
     const rows = this.db.prepare(
       `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker,
-              t.occurred_at_ms AS occurred_at_ms, b.body AS body
+              t.occurred_at_ms AS occurred_at_ms, t.source_trust AS source_trust, b.body AS body
          FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.rowid > ? AND t.deleted_at_ms IS NULL AND t.origin = 'live'
           AND b.body IS NOT NULL AND b.body <> ''
@@ -763,89 +789,145 @@ export class MemoryStore {
       tid: string
       speaker: string
       occurred_at_ms: number | null
+      source_trust: string
       body: string
     }>
 
     let turns = 0
     let extracted = 0
     let skipped = 0
+    let conflicts = 0
+    let retries = 0
     // 取满 limit 说明后面大概率还有，不要谎报 done
-    let stop: 'done' | 'budget' | 'cancelled' = rows.length < limit ? 'done' : 'budget'
+    let stop: 'done' | 'budget' | 'cancelled' | 'conflict' = rows.length < limit ? 'done' : 'budget'
+    const isAborted = (): boolean => opts.signal?.aborted === true
 
     for (let i = 0; i < rows.length; i += batchSize) {
-      if (opts.signal?.aborted === true) {
+      if (isAborted()) {
         stop = 'cancelled'
         break
       }
-      const batch = rows.slice(i, i + batchSize)
-      const promptTurns: FactPromptTurn[] = batch.map((r, k) => ({
-        index: k,
-        speaker: r.speaker,
-        text: r.body,
-      }))
-      // 已登记 slot 喂给模型：跨批次的更正必须复用同一主题名，
-      // 否则它自己造近义词（相机→主力相机），旧值漏退役。
-      const existingSlots = (this.db.prepare(
-        `SELECT DISTINCT slot FROM mem_facts
-           WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
-             AND slot IS NOT NULL AND slot <> '' LIMIT 200`,
-      ).all(SCOPE) as Array<{ slot: string }>).map(r => r.slot)
-      const parsed = await extractFacts(opts.generator, promptTurns, existingSlots)
-      skipped += parsed.skipped
-      extracted += parsed.facts.length
-      // 按来源 turn 的发生时刻（occurred_at_ms）查询当时的情绪效价，同批内相同时间戳缓存复用；
-      // 若模型未给有效 sourceIndex，回退到本批最后一条带时间戳的 turn（无则为 undefined）。
-      // 读失败按「没有情绪」处理——情绪库打不开不该让巩固整批失败。
-      let fallbackBatchAtMs: number | undefined
-      for (const r of batch) {
-        if (typeof r.occurred_at_ms === 'number' && Number.isFinite(r.occurred_at_ms)) {
-          fallbackBatchAtMs = r.occurred_at_ms
+      const origBatch = rows.slice(i, i + batchSize)
+      const origRids = origBatch.map((r) => r.rid)
+      const batchLastRid = origBatch[origBatch.length - 1]!.rid
+      const placeholders = origRids.map(() => '?').join(',')
+      const selectBatchSql =
+        `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker,
+                t.occurred_at_ms AS occurred_at_ms, t.source_trust AS source_trust, b.body AS body
+           FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
+          WHERE t.rowid IN (${placeholders})
+            AND t.deleted_at_ms IS NULL AND t.origin = 'live'
+            AND b.body IS NOT NULL AND b.body <> ''
+          ORDER BY t.rowid ASC`
+
+      let abortedOnConflict = false
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (isAborted()) {
+          stop = 'cancelled'
+          break
         }
-      }
-      const importanceCache = new Map<number | undefined, number>()
-      const importanceForAt = (atMs: number | undefined): number => {
-        const hit = importanceCache.get(atMs)
-        if (hit !== undefined) return hit
-        let valence: number | undefined
-        try { valence = opts.emotionValence?.(atMs) } catch { valence = undefined }
-        const imp = importanceFromValence(valence)
-        importanceCache.set(atMs, imp)
-        return imp
-      }
-      for (const f of parsed.facts) {
-        const srcTurn = f.sourceIndex === null ? undefined : batch[f.sourceIndex]
-        const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
-          ? srcTurn.occurred_at_ms
-          : fallbackBatchAtMs
-        const factImportance = importanceForAt(turnAtMs)
-        this.assertFact({
-          actor,
-          subject: f.subject,
-          predicate: f.predicate,
-          object: f.object,
-          slot: f.slot,
-          // 写入时的情绪决定这条事实有多重（§G2 ②）。负效价下提取的事实更轻，
-          // 平静/正效价下更重——判据见 lifecycle.ts:importanceFromValence。
-          importance: factImportance,
-          // 模型抽的不是主人明说的：库里的 CHECK 白名单禁止 stated + model-inferred
-          provenance: 'inferred',
-          confirmationBasis: 'model-inferred',
-          origin: 'live',
-          // 只有来源 turn 显式带更正标记才开同槽取代——这是「新值顶替旧值」
-          // 与「同槽并存取值」在字符串层唯一可分的证据（correction.ts 头部）。
-          ...(srcTurn === undefined ? {} : { sourceTurnIds: [srcTurn.tid] }),
-          ...(srcTurn !== undefined && looksLikeCorrection(srcTurn.body) ? { supersedeSameSlot: true } : {}),
-        })
-      }
-      turns += batch.length
-      const last = batch[batch.length - 1]
-      if (last !== undefined) {
-        cursor = last.rid
+        const baseSeq = this.headSeq()
+        const batch = this.db.prepare(selectBatchSql).all(...origRids) as typeof rows
+        if (batch.length === 0) {
+          cursor = batchLastRid
+          this.setFactCursor(cursor)
+          break
+        }
+        const promptTurns: FactPromptTurn[] = batch.map((r, k) => ({
+          index: k,
+          speaker: r.speaker,
+          text: r.body,
+        }))
+        // 已登记 slot 喂给模型：跨批次的更正必须复用同一主题名，
+        // 否则它自己造近义词（相机→主力相机），旧值漏退役。
+        const existingSlots = (this.db.prepare(
+          `SELECT DISTINCT slot FROM mem_facts
+             WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
+               AND slot IS NOT NULL AND slot <> '' LIMIT 200`,
+        ).all(SCOPE) as Array<{ slot: string }>).map(r => r.slot)
+        const parsed = await extractFacts(opts.generator, promptTurns, existingSlots)
+
+        const scope: WritebackScope = {
+          sourceTurnIds: batch.map((r) => r.tid),
+          slots: parsed.facts.map((f) => f.slot).filter((s) => s !== ''),
+          subjectPredicates: parsed.facts.map(
+            (f) => `${f.subject.trim().toLowerCase()}|${f.predicate.trim().toLowerCase()}`,
+          ),
+        }
+        const hitConflicts = this.detectWritebackConflicts(baseSeq, scope)
+        if (hitConflicts.length > 0) {
+          conflicts++
+          if (attempt < maxRetries) {
+            retries++
+            continue
+          }
+          abortedOnConflict = true
+          stop = 'conflict'
+          break
+        }
+
+        skipped += parsed.skipped
+        extracted += parsed.facts.length
+        // 按来源 turn 的发生时刻（occurred_at_ms）查询当时的情绪效价，同批内相同时间戳缓存复用；
+        // 若模型未给有效 sourceIndex，回退到本批最后一条带时间戳的 turn（无则为 undefined）。
+        // 读失败按「没有情绪」处理——情绪库打不开不该让巩固整批失败。
+        let fallbackBatchAtMs: number | undefined
+        for (const r of batch) {
+          if (typeof r.occurred_at_ms === 'number' && Number.isFinite(r.occurred_at_ms)) {
+            fallbackBatchAtMs = r.occurred_at_ms
+          }
+        }
+        const importanceCache = new Map<number | undefined, number>()
+        const importanceForAt = (atMs: number | undefined): number => {
+          const hit = importanceCache.get(atMs)
+          if (hit !== undefined) return hit
+          let valence: number | undefined
+          try { valence = opts.emotionValence?.(atMs) } catch { valence = undefined }
+          const imp = importanceFromValence(valence)
+          importanceCache.set(atMs, imp)
+          return imp
+        }
+        for (const f of parsed.facts) {
+          if (hasProtectedSlotOwner(this.db, SCOPE, f.subject, f.slot)) continue
+          const srcTurn = f.sourceIndex === null ? undefined : batch[f.sourceIndex]
+          const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
+            ? srcTurn.occurred_at_ms
+            : fallbackBatchAtMs
+          const factImportance = importanceForAt(turnAtMs)
+          // ADR-15 单调防洗白：巩固事实的 source_trust 必须取来源 turn（若缺失 sourceIndex 则取整批）与 local 的最小值
+          const derivedTrust = srcTurn !== undefined
+            ? minSourceTrust([coerceSourceTrust(srcTurn.source_trust), 'local'])
+            : minSourceTrust([...batch.map((r) => coerceSourceTrust(r.source_trust)), 'local'])
+          this.assertFact({
+            actor,
+            subject: f.subject,
+            predicate: f.predicate,
+            object: f.object,
+            slot: f.slot,
+            // 写入时的情绪决定这条事实有多重（§G2 ②）。负效价下提取的事实更轻，
+            // 平静/正效价下更重——判据见 lifecycle.ts:importanceFromValence。
+            importance: factImportance,
+            // 模型抽的不是主人明说的：库里的 CHECK 白名单禁止 stated + model-inferred
+            provenance: 'inferred',
+            confirmationBasis: 'model-inferred',
+            origin: 'live',
+            ...(derivedTrust === 'local' ? {} : { sourceTrust: derivedTrust }),
+            // 只有来源 turn 显式带更正标记才开同槽取代——这是「新值顶替旧值」
+            // 与「同槽并存取值」在字符串层唯一可分的证据（correction.ts 头部）。
+            ...(srcTurn === undefined ? {} : { sourceTurnIds: [srcTurn.tid] }),
+            ...(srcTurn !== undefined && looksLikeCorrection(srcTurn.body) ? { supersedeSameSlot: true } : {}),
+          })
+        }
+        turns += batch.length
+        cursor = batchLastRid
         this.setFactCursor(cursor)
+        break
       }
+
+      if (stop === 'cancelled' || abortedOnConflict) break
     }
 
-    return { turns, extracted, added: this.countFacts() - before, skipped, cursor, stop }
+    return { turns, extracted, added: this.countFacts() - before, skipped, cursor, conflicts, retries, stop }
   }
 
   /**
@@ -1054,6 +1136,15 @@ export class MemoryStore {
    * `occurred_at_ms` 由 `parseTime` 解析——**解析失败也不丢原始串**（设计稿 §6.3）。
    */
   recordTurn(input: RecordTurnInput): string {
+    if (input.sourceTrust !== undefined && !isValidSourceTrust(input.sourceTrust)) {
+      throw new Error(`recordTurn: invalid sourceTrust ${String(input.sourceTrust)}`)
+    }
+    if (
+      input.spokenOffset !== undefined
+      && (typeof input.spokenOffset !== 'number' || !Number.isInteger(input.spokenOffset) || input.spokenOffset < 0)
+    ) {
+      throw new Error(`recordTurn: spokenOffset 必须是非负整数，收到 ${String(input.spokenOffset)}`)
+    }
     const now = Date.now()
     const turnId = input.dedupeKey === undefined
       ? `turn-${randomUUID()}`
@@ -1094,6 +1185,8 @@ export class MemoryStore {
           body_sha256: bodySha,
           origin: input.origin ?? 'live',
           is_evidence: input.isEvidence ?? false,
+          ...(input.sourceTrust === undefined ? {} : { source_trust: input.sourceTrust }),
+          ...(input.spokenOffset === undefined ? {} : { spoken_offset: input.spokenOffset }),
         },
       })
       this.db.exec('COMMIT')
@@ -2150,9 +2243,12 @@ export class MemoryStore {
     speaker: string
     text: string
     occurredAtMs: number | null
+    sourceTrust: SourceTrust
+    spokenOffset: number | null
   }> {
     const rows = this.db.prepare(
-      `SELECT t.turn_id AS turnId, t.speaker AS speaker, t.occurred_at_ms AS occurredAtMs, b.body AS body
+      `SELECT t.turn_id AS turnId, t.speaker AS speaker, t.occurred_at_ms AS occurredAtMs,
+              t.source_trust AS sourceTrust, t.spoken_offset AS spokenOffset, b.body AS body
          FROM mem_turns t LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.scope = ? AND t.session_id = ? AND t.deleted_at_ms IS NULL
         ORDER BY t.turn_index ASC LIMIT ?`,
@@ -2160,6 +2256,8 @@ export class MemoryStore {
       turnId: string
       speaker: string
       occurredAtMs: number | null
+      sourceTrust: string
+      spokenOffset: number | null
       body: string | null
     }>
     return rows.map((r) => ({
@@ -2167,6 +2265,8 @@ export class MemoryStore {
       speaker: r.speaker,
       text: r.body ?? '',
       occurredAtMs: r.occurredAtMs,
+      sourceTrust: coerceSourceTrust(r.sourceTrust),
+      spokenOffset: r.spokenOffset ?? null,
     }))
   }
 
@@ -2301,6 +2401,167 @@ export class MemoryStore {
     return executeCorrectFact(this.db, (e) => this.appendEvent(e), input)
   }
 
+  private assertFactEligible(factId: string, requireNotRetired: boolean, op: string): void {
+    const row = this.db.prepare(
+      'SELECT deleted_at_ms, retired_at_ms FROM mem_facts WHERE fact_id = ?',
+    ).get(factId) as { deleted_at_ms: number | null; retired_at_ms: number | null } | undefined
+    if (row === undefined || row.deleted_at_ms !== null) {
+      throw new Error(`${op}：${factId} 不存在或已删除`)
+    }
+    if (requireNotRetired && row.retired_at_ms !== null) {
+      throw new Error(`${op}：${factId} 已退役`)
+    }
+  }
+
+  private appendFactLifecycleTx(
+    kind: 'fact.pinned' | 'fact.unpinned' | 'fact.pin-proposed',
+    actor: ActorKind,
+    payload: Record<string, unknown>,
+  ): void {
+    const now = Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.appendEvent({ kind, actor, recordedAtMs: now, payload })
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  /** 仅 owner 可永久钉住一条未删未退役的事实（L3 遗忘豁免）。 */
+  pinFact(input: { actor: ActorKind; factId: string; reason?: string }): void {
+    if (input.actor !== 'owner') throw new Error('FORBIDDEN: only owner can pin facts')
+    this.assertFactEligible(input.factId, true, 'pinFact')
+    const reason = input.reason?.trim()
+    this.appendFactLifecycleTx('fact.pinned', input.actor, {
+      fact_id: input.factId,
+      ...(reason !== undefined && reason !== '' ? { reason } : {}),
+    })
+  }
+
+  /** 仅 owner 可解除钉住（目标需存在且未删除）。 */
+  unpinFact(input: { actor: ActorKind; factId: string; reason?: string }): void {
+    if (input.actor !== 'owner') throw new Error('FORBIDDEN: only owner can unpin facts')
+    this.assertFactEligible(input.factId, false, 'unpinFact')
+    const reason = input.reason?.trim()
+    this.appendFactLifecycleTx('fact.unpinned', input.actor, {
+      fact_id: input.factId,
+      ...(reason !== undefined && reason !== '' ? { reason } : {}),
+    })
+  }
+
+  /** 允许 model/system/owner 提议钉住：仅标记 proposed_pin，绝不越权置 pinned=1。 */
+  proposePinFact(input: { actor: ActorKind; factId: string; reason: string }): void {
+    const reason = input.reason.trim()
+    if (reason === '') throw new Error('proposePinFact: reason must be non-empty')
+    this.assertFactEligible(input.factId, true, 'proposePinFact')
+    this.appendFactLifecycleTx('fact.pin-proposed', input.actor, {
+      fact_id: input.factId,
+      reason,
+    })
+  }
+
+  private queryPinViews(whereClause: string, limit?: number): PinnedFactView[] {
+    const cap = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 100
+    const rows = this.db.prepare(
+      `SELECT f.fact_id, f.subject, f.predicate, COALESCE(b.body, '') AS body,
+              f.slot, f.provenance, f.confirmation_basis, f.pinned, f.proposed_pin,
+              f.source_trust, f.recorded_at_ms
+         FROM mem_facts f
+         LEFT JOIN mem_bodies b ON b.body_ref = f.body_ref
+        WHERE f.scope = ? AND f.origin = 'live' AND f.deleted_at_ms IS NULL
+          AND f.retired_at_ms IS NULL AND ${whereClause}
+        ORDER BY f.recorded_at_ms DESC, f.fact_id ASC
+        LIMIT ?`,
+    ).all(SCOPE, cap) as Array<{
+      fact_id: string
+      subject: string
+      predicate: string
+      body: string
+      slot: string | null
+      provenance: Provenance
+      confirmation_basis: ConfirmationBasis
+      pinned: number
+      proposed_pin: number
+      source_trust: string
+      recorded_at_ms: number
+    }>
+    return rows.map((r) => ({
+      factId: r.fact_id,
+      subject: r.subject,
+      predicate: r.predicate,
+      object: r.body,
+      slot: r.slot,
+      provenance: r.provenance,
+      confirmationBasis: r.confirmation_basis,
+      pinned: r.pinned !== 0,
+      proposedPin: r.proposed_pin !== 0,
+      sourceTrust: coerceSourceTrust(r.source_trust),
+      recordedAtMs: r.recorded_at_ms,
+    }))
+  }
+
+  listPinnedFacts(opts: { limit?: number } = {}): PinnedFactView[] {
+    return this.queryPinViews('f.pinned = 1', opts.limit)
+  }
+
+  listProposedPins(opts: { limit?: number } = {}): PinnedFactView[] {
+    return this.queryPinViews('f.proposed_pin = 1 AND f.pinned = 0', opts.limit)
+  }
+
+  /** 只读查询某条 (subject, predicate, object) 当前是否已有未删未退役的事实。 */
+  findActiveFact(
+    subject: string,
+    predicate: string,
+    object: string,
+  ): { factId: string; pinned: boolean; proposedPin: boolean } | null {
+    const bodySha = sha256hex(object)
+    const identityKey = `${subject.trim().toLowerCase()}|${predicate.trim().toLowerCase()}|${bodySha}`
+    const row = this.db.prepare(
+      `SELECT fact_id, pinned, proposed_pin
+         FROM mem_facts
+        WHERE scope = ? AND identity_key = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
+        LIMIT 1`,
+    ).get(SCOPE, identityKey) as { fact_id: string; pinned: number; proposed_pin: number } | undefined
+    if (row === undefined) return null
+    return {
+      factId: row.fact_id,
+      pinned: row.pinned !== 0,
+      proposedPin: row.proposed_pin !== 0,
+    }
+  }
+
+  /** 只读查询主题目录（`mem_topics`），供 Tier 1 开场快照与诊断复用。 */
+  listTopics(opts: { limit?: number } = {}): Array<{
+    topic: string
+    entryCount: number
+    lastSeenMs: number | null
+    sourceKind: string
+  }> {
+    const cap = typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0
+      ? Math.floor(opts.limit)
+      : 20
+    const rows = this.db.prepare(
+      `SELECT topic, entry_count, last_seen_ms, source_kind
+         FROM mem_topics
+        WHERE scope = ?
+        ORDER BY entry_count DESC, COALESCE(last_seen_ms, 0) DESC, topic ASC
+        LIMIT ?`,
+    ).all(SCOPE, cap) as Array<{
+      topic: string
+      entry_count: number
+      last_seen_ms: number | null
+      source_kind: string
+    }>
+    return rows.map((r) => ({
+      topic: r.topic,
+      entryCount: r.entry_count,
+      lastSeenMs: r.last_seen_ms,
+      sourceKind: r.source_kind,
+    }))
+  }
+
   rebuildProjections(): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -2359,6 +2620,12 @@ export class MemoryStore {
           ...(input.chain === undefined ? {} : { chain: input.chain }),
           ...(input.chains === undefined ? {} : { chains: [...input.chains] }),
           ...(input.droppedChains === undefined ? {} : { dropped_chains: [...input.droppedChains] }),
+          ...(input.budgetTokens === undefined ? {} : { budget_tokens: input.budgetTokens }),
+          ...(input.tierTokens === undefined ? {} : { tier_tokens: { ...input.tierTokens } }),
+          ...(input.tier1Version === undefined ? {} : { tier1_version: input.tier1Version }),
+          ...(input.entries === undefined ? {} : { entries: input.entries.map((entry) => ({ ...entry })) }),
+          ...(input.cacheReadTokens === undefined ? {} : { cache_read_tokens: input.cacheReadTokens }),
+          ...(input.toolDomainSwitch === undefined ? {} : { tool_domain_switch: input.toolDomainSwitch }),
         },
       })
       this.db.exec('COMMIT')
@@ -2373,6 +2640,16 @@ export class MemoryStore {
    */
   injectionRecords(opts: { sessionId?: string; outcome?: 'injected' | 'skipped'; limit?: number } = {}): InjectionRecord[] {
     return queryInjectionRecords(this.db, opts)
+  }
+
+  /** 读取当前 `memory_events` 链尾 seq（P1-d 乐观并发基线）。 */
+  headSeq(): number {
+    return readMemoryHeadSeq(this.db)
+  }
+
+  /** 检测自 `baseSeq` 之后发生的事件是否与写回作用域冲突。 */
+  detectWritebackConflicts(baseSeq: number, scope: WritebackScope): WritebackConflict[] {
+    return detectWritebackConflicts(this.db, baseSeq, scope)
   }
 
   /** 链校验。投影是事件序列的纯函数，链断则投影不可信。 */

@@ -30,7 +30,7 @@
  */
 import { resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
-import type { Actor, Ledger, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
+import type { Actor, Ledger, ReproCapsule, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
 
 /** 只用到 register 这一个方法——不把整个 tools 服务拖进依赖。 */
 export interface ToolRegistry {
@@ -767,6 +767,19 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
         ...TASK_ID_PARAM,
         artifactPath: { type: 'string', description: '工作区内的文件路径（绝对或相对）' },
         producedBy: { type: 'string', description: '谁产出的，默认 model' },
+        repro: {
+          type: 'object',
+          description: '最小复现胶囊（可选）：记录复现命令、代码哈希、输入哈希、环境指纹、随机种子与误差容差。',
+          properties: {
+            command: { type: 'string' },
+            codeSha256: { type: 'string' },
+            inputSha256s: { type: 'object', additionalProperties: true },
+            envFingerprint: { type: 'string' },
+            seed: { oneOf: [{ type: 'string' }, { type: 'number' }] },
+            tolerance: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+          },
+          additionalProperties: false,
+        },
       },
       required: ['artifactPath'],
       additionalProperties: false,
@@ -780,6 +793,7 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
       const snap = ledger.addEvidence(c.model, refOf(taskIdOf(c)), {
         artifactPath: abs,
         producedBy,
+        ...(a.repro === undefined ? {} : { repro: a.repro as ReproCapsule }),
       })
       return { message: `证据已登记：${abs}`, task: summarize(snap) }
     },

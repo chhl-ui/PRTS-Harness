@@ -138,10 +138,12 @@ interface Rig {
   dataRoot: string
   ledger: Ledger
   memory: MemoryStore
+  skills: SkillStore
+  emotion: EmotionStore
   skillId: SkillId
 }
 
-/** 临时数据根 + 一条 active 技能 + 账本 + 记忆库。 */
+/** 临时数据根 + 一条 active 技能 + 账本 + 记忆库 + 情绪库。 */
 function rig(): Rig {
   const t = makeTmp('prts-mem-exp-')
   const dataRoot = join(t.dir, 'data')
@@ -156,14 +158,21 @@ function rig(): Rig {
     })
     const ev = skills.evaluate(OWNER, { id: skillId, revision: 1 }, { verdict: 'adopt', basis: '测试种子' })
     skills.adopt(OWNER, { id: skillId, revision: ev.revision })
-  } finally { skills.close() }
+  } catch (e) {
+    skills.close()
+    t.cleanup()
+    throw e
+  }
   const corePath = join(dataRoot, 'core.sqlite')
   initCoreDb(corePath)
   const memory = MemoryStore.open(join(dataRoot, 'memory.sqlite'))
-  return { t, dataRoot, ledger: Ledger.open(corePath), memory, skillId }
+  const emotion = EmotionStore.open(join(dataRoot, 'emotion.sqlite'))
+  return { t, dataRoot, ledger: Ledger.open(corePath), memory, skills, emotion, skillId }
 }
 
 function done(r: Rig): void {
+  r.skills.close()
+  r.emotion.close()
   r.ledger.close()
   r.t.cleanup(r.memory)
 }
@@ -180,6 +189,8 @@ async function chat(r: Rig, cmds: string[], memory?: MemoryStore): Promise<strin
     sessionId: 'sess-a',
     ledger: r.ledger,
     memory: memory === undefined ? r.memory : memory,
+    skills: r.skills,
+    emotion: r.emotion,
   })
   return printed.join('')
 }
@@ -198,12 +209,9 @@ function verifying(r: Rig, bind = false): TaskSnapshot {
 
 /** 注入层在真实运行时里做的事：offer 载荷带绑定任务 id。 */
 function offerFor(r: Rig, taskId: string): void {
-  const s = SkillStore.open(join(r.dataRoot, 'skills.sqlite'))
-  try {
-    const snap = s.get(r.skillId)
-    assert.ok(snap !== undefined)
-    s.recordOffered(MODEL, { id: r.skillId, revision: snap.revision }, { sessionId: 'sess-x', taskId })
-  } finally { s.close() }
+  const snap = r.skills.get(r.skillId)
+  assert.ok(snap !== undefined)
+  r.skills.recordOffered(MODEL, { id: r.skillId, revision: snap.revision }, { sessionId: 'sess-x', taskId })
 }
 
 interface FactRow {
@@ -386,6 +394,8 @@ test('MX-S4b 完全无 memory 句柄 → 裁决与情绪照常', async () => {
       lines: lines(`/accept ${v.id}`, '/exit'),
       out: (s) => printed.push(s),
       cwd: r.dataRoot, dataRoot: r.dataRoot, sessionId: 'sess-a', ledger: r.ledger,
+      skills: r.skills,
+      emotion: r.emotion,
       // memory 缺省
     })
     assert.match(printed.join(''), /已验收/)
@@ -403,22 +413,19 @@ test('MX-S5 三库重建：经验事实与归因数字不变，三链校验过',
     await chat(r, [`/accept ${v.id}`])
     const factsBefore = JSON.stringify(experienceFacts(r.dataRoot))
     const eventsBefore = JSON.stringify(factAssertedEvents(r.dataRoot))
-    const skills = SkillStore.open(join(r.dataRoot, 'skills.sqlite'))
-    try {
-      const attrBefore = attribute(skills.offers(), r.ledger.outcomeEvents()).get(r.skillId)
-      r.memory.rebuildProjections()
-      r.ledger.rebuildProjections()
-      skills.rebuildProjections()
-      assert.equal(JSON.stringify(experienceFacts(r.dataRoot)), factsBefore, '记忆重建后经验事实投影逐字不变')
-      assert.equal(JSON.stringify(factAssertedEvents(r.dataRoot)), eventsBefore, '载荷 taskId/seq 在链上不变')
-      const attrAfter = attribute(skills.offers(), r.ledger.outcomeEvents()).get(r.skillId)
-      assert.deepEqual(attrAfter, attrBefore, '账本/技能重建后归因数字不变')
-      assert.equal(attrAfter?.success, 1)
-      assert.equal(r.memory.verifyChain().ok, true, '记忆链校验过')
-      assert.equal(r.ledger.verifyChain().ok, true, '账本链校验过')
-      assert.equal(skills.verifyChain().ok, true, '技能链校验过')
-      // 重建后仍可召回
-      assert.equal(r.memory.search({ text: '核对归档' }).filter((h) => h.kind === 'fact').length, 1)
-    } finally { skills.close() }
+    const attrBefore = attribute(r.skills.offers(), r.ledger.outcomeEvents()).get(r.skillId)
+    r.memory.rebuildProjections()
+    r.ledger.rebuildProjections()
+    r.skills.rebuildProjections()
+    assert.equal(JSON.stringify(experienceFacts(r.dataRoot)), factsBefore, '记忆重建后经验事实投影逐字不变')
+    assert.equal(JSON.stringify(factAssertedEvents(r.dataRoot)), eventsBefore, '载荷 taskId/seq 在链上不变')
+    const attrAfter = attribute(r.skills.offers(), r.ledger.outcomeEvents()).get(r.skillId)
+    assert.deepEqual(attrAfter, attrBefore, '账本/技能重建后归因数字不变')
+    assert.equal(attrAfter?.success, 1)
+    assert.equal(r.memory.verifyChain().ok, true, '记忆链校验过')
+    assert.equal(r.ledger.verifyChain().ok, true, '账本链校验过')
+    assert.equal(r.skills.verifyChain().ok, true, '技能链校验过')
+    // 重建后仍可召回
+    assert.equal(r.memory.search({ text: '核对归档' }).filter((h) => h.kind === 'fact').length, 1)
   } finally { done(r) }
 })

@@ -68,16 +68,22 @@ function fakeCtx(state: FakeState): Context {
   } as unknown as Context
 }
 
-async function chat(dataRoot: string, cmds: string[], ledger: Ledger): Promise<string> {
+async function chat(
+  r: Rig,
+  cmds: string[],
+  emotion: EmotionStore | undefined = r.emotion,
+): Promise<string> {
   const printed: string[] = []
   await runChat({
     ctx: fakeCtx(makeAgent('sess-a')),
     lines: lines(...cmds, '/exit'),
     out: (s) => printed.push(s),
-    cwd: dataRoot,
-    dataRoot,
+    cwd: r.dataRoot,
+    dataRoot: r.dataRoot,
     sessionId: 'sess-a',
-    ledger,
+    ledger: r.ledger,
+    skills: r.skills,
+    ...(emotion === undefined ? {} : { emotion }),
   })
   return printed.join('')
 }
@@ -86,10 +92,12 @@ interface Rig {
   t: ReturnType<typeof makeTmp>
   dataRoot: string
   ledger: Ledger
+  skills: SkillStore
+  emotion: EmotionStore
   skillId: SkillId
 }
 
-/** 临时数据根 + 一条 active 技能 + 账本。 */
+/** 临时数据根 + 一条 active 技能 + 账本 + 情绪库。 */
 function rig(): Rig {
   const t = makeTmp('prts-outcome-emotion-')
   const dataRoot = join(t.dir, 'data')
@@ -104,13 +112,20 @@ function rig(): Rig {
     })
     const ev = skills.evaluate(OWNER, { id: skillId, revision: 1 }, { verdict: 'adopt', basis: '测试种子' })
     skills.adopt(OWNER, { id: skillId, revision: ev.revision })
-  } finally { skills.close() }
+  } catch (e) {
+    skills.close()
+    t.cleanup()
+    throw e
+  }
   const corePath = join(dataRoot, 'core.sqlite')
   initCoreDb(corePath)
-  return { t, dataRoot, ledger: Ledger.open(corePath), skillId }
+  const emotion = EmotionStore.open(join(dataRoot, 'emotion.sqlite'))
+  return { t, dataRoot, ledger: Ledger.open(corePath), skills, emotion, skillId }
 }
 
 function done(r: Rig): void {
+  r.skills.close()
+  r.emotion.close()
   r.ledger.close()
   r.t.cleanup()
 }
@@ -129,12 +144,9 @@ function verifying(r: Rig, bind = false): TaskSnapshot {
 
 /** 注入层在真实运行时里做的事：offer 载荷带绑定任务 id。 */
 function offerFor(r: Rig, taskId: string): void {
-  const s = SkillStore.open(join(r.dataRoot, 'skills.sqlite'))
-  try {
-    const snap = s.get(r.skillId)
-    assert.ok(snap !== undefined)
-    s.recordOffered(MODEL, { id: r.skillId, revision: snap.revision }, { sessionId: 'sess-x', taskId })
-  } finally { s.close() }
+  const snap = r.skills.get(r.skillId)
+  assert.ok(snap !== undefined)
+  r.skills.recordOffered(MODEL, { id: r.skillId, revision: snap.revision }, { sessionId: 'sess-x', taskId })
 }
 
 interface EmotionRow {
@@ -166,7 +178,7 @@ test('EM-S2a /accept 有在场技能 → skill-outcome 欣慰，reason 可追溯
   try {
     const v = verifying(r)
     offerFor(r, v.id)
-    const text = await chat(r.dataRoot, [`/accept ${v.id}`], r.ledger)
+    const text = await chat(r, [`/accept ${v.id}`])
     assert.match(text, /已验收/, `验收应成功，实际：${text}`)
     assert.equal(r.ledger.get(v.id).phase, 'done')
     const rows = emotionEvents(r.dataRoot)
@@ -178,11 +190,8 @@ test('EM-S2a /accept 有在场技能 → skill-outcome 欣慰，reason 可追溯
     assert.ok(p.reason.includes(v.id), `reason 应含任务 id：${p.reason}`)
     assert.ok(p.reason.includes(r.skillId.slice(0, 12)), `reason 应含技能短 id：${p.reason}`)
     assert.ok(p.reason.includes('在场技能'), `措辞不声称因果：${p.reason}`)
-    const store = EmotionStore.open(join(r.dataRoot, 'emotion.sqlite'))
-    try {
-      assert.equal(store.get()?.label, '欣慰')
-      assert.equal(store.verifyChain().ok, true)
-    } finally { store.close() }
+    assert.equal(r.emotion.get()?.label, '欣慰')
+    assert.equal(r.emotion.verifyChain().ok, true)
   } finally { done(r) }
 })
 
@@ -190,7 +199,7 @@ test('EM-S2b /accept 无技能 → 既有 owner-feedback 被认可，逐字不�
   const r = rig()
   try {
     const v = verifying(r)
-    await chat(r.dataRoot, [`/accept ${v.id}`], r.ledger)
+    await chat(r, [`/accept ${v.id}`])
     const rows = emotionEvents(r.dataRoot)
     assert.equal(rows.length, 1)
     assert.deepEqual(actorOf(rows[0]), { kind: 'system', component: 'owner-feedback' })
@@ -206,7 +215,7 @@ test('EM-S2c /reject 有在场技能 → skill-outcome 失落，reason 含驳回
   try {
     const v = verifying(r, true)
     offerFor(r, v.id)
-    const text = await chat(r.dataRoot, ['/reject 数字对不上'], r.ledger)
+    const text = await chat(r, ['/reject 数字对不上'])
     assert.match(text, /已驳回/, `驳回应成功，实际：${text}`)
     const rows = emotionEvents(r.dataRoot)
     assert.equal(rows.length, 1)
@@ -223,7 +232,7 @@ test('EM-S2d /reject 无技能 → 既有 owner-feedback 受挫', async () => {
   const r = rig()
   try {
     verifying(r, true)
-    await chat(r.dataRoot, ['/reject 数字对不上'], r.ledger)
+    await chat(r, ['/reject 数字对不上'])
     const rows = emotionEvents(r.dataRoot)
     assert.equal(rows.length, 1)
     assert.deepEqual(actorOf(rows[0]), { kind: 'system', component: 'owner-feedback' })
@@ -239,22 +248,29 @@ test('EM-S2e /cancel 不写情绪：博士决策不是技能效果', async () =>
     })
     const active = r.ledger.activate(OWNER, { id: created.id, revision: created.revision })
     offerFor(r, active.id)
-    const text = await chat(r.dataRoot, [`/cancel ${active.id}`], r.ledger)
+    const text = await chat(r, [`/cancel ${active.id}`])
     assert.match(text, /已取消/, `取消应成功，实际：${text}`)
     assert.equal(emotionEvents(r.dataRoot).length, 0, 'cancelled 不归因也不动情绪')
   } finally { done(r) }
 })
 
-test('EM-S3 情绪库打不开：/accept 仍 done，裁决不受情绪失败影响', async () => {
+test('EM-S3 情绪未注入或写入抛错：/accept 仍 done，裁决不受情绪失败影响', async () => {
   const r = rig()
   try {
-    const v = verifying(r)
-    offerFor(r, v.id)
-    // 用目录占住 emotion.sqlite 路径：open 必抛，且不是权限噪声。
-    mkdirSync(join(r.dataRoot, 'emotion.sqlite'))
-    const text = await chat(r.dataRoot, [`/accept ${v.id}`], r.ledger)
-    assert.match(text, /已验收/, `情绪失败不得拖垮裁决，实际：${text}`)
-    assert.equal(r.ledger.get(v.id).phase, 'done', '账本事实不变')
+    const v1 = verifying(r)
+    offerFor(r, v1.id)
+    // 1) 未注入 emotion 句柄
+    const t1 = await chat(r, [`/accept ${v1.id}`], undefined)
+    assert.match(t1, /已验收/, `情绪缺席不得拖垮裁决，实际：${t1}`)
+    assert.equal(r.ledger.get(v1.id).phase, 'done', '账本事实不变')
+
+    // 2) emotion.update 抛错
+    const v2 = verifying(r)
+    offerFor(r, v2.id)
+    const broken = { update(): never { throw new Error('emotion down') } } as unknown as EmotionStore
+    const t2 = await chat(r, [`/accept ${v2.id}`], broken)
+    assert.match(t2, /已验收/, `情绪抛错不得拖垮裁决，实际：${t2}`)
+    assert.equal(r.ledger.get(v2.id).phase, 'done', '账本事实不变')
   } finally { done(r) }
 })
 
@@ -263,20 +279,17 @@ test('EM-S2f 先拒后收：两条情绪各随命令，终态欣慰', async () =
   try {
     const v = verifying(r, true)
     offerFor(r, v.id)
-    await chat(r.dataRoot, ['/reject 数字对不上'], r.ledger)
+    await chat(r, ['/reject 数字对不上'])
     const mid = r.ledger.get(v.id)
     const v2 = r.ledger.claimDone(MODEL, { id: mid.id, revision: mid.revision })
-    await chat(r.dataRoot, [`/accept ${v2.id}`], r.ledger)
+    await chat(r, [`/accept ${v2.id}`])
     const rows = emotionEvents(r.dataRoot)
     assert.equal(rows.length, 2, '两个结局回合各写一条')
     assert.equal(payloadOf(rows[0]).label, '失落')
     assert.equal(payloadOf(rows[1]).label, '欣慰')
-    const store = EmotionStore.open(join(r.dataRoot, 'emotion.sqlite'))
-    try {
-      const state = store.get()
-      assert.equal(state?.label, '欣慰')
-      assert.equal(state?.revision, 2)
-    } finally { store.close() }
+    const state = r.emotion.get()
+    assert.equal(state?.label, '欣慰')
+    assert.equal(state?.revision, 2)
   } finally { done(r) }
 })
 
@@ -285,15 +298,12 @@ test('EM-S5 账本重建投影：情绪链逐字节不变，链校验过', async
   try {
     const v = verifying(r)
     offerFor(r, v.id)
-    await chat(r.dataRoot, [`/accept ${v.id}`], r.ledger)
+    await chat(r, [`/accept ${v.id}`])
     const before = JSON.stringify(emotionEvents(r.dataRoot))
     r.ledger.rebuildProjections()
     const after = JSON.stringify(emotionEvents(r.dataRoot))
     assert.equal(after, before, '钩子不在投影重放路径，重建不得重放情绪')
-    const store = EmotionStore.open(join(r.dataRoot, 'emotion.sqlite'))
-    try {
-      assert.equal(store.verifyChain().ok, true)
-      assert.equal(store.get()?.label, '欣慰')
-    } finally { store.close() }
+    assert.equal(r.emotion.verifyChain().ok, true)
+    assert.equal(r.emotion.get()?.label, '欣慰')
   } finally { done(r) }
 })

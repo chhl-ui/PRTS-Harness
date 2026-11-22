@@ -30,6 +30,7 @@ export type {
   EvidenceRecord,
   LedgerEventRow,
   LedgerExportDoc,
+  ReproCapsule,
   StepRecord,
   StepStatus,
   TaskId,

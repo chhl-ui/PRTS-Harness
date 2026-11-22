@@ -47,6 +47,7 @@ export function openSkillDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path)
   // 与 memory 同一取舍：WAL 让读不阻塞写，桌面单用户场景下利大于弊。
   db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec('PRAGMA foreign_keys = ON')
   db.exec(DDL)
   return db

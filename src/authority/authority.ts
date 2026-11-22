@@ -153,6 +153,11 @@ export class Authority {
     return new Authority(AuditLog.open(dbPath), config, opts?.now ?? (() => Date.now()))
   }
 
+  /** 复用已有 AuditLog 句柄构造 Authority（如与 Ledger 共享同一 core.sqlite 连接）。 */
+  static fromAudit(audit: AuditLog, config: AuthorityConfig, opts?: { now?: () => number }): Authority {
+    return new Authority(audit, config, opts?.now ?? (() => Date.now()))
+  }
+
   close(): void {
     this.audit.close()
   }
@@ -190,8 +195,13 @@ export class Authority {
     // 空会话没有任何 grant：全局授予（sessionId === null）也只对「某个真实会话」生效。
     // 「没有会话」不是「任何会话」——这一条与 once 的 covered 判据同源。
     if (sessionId === '') return []
+    const row = this.sessionRow(sessionId)
+    // 已释放会话身份已交回，不再享有任何 grant（含全局与原会话绑定）。
+    if (row !== undefined && row.releasedAtMs !== null) return []
+    // 活跃子会话屏蔽 sessionId === null 全局 grant（对齐 design-session-identity.md §3.3）。
+    const isSubagent = row?.kind === 'subagent'
     return this.validGrants()
-      .filter((g) => g.sessionId === null || g.sessionId === sessionId)
+      .filter((g) => (g.sessionId === null && !isSubagent) || g.sessionId === sessionId)
   }
 
   /** 该路径是否落在会话登记的 roots 内（roots 已 realpath 归一，这里再归一一侧对齐）。 */

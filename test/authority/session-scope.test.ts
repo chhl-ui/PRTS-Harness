@@ -199,3 +199,58 @@ test('G8 老库迁移：缺 session_id 列时补列且不重置数据（幂等�
     } finally { third.close() }
   } finally { t.cleanup() }
 })
+
+// ── 全局 grant 对子会话屏蔽（P0.5-b / C2）────────────────────────────────
+
+for (const f of GRANT_FAMILIES) {
+  test(`G9/${f.name} 全局 grant 对主会话有效，对活跃与已释放子会话均屏蔽`, () => {
+    withScopedAuth(({ a, outside, ws }) => {
+      const subRoot = join(ws, 'sub')
+      mkdirSync(subRoot, { recursive: true })
+      a.registerPrimarySession('main-1')
+      a.registerSessionRoots('sub-1', [subRoot], 'main-1')
+      a.issueGrant({ subject: 'model', capability: f.capability(outside) as never, expiresAt: null })
+
+      const capability = f.call(outside) as never
+      const mainDecision = a.decide({ sessionId: 'main-1', callId: 'c-main', tool: 't', capabilities: [capability] })
+      assert.equal(mainDecision.kind, 'allow', `${f.name}：主会话应命中全局 grant`)
+      assert.equal((mainDecision as { via?: string }).via, 'grant')
+
+      const activeChild = { sessionId: 'sub-1', callId: 'c-sub-active', tool: 't', capabilities: [capability] }
+      const activeDecision = a.decide(activeChild)
+      assert.equal(activeDecision.kind, 'ask', `${f.name}：活跃子会话不得继承全局 grant`)
+      assert.equal(typeof a.guard(activeChild), 'string', `${f.name}：守卫必须拒绝活跃子会话`)
+
+      a.releaseSession('sub-1')
+      const releasedChild = { sessionId: 'sub-1', callId: 'c-sub-released', tool: 't', capabilities: [capability] }
+      assert.notEqual(a.decide(releasedChild).kind, 'allow', `${f.name}：已释放子会话不得回退吃全局 grant`)
+      assert.equal(typeof a.guard(releasedChild), 'string', `${f.name}：守卫必须拒绝已释放子会话`)
+    })
+  })
+}
+
+test('G10 子会话自身绑定的 grant 仅在活跃时生效，释放后与全局 grant 一并失效', () => {
+  withScopedAuth(({ a, ws }) => {
+    const subRoot = join(ws, 'sub')
+    mkdirSync(subRoot, { recursive: true })
+    a.registerPrimarySession('main-1')
+    a.registerSessionRoots('sub-1', [subRoot], 'main-1')
+
+    // 显式绑定给 sub-1 的 grant + 一条全局 grant
+    a.issueGrant({ subject: 'model', capability: cap.execShell(), expiresAt: null, sessionId: 'sub-1' })
+    a.issueGrant({ subject: 'model', capability: cap.tool('memory_search'), expiresAt: null })
+
+    const ownDecision = a.decide({ sessionId: 'sub-1', callId: 'c-own', tool: 'pwsh', capabilities: [cap.execShell()] })
+    assert.equal(ownDecision.kind, 'allow', '活跃子会话自身绑定的 grant 应放行')
+    assert.equal((ownDecision as { via?: string }).via, 'grant')
+
+    const globalBlocked = { sessionId: 'sub-1', callId: 'c-global', tool: 'memory_search', capabilities: [cap.tool('memory_search')] }
+    assert.equal(a.decide(globalBlocked).kind, 'ask', '活跃子会话即使有自身 grant，也不得命中全局 grant')
+    assert.equal(typeof a.guard(globalBlocked), 'string')
+
+    a.releaseSession('sub-1')
+    const afterRelease = { sessionId: 'sub-1', callId: 'c-after-rel', tool: 'pwsh', capabilities: [cap.execShell()] }
+    assert.notEqual(a.decide(afterRelease).kind, 'allow', '已释放子会话连自身绑定的 grant 也不能再用')
+    assert.equal(typeof a.guard(afterRelease), 'string')
+  })
+})

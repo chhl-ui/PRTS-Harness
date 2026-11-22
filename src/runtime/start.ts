@@ -31,6 +31,7 @@ import { createSkillTools } from './skill-tools.ts'
 import { attachIntentTrigger } from './intent-trigger.ts'
 import { attachMemoryInjection } from './memory-inject.ts'
 import { attachAssembly } from './assembly.ts'
+import { buildTier1SnapshotFromMemory } from './tier1-snapshot.ts'
 import { attachSkillInjection } from './skill-inject.ts'
 import { attachEmotionInjection } from './emotion-inject.ts'
 import { attachSessionRecall } from './session-recall.ts'
@@ -57,6 +58,7 @@ import { applyClockToolPolicy, clockPromptGuidance, clockToolPolicy, createClock
 import { createAbsenceSignal } from './emotion-absence.ts'
 import { createMemoryRecallSignal, attachFailureMention } from './emotion-memory.ts'
 import { Authority } from '../authority/index.ts'
+import { AuditLog } from '../audit/index.ts'
 import { openProactiveStore, type ProactiveStore } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import { openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost, type CostStore } from '../cost/index.ts'
@@ -64,9 +66,9 @@ import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
-import { initCoreDb } from '../core/init.ts'
+import { openCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
-import { MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
+import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
 import type { TextGenerator } from '../memory/index.ts'
 import { SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
@@ -189,6 +191,10 @@ function unrunnablePlugins(configPath: string): string[] {
 export async function startRuntime(o: StartRuntimeOptions): Promise<{
   /** 记忆库句柄（打不开时为 undefined）。 */
   memory?: MemoryStore
+  /** 人格、技能、情绪库共享单句柄（打不开或链断时为 undefined）。 */
+  persona?: PersonaStore
+  skills?: SkillStore
+  emotion?: EmotionStore
   /** Authority/Ledger 共用的 core.sqlite 路径。 */
   dbPath: string
   ctx: Context
@@ -415,11 +421,11 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // K5 前半必须先于建表：断链的库会被基于断尾继续 append；缺表的库会被
   // CREATE TABLE IF NOT EXISTS 补成空表，verifyChain 随后得 events=0 的假阳性。
   assertStartupSafe(dbPath)
-  initCoreDb(dbPath)
+  // 同进程单写句柄（P0.5-c / C3）：core.sqlite 只维护一条写连接，由 Ledger 与 Authority/AuditLog 共用。
+  const coreDb = openCoreDb(dbPath)
   // W0：账本句柄。与守护进程用同一个 core.sqlite（supervisor.ts:62 `join(dataRoot,'core.sqlite')`，
   // :158 以 PRTS_DB 传下来），否则任务事实会落进 K1/K4/K5 都看不见的库。
-  // 上面已经 initCoreDb 幂等建过表，这里直接 open 即可。
-  const ledger = Ledger.open(dbPath)
+  const ledger = Ledger.fromDb(coreDb)
   // 进程被杀时留下的 `started` step 在这里收口。不调用的话它们永远悬着——
   // 「正在执行的步骤」与「进程已死的步骤」在账本里无法区分。
   // 2026-11-09 真实中断实测：杀掉在 `Start-Sleep 45` 里的进程，重启后 step 仍是 started。
@@ -546,7 +552,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   const netAllowHosts = (process.env.PRTS_NET_ALLOW ?? '')
     .split(',').map((h) => h.trim()).filter((h) => h !== '')
 
-  const authority = Authority.open(dbPath, {
+  const authority = Authority.fromAudit(AuditLog.fromDb(coreDb), {
     workspaceRoots: [o.workspace],
     protectedRoots: [o.dataRoot],
     spillRoots: [spillRoot],
@@ -577,6 +583,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
   }).events
   const costPrice = priceFromEnv()
+  const lastCacheReadBySession = new Map<string, number>()
   // K1 自动记账 + 工具循环检测 + 沙箱拒绝审计补写 + D5 回合边界计费（实现见 src/runtime/ledger-wiring.ts）。
   const ledgerHooks = attachLedgerHooks({
     ctx: ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
@@ -586,6 +593,9 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     authority,
     cost,
     costPrice,
+    onUsage: (u) => {
+      if (u.cacheReadTokens !== undefined) lastCacheReadBySession.set(u.sessionId, u.cacheReadTokens)
+    },
   })
 
   // V1-06 的前置接线：把用户消息落成情景记忆。
@@ -816,19 +826,52 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // 真正的切换由 runChat 主循环在下一轮开头执行（它够得着 applySwitch）。
   const sessionTools = createSessionTools(tools, memory === undefined ? {} : { store: memory })
 
-  // Wave 1 装配器：必须**最先注册**——Cordis 的 waterfall 是「先注册 = 最外层」，
+  // Wave 1 / P1-b 装配器：必须**最先注册**——Cordis 的 waterfall 是「先注册 = 最外层」，
   // 只有最外层的 next() 才在其余七条注入链全部追加完之后返回（见 assembly.ts 头注释）。
-  // 预算延迟求值：真正的 injectBudgetTokens 在下方才算出。
+  // 全局预算：计入 Tier 0–2 实际占用后再裁剪 Tier 3；Tier 1 会话开场冻结。
   //
-  // `intentTrigger` 此刻还没建（它要 `memory` 且注册点在下游）：用 holder 延后绑定。
-  // 装配器只在 pre-step 运行期回调，那时 holder 早已赋值——顺序是安全的。
+  // `intentTrigger` 与全部工具名数量在此刻还没完全收集完（`skillTools`/`subtaskTool`/
+  // `intentTools` 注册在下游）：用局部绑定延迟到 pre-step 运行期读取——顺序是安全的。
+  const contextWindowRaw = Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000')
+  const resolvedContextWindow = Number.isFinite(contextWindowRaw) && contextWindowRaw > 0 ? contextWindowRaw : undefined
+  const configuredInjectMax = process.env.PRTS_MEMORY_INJECT_BUDGET === undefined
+    ? undefined
+    : Number(process.env.PRTS_MEMORY_INJECT_BUDGET)
+  const injectBudgetTokens = resolveTokenBudget({
+    contextWindow: resolvedContextWindow,
+    ...(configuredInjectMax === undefined ? {} : { configMaxTokens: configuredInjectMax }),
+  })
+  let registeredToolCount = 0
   let intentTrigger: ReturnType<typeof attachIntentTrigger> | undefined
   const assembly = attachAssembly(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
     },
     {
-      budget: () => ({ maxTokens: injectBudgetTokens }),
+      budget: (stepCtx) => ({
+        maxTokens: resolveTokenBudget({
+          contextWindow: resolvedContextWindow,
+          ...(configuredInjectMax === undefined ? {} : { configMaxTokens: configuredInjectMax }),
+          usedTokens: stepCtx.usedTokens,
+        }),
+      }),
+      estimateTier0Tokens: () => {
+        const personaChars = (() => {
+          try { return persona?.renderPrefix()?.length ?? 0 } catch { return 0 }
+        })()
+        const listedTools = (() => {
+          try {
+            const listFn = (tools as { list?: () => unknown[] }).list
+            const items = typeof listFn === 'function' ? listFn.call(tools) : undefined
+            return Array.isArray(items) && items.length > 0 ? items.length : registeredToolCount
+          } catch {
+            return registeredToolCount
+          }
+        })()
+        return Math.ceil((personaChars + backendLine.length) / 2) + listedTools * 120
+      },
+      ...(memory === undefined ? {} : { buildTier1: () => buildTier1SnapshotFromMemory(memory) }),
+      lastCacheReadTokens: (sid) => lastCacheReadBySession.get(sid),
       ...(memory === undefined
         ? {}
         : { record: (input: Parameters<MemoryStore['recordInjection']>[0]) => { memory.recordInjection(input) } }),
@@ -902,19 +945,15 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // V1-14 前瞻记忆的模型侧工具：只注册 create / list。取消是所有者动作，
   // 与记忆的 forget/correct 同一纪律（模型面零破坏性工具）。
   const intentTools = memory === undefined ? undefined : createIntentTools(tools, { store: memory })
-
-  // ③ 装配预算（`docs/context-assembly-status.md:17`）：窗口取 `DSH_CONTEXT_WINDOW`，
-  // 与 `config/prts.yml` 的 `defaultContextWindow` 同一个来源；未设时按 1000000。
-  // 大窗口下预算很大、实际不裁（现状 5 条记忆 ~1K token）；换成本地小模型时
-  // 设 `DSH_CONTEXT_WINDOW=8192`，窗口装不下输出预留+安全余量时预算自然为 0，注入让路。
-  // `PRTS_MEMORY_INJECT_BUDGET` 可显式封顶（token），0 = 关掉注入。
-  const contextWindowRaw = Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000')
-  const injectBudgetTokens = resolveTokenBudget({
-    contextWindow: Number.isFinite(contextWindowRaw) && contextWindowRaw > 0 ? contextWindowRaw : undefined,
-    ...(process.env.PRTS_MEMORY_INJECT_BUDGET === undefined
-      ? {}
-      : { configMaxTokens: Number(process.env.PRTS_MEMORY_INJECT_BUDGET) }),
-  })
+  registeredToolCount = [
+    ...taskTools.names,
+    ...(memoryTools?.names ?? []),
+    ...(intentTools?.names ?? []),
+    ...sessionTools.names,
+    ...(webTools?.names ?? []),
+    ...(skillTools?.names ?? []),
+    ...subtaskTool.names,
+  ].length
 
   // M→E「顾虑」（DESIGN-07）：提到收尾连败 ≥2 的项目 → 前瞻性沉重。
   // 注册在 memory-inject **之前**（外层）：waterfall 的 next() 后副作用逆注册序
@@ -1009,6 +1048,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     + '（与 dsh-compaction-basic 同源：压力预算 = 窗口 − 输出预留 − 余量）')
   /** 每会话最近一次决策（`action/reason`）：skip 只在变化时打，避免每轮刷屏又不静默。 */
   const lastCompactionDecision = new Map<string, string>()
+  /** 滑出前关键约束预抽取去重键：sessionId → 上次抽取时已覆盖的 turns.length。 */
+  const extractedConstraintTurnCounts = new Map<string, number>()
   let budgetWarned = false
   const compactionPolicy = attachCompactionPolicy(
     ctx as unknown as {
@@ -1047,9 +1088,28 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         } catch { return undefined }
       },
       record: (row) => {
-        // 决策为 `compact` = 该会话上下文已过阈值 → 打开它的记忆回填通道（按会话）。
+        // 决策为 `compact` = 该会话上下文已过阈值 → 打开它的记忆回填通道（按会话），
+        // 并即时抽取将被滑出/折叠的用户关键约束（幂等，后续 compaction/summary 再触发也不重复写）。
         // 只增不减：压缩过的会话不会因为后续测量变小就又能看见早期内容。
-        if (row.action === 'compact') compactedSessions.add(row.sessionId)
+        if (row.action === 'compact') {
+          compactedSessions.add(row.sessionId)
+          if (memory !== undefined && row.sessionId !== '') {
+            try {
+              const turns = memory.turnsForSession(row.sessionId, { limit: 200 })
+              const prevCount = extractedConstraintTurnCounts.get(row.sessionId) ?? 0
+              if (turns.length > prevCount) {
+                extractSlideOutConstraints(memory, turns, { sessionId: row.sessionId })
+                extractedConstraintTurnCounts.set(row.sessionId, turns.length)
+              }
+            } catch (error) {
+              console.error(
+                `[prts] pre-compaction constraint extraction failed: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              )
+            }
+          }
+        }
         // 预算告警：第一次拿到窗口时打一次（窗口按会话取，可能各会话不同模型）。
         if (!budgetWarned && row.contextWindow !== undefined) {
           budgetWarned = true
@@ -1436,6 +1496,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     approvalBridge,
     /** 记忆库句柄（打不开时为 undefined；chat 的所有者记忆命令据此报不可用）。 */
     memory,
+    /** 人格、技能、情绪库共享单句柄（P0.5-c：owner 命令复用，不再自开短连接）。 */
+    persona,
+    skills,
+    emotion,
     /** Authority/Ledger 共用的 core.sqlite 路径——chat 的 forgetFlow 用它在同库记 K4 删除。 */
     dbPath,
     /**
@@ -1470,6 +1534,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     dispose: async () => {
       authorityWiring.dispose()
       ledgerHooks.dispose()
+      lastCacheReadBySession.clear()
       offMemoryTurn?.()
       offMemoryAssistantStream?.()
       offMemoryTurnStop?.()
@@ -1509,11 +1574,12 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
       cost?.close()
       spillWiring.dispose()
       taskTools.dispose()
-      // Ledger 与 Authority 各自持有 sqlite 连接，都不由 ctx 生命周期管理；
+      // Ledger 与 Authority 各自持有 sqlite 包装，实际共用同一 coreDb（fromDb 不拥有连接）。
       // 不关会在 Windows 上锁住文件，临时目录清理报 EPERM。
       ledger.close()
       // Authority 自带 AuditLog 连接（authority.ts:44 close → audit.close）。
       authority.close()
+      coreDb.close()
       detachErrorReporter()
       detachTurnStop?.()
       await ctx.fiber.dispose()

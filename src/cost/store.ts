@@ -43,6 +43,7 @@ export function openCostStore(path: string): CostStore {
   }
   const db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA)
   let closed = false
 

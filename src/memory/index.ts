@@ -33,16 +33,22 @@ export type {
   ActorKind,
   AssertFactInput,
   ConfirmationBasis,
+  ContextManifestEntry,
+  ContextManifestTierTokens,
   FactMeta,
+  InjectionRecord,
   MemoryEventKind,
   MemoryEventRow,
   MemoryHit,
   MemoryQuery,
   Origin,
+  PinnedFactView,
   Provenance,
   RecallPath,
   RecentTurn,
+  RecordInjectionInput,
   RetentionClass,
+  SourceTrust,
   TurnEntityMention,
   CreateIntentInput,
   IntentRow,
@@ -51,9 +57,26 @@ export type {
   ForgetPlan,
   ForgetResult,
 } from './types.ts'
+export { isValidSourceTrust, coerceSourceTrust, minSourceTrust } from './trust.ts'
 export { findForOwner, forgetFlow, correctFlow } from './forget-flow.ts'
 export type { OwnerHit, ForgetFlowResult } from './forget-flow.ts'
 export { looksLikeCorrection } from './correction.ts'
+export {
+  readMemoryHeadSeq,
+  detectWritebackConflicts,
+  hasProtectedSlotOwner,
+  commitWithBaseSeq,
+  type WritebackScope,
+  type WritebackConflictKind,
+  type WritebackConflict,
+} from './optimistic-writeback.ts'
+export {
+  parseConstraintsFromText,
+  extractSlideOutConstraints,
+  type SlideOutTurnInput,
+  type ParsedConstraint,
+  type ExtractedConstraint,
+} from './slideout-constraints.ts'
 export {
   organizeReading, renderReading,
   type ReadingDeps, type ReadingCard, type ReadingRender,

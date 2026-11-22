@@ -191,11 +191,18 @@ export function applyEvent(db: DatabaseSync, e: LedgerEventRow): void {
     }
 
     case 'evidence.added': {
-      const p = e.payload as { artifactPath: string; sha256: string; producedBy: string }
+      const p = e.payload as { artifactPath: string; sha256: string; producedBy: string; repro?: unknown }
       db.prepare(
-        `INSERT INTO evidence (task_id, artifact_path, sha256, produced_by, recorded_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      ).run(e.task_id, p.artifactPath, p.sha256, p.producedBy, e.ts)
+        `INSERT INTO evidence (task_id, artifact_path, sha256, produced_by, recorded_at, repro_json)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        e.task_id,
+        p.artifactPath,
+        p.sha256,
+        p.producedBy,
+        e.ts,
+        p.repro === undefined ? null : JSON.stringify(p.repro),
+      )
       break
     }
 

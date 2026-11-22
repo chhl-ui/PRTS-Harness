@@ -17,14 +17,19 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { AuditLog } from '../audit/index.ts'
+import { EmotionStore } from '../emotion/index.ts'
+import { Ledger } from '../ledger/index.ts'
 import { MemoryStore } from '../memory/index.ts'
+import { PersonaStore } from '../persona/index.ts'
+import { SkillStore } from '../skills/index.ts'
 
 /** 归档格式版本。将来改结构时靠它拒绝旧归档，而不是让它在半懂不懂的状态下导进来。 */
 const ARCHIVE_FORMAT = 1
 
 /** 需要核对条数的表。缺表时不报错（不同版本装的库表不完全一样），记为 -1。 */
 const MEMORY_TABLES = ['mem_turns', 'mem_facts', 'mem_intents', 'mem_profiles', 'mem_summaries', 'mem_vectors']
-const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks']
+const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks', 'evidence']
 /**
  * 人格库的表。为什么必须进归档：运行时的人格前缀取的是
  * `PersonaStore.renderPrefix()`（`src/runtime/start.ts` 用它覆盖 DSH 的
@@ -33,6 +38,8 @@ const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks']
  * 而归档自己的核对完全看不出来（它只核对它搬了的东西）。
  */
 const PERSONA_TABLES = ['persona_presets', 'persona_events', 'persona_active']
+const SKILLS_TABLES = ['skill_events', 'skills']
+const EMOTION_TABLES = ['emotion_events', 'emotion_state']
 
 /**
  * 人格设定的快照。
@@ -51,12 +58,23 @@ export interface PersonaSnapshot {
   sourcePath: string
 }
 
+export interface ChainStatus {
+  ok: boolean
+  brokenAtSeq?: number
+}
+
 export interface ArchiveManifest {
   format: number
   exportedAtMs: number
   counts: Record<string, number>
   sha256: Record<string, string>
-  chain: { memory: { ok: boolean; brokenAtSeq?: number }; core: { ok: boolean } }
+  chain: {
+    memory: ChainStatus
+    core: ChainStatus
+    persona?: ChainStatus
+    skills?: ChainStatus
+    emotion?: ChainStatus
+  }
   persona: PersonaSnapshot | null
 }
 
@@ -79,6 +97,7 @@ const countIn = (dbPath: string, table: string): number => {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 5000')
     return (db.prepare(`SELECT COUNT(*) c FROM ${table}`).get() as { c: number }).c
   } catch {
     return -1
@@ -94,12 +113,87 @@ const countIn = (dbPath: string, table: string): number => {
 const vacuumInto = (srcPath: string, destPath: string): void => {
   const db = new DatabaseSync(srcPath)
   try {
+    db.exec('PRAGMA busy_timeout = 5000')
     // 路径里的单引号要翻倍转义，否则 Windows 用户名带引号时会语法错误。
     db.exec(`VACUUM INTO '${destPath.replace(/'/g, "''")}'`)
   } finally { db.close() }
 }
 
 const isDirEmpty = (p: string): boolean => !existsSync(p) || readdirSync(p).length === 0
+
+function verifyCoreChain(dbPath: string): ChainStatus {
+  if (countIn(dbPath, 'ledger_events') >= 0) {
+    const ledger = Ledger.open(dbPath, { readOnly: true })
+    try {
+      const v = ledger.verifyChain()
+      if (!v.ok) return { ok: false, brokenAtSeq: v.brokenAtSeq }
+    } finally { ledger.close() }
+  }
+  if (countIn(dbPath, 'audit_events') >= 0) {
+    const audit = AuditLog.open(dbPath, { readOnly: true })
+    try {
+      const v = audit.verifyChain()
+      if (!v.ok) return { ok: false, brokenAtSeq: v.brokenAtSeq }
+    } finally { audit.close() }
+  }
+  return { ok: true }
+}
+
+function verifySingleChain(
+  dbPath: string,
+  openStore: (p: string) => { verifyChain(): { ok: boolean; brokenAtSeq?: number }; close(): void },
+): ChainStatus {
+  const store = openStore(dbPath)
+  try {
+    const v = store.verifyChain()
+    return v.ok ? { ok: true } : { ok: false, brokenAtSeq: v.brokenAtSeq }
+  } finally { store.close() }
+}
+
+function exportChainedStore(
+  srcPath: string,
+  destPath: string,
+  key: string,
+  tables: readonly string[],
+  openStore: (p: string) => { verifyChain(): { ok: boolean; brokenAtSeq?: number }; close(): void },
+  counts: Record<string, number>,
+  sha256: Record<string, string>,
+): ChainStatus {
+  vacuumInto(srcPath, destPath)
+  for (const t of tables) counts[t] = countIn(destPath, t)
+  // 链状态必须一起入档：导出时链就断了的话，导进去的是一份「投影可信、历史不可信」的数据。
+  const chain = verifySingleChain(destPath, openStore)
+  // 哈希必须取**最终**状态：上面的 open 是可写连接，SQLite 会在这时把 WAL
+  // checkpoint 回主库，早算一步就会得到一个和落地文件对不上的哈希
+  // （症状是导出自检通过、导入时 sha 校验失败）。
+  sha256[key] = sha256File(destPath)
+  return chain
+}
+
+function verifyImportedStore(
+  destPath: string,
+  tables: readonly string[],
+  expectedCounts: Record<string, number>,
+  outCounts: Record<string, number>,
+  verify: (p: string) => ChainStatus,
+  brokenPrefix: string,
+): void {
+  if (!existsSync(destPath)) return
+  for (const t of tables) {
+    const got = countIn(destPath, t)
+    outCounts[t] = got
+    const want = expectedCounts[t]
+    // `-1` = 导出时源库里没有这张表（旧版本装的库）。这种情况跳过核对：
+    // 新库会把表建出来、计数为 0，与 -1 比会把一次正常迁移判成失败。
+    if (want !== undefined && want >= 0 && want !== got) {
+      throw new Error(`导入后核对失败：${t} 期望 ${want} 条，实际 ${got} 条`)
+    }
+  }
+  const v = verify(destPath)
+  if (!v.ok) {
+    throw new Error(`${brokenPrefix}第 ${String(v.brokenAtSeq)} 条断裂`)
+  }
+}
 
 export function exportArchive(input: {
   dataRoot: string
@@ -123,37 +217,49 @@ export function exportArchive(input: {
 
   const counts: Record<string, number> = {}
   const sha256: Record<string, string> = {}
-  let memoryChain: { ok: boolean; brokenAtSeq?: number } = { ok: true }
+  let memoryChain: ChainStatus = { ok: true }
+  let coreChain: ChainStatus = { ok: true }
+  let personaChain: ChainStatus | undefined
+  let skillsChain: ChainStatus | undefined
+  let emotionChain: ChainStatus | undefined
 
   if (existsSync(memorySrc)) {
-    const dest = join(input.outDir, 'memory.sqlite')
-    vacuumInto(memorySrc, dest)
-    for (const t of MEMORY_TABLES) counts[t] = countIn(dest, t)
-    // 链状态必须一起入档：导出时链就断了的话，导进去的是一份「投影可信、历史不可信」的数据。
-    const store = MemoryStore.open(dest)
-    try {
-      const v = store.verifyChain()
-      memoryChain = v.ok ? { ok: true } : { ok: false, brokenAtSeq: v.brokenAtSeq }
-    } finally { store.close() }
-    // 哈希必须取**最终**状态：上面的 open 是可写连接，SQLite 会在这时把 WAL
-    // checkpoint 回主库，早算一步就会得到一个和落地文件对不上的哈希
-    // （症状是导出自检通过、导入时 sha 校验失败）。
-    sha256['memory.sqlite'] = sha256File(dest)
+    memoryChain = exportChainedStore(
+      memorySrc, join(input.outDir, 'memory.sqlite'), 'memory.sqlite',
+      MEMORY_TABLES, (p) => MemoryStore.open(p), counts, sha256,
+    )
   }
 
   if (existsSync(coreSrc)) {
     const dest = join(input.outDir, 'core.sqlite')
     vacuumInto(coreSrc, dest)
+    coreChain = verifyCoreChain(dest)
     sha256['core.sqlite'] = sha256File(dest)
     for (const t of CORE_TABLES) counts[t] = countIn(dest, t)
   }
 
   const personaDbSrc = join(input.dataRoot, 'persona.sqlite')
   if (existsSync(personaDbSrc)) {
-    const dest = join(input.outDir, 'persona.sqlite')
-    vacuumInto(personaDbSrc, dest)
-    sha256['persona.sqlite'] = sha256File(dest)
-    for (const t of PERSONA_TABLES) counts[t] = countIn(dest, t)
+    personaChain = exportChainedStore(
+      personaDbSrc, join(input.outDir, 'persona.sqlite'), 'persona.sqlite',
+      PERSONA_TABLES, (p) => PersonaStore.open(p), counts, sha256,
+    )
+  }
+
+  const skillsDbSrc = join(input.dataRoot, 'skills.sqlite')
+  if (existsSync(skillsDbSrc)) {
+    skillsChain = exportChainedStore(
+      skillsDbSrc, join(input.outDir, 'skills.sqlite'), 'skills.sqlite',
+      SKILLS_TABLES, (p) => SkillStore.open(p), counts, sha256,
+    )
+  }
+
+  const emotionDbSrc = join(input.dataRoot, 'emotion.sqlite')
+  if (existsSync(emotionDbSrc)) {
+    emotionChain = exportChainedStore(
+      emotionDbSrc, join(input.outDir, 'emotion.sqlite'), 'emotion.sqlite',
+      EMOTION_TABLES, (p) => EmotionStore.open(p), counts, sha256,
+    )
   }
 
   // 人格快照：整份 profile 文件复制进归档。人设嵌在其中的 agent-preset.persona 里，
@@ -177,7 +283,13 @@ export function exportArchive(input: {
     exportedAtMs: Date.now(),
     counts,
     sha256,
-    chain: { memory: memoryChain, core: { ok: true } },
+    chain: {
+      memory: memoryChain,
+      core: coreChain,
+      ...(personaChain === undefined ? {} : { persona: personaChain }),
+      ...(skillsChain === undefined ? {} : { skills: skillsChain }),
+      ...(emotionChain === undefined ? {} : { emotion: emotionChain }),
+    },
     persona,
   }
   writeFileSync(join(input.outDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
@@ -225,50 +337,26 @@ export function importArchive(input: {
 
   // 导入后逐项核对：条数对不上就是失败，不返回「大概成功」。
   const counts: Record<string, number> = {}
-  const memoryDest = join(input.dataRoot, 'memory.sqlite')
-  if (existsSync(memoryDest)) {
-    for (const t of MEMORY_TABLES) {
-      const got = countIn(memoryDest, t)
-      counts[t] = got
-      const want = manifest.counts[t]
-      // `-1` = 导出时源库里没有这张表（旧版本装的库）。这种情况跳过核对：
-      // 新库会把表建出来、计数为 0，与 -1 比会把一次正常迁移判成失败。
-      if (want !== undefined && want >= 0 && want !== got) {
-        throw new Error(`导入后核对失败：${t} 期望 ${want} 条，实际 ${got} 条`)
-      }
-    }
-    const store = MemoryStore.open(memoryDest)
-    try {
-      const v = store.verifyChain()
-      if (!v.ok) throw new Error(`导入后核对失败：事件链在第 ${String(v.brokenAtSeq)} 条断裂`)
-    } finally { store.close() }
-  }
-  const coreDest = join(input.dataRoot, 'core.sqlite')
-  if (existsSync(coreDest)) {
-    for (const t of CORE_TABLES) {
-      const got = countIn(coreDest, t)
-      counts[t] = got
-      const want = manifest.counts[t]
-      // `-1` = 导出时源库里没有这张表（旧版本装的库）。这种情况跳过核对：
-      // 新库会把表建出来、计数为 0，与 -1 比会把一次正常迁移判成失败。
-      if (want !== undefined && want >= 0 && want !== got) {
-        throw new Error(`导入后核对失败：${t} 期望 ${want} 条，实际 ${got} 条`)
-      }
-    }
-  }
-  // 人格库：与 memory/core 同一口径——条数逐项核对。文件本身已由
-  // `manifest.sha256` 的循环复制落地（导出时已把 persona.sqlite 写进 sha256）。
-  const personaDbDest = join(input.dataRoot, 'persona.sqlite')
-  if (existsSync(personaDbDest)) {
-    for (const t of PERSONA_TABLES) {
-      const got = countIn(personaDbDest, t)
-      counts[t] = got
-      const want = manifest.counts[t]
-      if (want !== undefined && want >= 0 && want !== got) {
-        throw new Error(`导入后核对失败：${t} 期望 ${want} 条，实际 ${got} 条`)
-      }
-    }
-  }
+  verifyImportedStore(
+    join(input.dataRoot, 'memory.sqlite'), MEMORY_TABLES, manifest.counts, counts,
+    (p) => verifySingleChain(p, (x) => MemoryStore.open(x)), '导入后核对失败：事件链在',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'core.sqlite'), CORE_TABLES, manifest.counts, counts,
+    verifyCoreChain, '导入后核对失败：core.sqlite 事件链在',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'persona.sqlite'), PERSONA_TABLES, manifest.counts, counts,
+    (p) => verifySingleChain(p, (x) => PersonaStore.open(x)), '导入后核对失败：persona.sqlite 事件链在',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'skills.sqlite'), SKILLS_TABLES, manifest.counts, counts,
+    (p) => verifySingleChain(p, (x) => SkillStore.open(x)), '导入后核对失败：skills.sqlite 事件链在',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'emotion.sqlite'), EMOTION_TABLES, manifest.counts, counts,
+    (p) => verifySingleChain(p, (x) => EmotionStore.open(x)), '导入后核对失败：emotion.sqlite 事件链在',
+  )
 
   // 人格：全新安装（目标不存在）才写；已存在且内容不同则拒绝，除非显式 forcePersona。
   // 这里刻意不做「合并」——YAML 合并的语义复杂，改错了人设会静默变形。

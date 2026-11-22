@@ -27,6 +27,14 @@ export interface LedgerHooksDeps {
   authority: Pick<Authority, 'auditLog'>
   cost?: CostStore
   costPrice: PriceTable
+  /** 用量旁路观测（P1-b：同步 cacheReadTokens 给 Context Manifest），抛错自吞。 */
+  onUsage?: (info: {
+    sessionId: string
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+  }) => void
 }
 
 export interface LedgerHooks {
@@ -164,6 +172,9 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
       cost?.record({ kind: 'model', ...usage, usd })
       const sessionId = sessionOf(payload)
       if (sessionId !== undefined) {
+        try {
+          deps.onUsage?.({ sessionId, ...usage })
+        } catch { /* 用量旁路观测失败不阻断流 */ }
         const acc = turnUsage.get(sessionId) ?? { usd: 0, startedAtMs: Date.now() }
         acc.usd += usd
         turnUsage.set(sessionId, acc)

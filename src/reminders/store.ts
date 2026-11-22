@@ -100,6 +100,7 @@ export function openReminderStore(path: string): ReminderStore {
   // `:memory:` 与普通文件一视同仁——WAL 对内存库是空操作，不额外分支。
   const db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA)
   migrateSessionColumn(db)
   let closed = false

@@ -79,16 +79,20 @@ test('P1 无参 /persona：显示当前预设与用法', async () => {
   const t = makeTmp('prts-persona-1-')
   try {
     const dataRoot = join(t.dir, 'data')
-    seed(dataRoot)
+    const dbPath = seed(dataRoot)
+    const persona = PersonaStore.open(dbPath)
     const printed: string[] = []
-    await runChat({
-      ctx: fakeCtx(makeAgent('sess-a')),
-      lines: lines('/persona', '/exit'),
-      out: (s) => printed.push(s),
-      cwd: t.dir,
-      dataRoot,
-      sessionId: 'sess-a',
-    })
+    try {
+      await runChat({
+        ctx: fakeCtx(makeAgent('sess-a')),
+        lines: lines('/persona', '/exit'),
+        out: (s) => printed.push(s),
+        cwd: t.dir,
+        dataRoot,
+        sessionId: 'sess-a',
+        persona,
+      })
+    } finally { persona.close() }
     const text = printed.join('')
     assert.match(text, /priestess/, `应显示当前预设，实际：${text}`)
     assert.match(text, /\/persona/, `应给出用法，实际：${text}`)
@@ -100,15 +104,19 @@ test('P2 /persona prts：切到已有预设，并明确提示重启才生效', a
   try {
     const dataRoot = join(t.dir, 'data')
     const dbPath = seed(dataRoot)
+    const persona = PersonaStore.open(dbPath)
     const printed: string[] = []
-    await runChat({
-      ctx: fakeCtx(makeAgent('sess-a')),
-      lines: lines('/persona prts', '/exit'),
-      out: (s) => printed.push(s),
-      cwd: t.dir,
-      dataRoot,
-      sessionId: 'sess-a',
-    })
+    try {
+      await runChat({
+        ctx: fakeCtx(makeAgent('sess-a')),
+        lines: lines('/persona prts', '/exit'),
+        out: (s) => printed.push(s),
+        cwd: t.dir,
+        dataRoot,
+        sessionId: 'sess-a',
+        persona,
+      })
+    } finally { persona.close() }
     assert.equal(active(dbPath), 'prts', '库里的 active 应已切换')
     const text = printed.join('')
     assert.match(text, /已切到|prts/, `应有切换确认，实际：${text}`)
@@ -121,16 +129,36 @@ test('P3 /persona 未知预设：报错且 active 不变', async () => {
   try {
     const dataRoot = join(t.dir, 'data')
     const dbPath = seed(dataRoot)
+    const persona = PersonaStore.open(dbPath)
+    const printed: string[] = []
+    try {
+      await runChat({
+        ctx: fakeCtx(makeAgent('sess-a')),
+        lines: lines('/persona nobody', '/exit'),
+        out: (s) => printed.push(s),
+        cwd: t.dir,
+        dataRoot,
+        sessionId: 'sess-a',
+        persona,
+      })
+    } finally { persona.close() }
+    assert.equal(active(dbPath), 'priestess', '未知预设不得改动 active')
+    assert.match(printed.join(''), /nobody|不存在|NOT_FOUND/, '应报出未知预设')
+  } finally { t.cleanup() }
+})
+
+test('P4 未注入 persona 句柄时，/persona 明确提示不可用', async () => {
+  const t = makeTmp('prts-persona-4-')
+  try {
     const printed: string[] = []
     await runChat({
       ctx: fakeCtx(makeAgent('sess-a')),
-      lines: lines('/persona nobody', '/exit'),
+      lines: lines('/persona', '/exit'),
       out: (s) => printed.push(s),
       cwd: t.dir,
-      dataRoot,
+      dataRoot: join(t.dir, 'data'),
       sessionId: 'sess-a',
     })
-    assert.equal(active(dbPath), 'priestess', '未知预设不得改动 active')
-    assert.match(printed.join(''), /nobody|不存在|NOT_FOUND/, '应报出未知预设')
+    assert.match(printed.join(''), /未配置人格库/)
   } finally { t.cleanup() }
 })

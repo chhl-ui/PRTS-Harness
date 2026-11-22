@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS mem_turns (
   occurred_raw   TEXT,
   origin         TEXT NOT NULL,
   is_evidence    INTEGER NOT NULL DEFAULT 0,
+  source_trust   TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
+  spoken_offset  INTEGER,
   deleted_at_ms  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_turns_session ON mem_turns(session_id, turn_index);
@@ -75,6 +77,9 @@ CREATE TABLE IF NOT EXISTS mem_facts (
   -- 事实主题的稳定规范名（模型抽取产出）。同槽取代的匹配键——
   -- 谓词当槽位会双向失败（泛谓词误杀、措辞漂移漏杀），见 correction.ts。
   slot               TEXT,
+  pinned             INTEGER NOT NULL DEFAULT 0,
+  proposed_pin       INTEGER NOT NULL DEFAULT 0,
+  source_trust       TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
   retired_at_ms      INTEGER,
   deleted_at_ms      INTEGER,
   CHECK (provenance IN ('stated','inferred')),
@@ -270,6 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_mentions_turn ON mem_mentions(turn_id);
 export function openMemoryDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec('PRAGMA secure_delete = ON')
   db.exec(SCHEMA)
   ensureFactIdentityColumn(db)
@@ -277,6 +283,7 @@ export function openMemoryDb(path: string): DatabaseSync {
   ensureConsolidationFactCursor(db)
   ensureDerivedOriginColumns(db)
   ensureIntentSessionColumn(db)
+  ensureReservedMemoryColumns(db)
   ensureFtsIndexed(db)
   ensureSessionsBuilt(db)
   return db
@@ -330,6 +337,8 @@ function ensureFactAccessColumns(db: DatabaseSync): void {
   // 主题槽位列（取代匹配键）。旧行不回填——没 slot 的旧事实不参与取代，
   // 这是刻意的保守选择：回填只能靠谓词猜主题，而那正是被废弃的匹配方式。
   if (!cols.includes('slot')) db.exec('ALTER TABLE mem_facts ADD COLUMN slot TEXT')
+  if (!cols.includes('pinned')) db.exec('ALTER TABLE mem_facts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0')
+  if (!cols.includes('proposed_pin')) db.exec('ALTER TABLE mem_facts ADD COLUMN proposed_pin INTEGER NOT NULL DEFAULT 0')
 }
 
 /**
@@ -395,6 +404,21 @@ function ensureDerivedOriginColumns(db: DatabaseSync): void {
 function ensureIntentSessionColumn(db: DatabaseSync): void {
   const cols = (db.prepare('PRAGMA table_info(mem_intents)').all() as Array<{ name: string }>).map((c) => c.name)
   if (!cols.includes('session_id')) db.exec('ALTER TABLE mem_intents ADD COLUMN session_id TEXT')
+}
+
+/** P1-g 预留列自愈迁移：`mem_turns(source_trust, spoken_offset)` 与 `mem_facts(source_trust)`。 */
+function ensureReservedMemoryColumns(db: DatabaseSync): void {
+  const turnCols = (db.prepare('PRAGMA table_info(mem_turns)').all() as Array<{ name: string }>).map((c) => c.name)
+  if (!turnCols.includes('source_trust')) {
+    db.exec("ALTER TABLE mem_turns ADD COLUMN source_trust TEXT NOT NULL DEFAULT 'local'")
+  }
+  if (!turnCols.includes('spoken_offset')) {
+    db.exec('ALTER TABLE mem_turns ADD COLUMN spoken_offset INTEGER')
+  }
+  const factCols = (db.prepare('PRAGMA table_info(mem_facts)').all() as Array<{ name: string }>).map((c) => c.name)
+  if (!factCols.includes('source_trust')) {
+    db.exec("ALTER TABLE mem_facts ADD COLUMN source_trust TEXT NOT NULL DEFAULT 'local'")
+  }
 }
 
 export function ensureSessionsBuilt(db: DatabaseSync, inTransaction = false): void {

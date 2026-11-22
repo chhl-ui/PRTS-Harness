@@ -20,6 +20,7 @@ function anchoredSha(dbPath: string): string | null {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 5000')
     const row = db.prepare(
       `SELECT payload_json FROM audit_events WHERE kind = 'integrity.manifest-updated' ORDER BY seq DESC LIMIT 1`,
     ).get() as { payload_json: string } | undefined

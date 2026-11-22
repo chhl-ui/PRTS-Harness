@@ -2,12 +2,10 @@
  * 所有者观测与系统配置命令（从 `src/cli/chat.ts` 拆出）：
  * `/sandbox`、`/model`、`/clock`、`/cost`、`/persona`。
  */
-import { join } from 'node:path'
 import { AuditLog } from '../../audit/audit.ts'
 import { renderCostReport, startOfLocalDay } from '../../cost/gate.ts'
 import { consolidationPriceFromEnv, priceFromEnv } from '../../cost/pricing.ts'
 import { resolveFactMinImportance } from '../../memory/index.ts'
-import { PersonaStore } from '../../persona/index.ts'
 import { listProfiles, readProfile, writeProfile } from '../../runtime/model-profile.ts'
 import type { WakeClock } from '../../runtime/wake-clock.ts'
 import type { ChatDeps } from '../chat.ts'
@@ -130,21 +128,29 @@ export async function runModel(deps: ChatDeps, arg: string): Promise<void> {
 /** `/clock [log|tick]`：自主时钟的 owner 侧观察窗（DESIGN-09 的配套）。 */
 export async function runClock(deps: ChatDeps, arg: string): Promise<void> {
   if (arg === 'log') {
-    const dbPath = deps.dbPath
-    if (dbPath === undefined) {
-      deps.out('[prts] 未配置 core.sqlite，读不到时钟历史\n')
-      deps.onIdle?.()
-      return
-    }
     let records: ReturnType<AuditLog['query']> = []
-    let audit: AuditLog | undefined
-    try {
-      audit = AuditLog.open(dbPath, { readOnly: true })
-      records = audit.query({ kinds: ['clock.fired'], limit: 10 })
-    } catch {
-      records = []
-    } finally {
-      try { audit?.close() } catch { /* 只读连接关闭失败不影响已读到的内容 */ }
+    if (deps.authority !== undefined) {
+      try {
+        records = deps.authority.auditLog.query({ kinds: ['clock.fired'], limit: 10 })
+      } catch {
+        records = []
+      }
+    } else {
+      const dbPath = deps.dbPath
+      if (dbPath === undefined) {
+        deps.out('[prts] 未配置 core.sqlite，读不到时钟历史\n')
+        deps.onIdle?.()
+        return
+      }
+      let audit: AuditLog | undefined
+      try {
+        audit = AuditLog.open(dbPath, { readOnly: true })
+        records = audit.query({ kinds: ['clock.fired'], limit: 10 })
+      } catch {
+        records = []
+      } finally {
+        try { audit?.close() } catch { /* 只读连接关闭失败不影响已读到的内容 */ }
+      }
     }
     let printed = 0
     for (const r of records) {
@@ -248,10 +254,13 @@ export async function runCost(deps: ChatDeps): Promise<void> {
 
 /** `/persona [预设名]`：查看 / 切换当前人格预设（owner 通道，下一回合生效）。 */
 export async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
-  const dbPath = process.env.PRTS_PERSONA_DB ?? join(deps.dataRoot, 'persona.sqlite')
-  let store: PersonaStore | undefined
+  const store = deps.persona
+  if (store === undefined) {
+    deps.out('[prts] 未配置人格库，/persona 不可用\n')
+    deps.onIdle?.()
+    return
+  }
   try {
-    store = PersonaStore.open(dbPath)
     const current = store.activePreset()
     if (arg === '') {
       deps.out(`[prts] 当前人格预设：${current ?? '（无，沿用 config 的 personaPrefix）'}\n`)
@@ -268,7 +277,6 @@ export async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
   } catch (error) {
     deps.out(`[prts] 人格切换失败：${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
-    store?.close()
     deps.onIdle?.()
   }
 }

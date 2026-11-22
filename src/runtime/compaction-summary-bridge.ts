@@ -12,7 +12,7 @@
  * 3. 取当前会话已落库的 `turnsForSession(sessionId)` 作为 `sourceTurnIds`，写入 `store.putSummary`；
  * 4. 触发 `onCompacted(sessionId)`（通知宿主打开该会话的 `includeOwnSession` 回填开关）。
  */
-import type { MemoryStore } from '../memory/index.ts'
+import { extractSlideOutConstraints, type MemoryStore } from '../memory/index.ts'
 
 export interface SessionEventContext {
   on(name: string, fn: (session: unknown, event: unknown) => void): () => void
@@ -24,6 +24,15 @@ export interface CompactionSummaryBridgeDeps {
   maxSourceTurns?: number
   /** 压缩实际发生时的回调（例如打开该会话的 `includeOwnSession` 记忆回填）。 */
   onCompacted?: (sessionId: string) => void
+  /** 是否在落库压缩摘要时抽取滑出前关键约束，默认 true。 */
+  extractConstraints?: boolean
+  /** 约束抽取完成回调（仅当 extractConstraints 未禁用且执行成功时触发）。 */
+  onConstraintsExtracted?: (info: {
+    sessionId: string
+    extracted: number
+    added: number
+    factIds: string[]
+  }) => void
 }
 
 export interface CompactionSummaryBridge {
@@ -79,6 +88,18 @@ export function attachCompactionSummaryBridge(
         text,
         sourceTurnIds: turns.map((t) => t.turnId),
       })
+      if (deps.extractConstraints !== false && turns.length > 0) {
+        try {
+          const res = extractSlideOutConstraints(deps.store, turns, { sessionId })
+          deps.onConstraintsExtracted?.({ sessionId, ...res })
+        } catch (extractError) {
+          console.error(
+            `[prts] slide-out constraint extraction failed: ${
+              extractError instanceof Error ? extractError.message : String(extractError)
+            }`,
+          )
+        }
+      }
       deps.onCompacted?.(sessionId)
     } catch (error) {
       // 摘要入库是增强索引，绝不阻断 DSH 会话事件流

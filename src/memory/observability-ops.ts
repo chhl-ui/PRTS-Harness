@@ -7,7 +7,7 @@
  * - `queryInjectionRecords`：从 `memory_events` 读回注入清单
  */
 import type { DatabaseSync } from 'node:sqlite'
-import type { InjectionRecord } from './types.ts'
+import type { ContextManifestEntry, ContextManifestTierTokens, InjectionRecord } from './types.ts'
 
 /**
  * 「惦记着的事」的默认重要性阈值：**高于基线**（0.5）。
@@ -118,6 +118,12 @@ export function queryInjectionRecords(
       chain?: string
       chains?: string[]
       dropped_chains?: string[]
+      budget_tokens?: number
+      tier_tokens?: ContextManifestTierTokens
+      tier1_version?: string
+      entries?: ContextManifestEntry[]
+      cache_read_tokens?: number
+      tool_domain_switch?: string
     }
     return {
       sessionId: p.session_id,
@@ -133,6 +139,12 @@ export function queryInjectionRecords(
       ...(p.chain === undefined ? {} : { chain: p.chain }),
       ...(p.chains === undefined ? {} : { chains: p.chains }),
       ...(p.dropped_chains === undefined ? {} : { droppedChains: p.dropped_chains }),
+      ...(p.budget_tokens === undefined ? {} : { budgetTokens: p.budget_tokens }),
+      ...(p.tier_tokens === undefined ? {} : { tierTokens: p.tier_tokens }),
+      ...(p.tier1_version === undefined ? {} : { tier1Version: p.tier1_version }),
+      ...(p.entries === undefined ? {} : { entries: p.entries }),
+      ...(p.cache_read_tokens === undefined ? {} : { cacheReadTokens: p.cache_read_tokens }),
+      ...(p.tool_domain_switch === undefined ? {} : { toolDomainSwitch: p.tool_domain_switch }),
       recordedAtMs: row.t,
     }
   })

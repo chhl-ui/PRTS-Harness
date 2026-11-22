@@ -119,15 +119,21 @@ async function chat(
   ledger?: Ledger,
 ): Promise<string> {
   const printed: string[] = []
-  await runChat({
-    ctx: fakeCtx(state),
-    lines: lines(...cmds, '/exit'),
-    out: (s) => printed.push(s),
-    cwd: dataRoot,
-    dataRoot,
-    sessionId: 'sess-a',
-    ...(ledger === undefined ? {} : { ledger }),
-  })
+  const skills = SkillStore.open(join(dataRoot, 'skills.sqlite'))
+  try {
+    await runChat({
+      ctx: fakeCtx(state),
+      lines: lines(...cmds, '/exit'),
+      out: (s) => printed.push(s),
+      cwd: dataRoot,
+      dataRoot,
+      sessionId: 'sess-a',
+      skills,
+      ...(ledger === undefined ? {} : { ledger }),
+    })
+  } finally {
+    skills.close()
+  }
   return printed.join('')
 }
 

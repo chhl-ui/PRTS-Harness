@@ -13,6 +13,9 @@ export type RetentionClass = 'permanent' | 'retirable' | 'clearable'
 
 export type ActorKind = 'owner' | 'model' | 'system'
 
+/** 入境污点来源可信分级（P1-g / ADR-15）。 */
+export type SourceTrust = 'owner' | 'local' | 'external'
+
 /**
  * 走了哪条召回路径。设计稿 §6.5 早已列出这三个值，实现时只写了 `'like'`——
  * 2026-11-01 换成混合检索后补齐。`'fts-unicode61'` 暂未启用（它对中文恒为 0）。
@@ -64,6 +67,24 @@ export interface AssertFactInput {
   derivedFromTaskId?: string
   /** 派生来源的账本结局事件 seq（DESIGN-08）。同 derivedFromTaskId，载荷-only、重建不变。 */
   outcomeSeq?: number
+  /** 仅 actor === 'owner' 可设为 true（永久钉住，L3 遗忘豁免）；非 owner 传 true 抛 FORBIDDEN。 */
+  pinned?: boolean
+  /** 条目粒度信任等级（P1-g / ADR-15）：缺省按 `'local'`；非 owner 不可写 `'owner'`。 */
+  sourceTrust?: SourceTrust
+}
+
+export interface PinnedFactView {
+  factId: string
+  subject: string
+  predicate: string
+  object: string
+  slot: string | null
+  provenance: Provenance
+  confirmationBasis: ConfirmationBasis
+  pinned: boolean
+  proposedPin: boolean
+  sourceTrust: SourceTrust
+  recordedAtMs: number
 }
 
 export interface RecordTurnInput {
@@ -89,6 +110,10 @@ export interface RecordTurnInput {
    * sample/session/turnIndex 不会写出第二条（设计稿 §6.7）。
    */
   dedupeKey?: string
+  /** 条目粒度信任等级（P1-g / ADR-15）：缺省按 `'local'`。 */
+  sourceTrust?: SourceTrust
+  /** 多模态语音打断偏移（ms/字符偏移预留字段，P1-g / ADR-16）。 */
+  spokenOffset?: number
 }
 
 export interface ImportStats {  sessions: number
@@ -274,6 +299,9 @@ export type MemoryEventKind =
   | 'fact.retired'
   | 'fact.restored'
   | 'fact.reinforced'
+  | 'fact.pinned'
+  | 'fact.unpinned'
+  | 'fact.pin-proposed'
   | 'turn.recorded'
   | 'summary.generated'
   | 'memory.deleted'
@@ -282,6 +310,23 @@ export type MemoryEventKind =
   | 'intent.fired'
   | 'intent.cancelled'
   | 'injection.recorded'
+
+export interface ContextManifestEntry {
+  id: string
+  chain: string
+  tier: 0 | 1 | 2 | 3
+  version?: string
+  tokens: number
+  kept: boolean
+  dropReason?: string
+}
+
+export interface ContextManifestTierTokens {
+  tier0: number
+  tier1: number
+  tier2: number
+  tier3: number
+}
 
 /**
  * 记忆注入清单：一轮里实际装进上下文的是什么。
@@ -322,6 +367,18 @@ export interface InjectionRecord {
   chains?: readonly string[]
   /** 仅装配器总账使用：因超预算被整链裁掉的链标识。 */
   droppedChains?: readonly string[]
+  /** 本轮装配算出的 Tier 3 可用预算（token）。 */
+  budgetTokens?: number
+  /** Tier 0–3 各层 token 占比明细。 */
+  tierTokens?: ContextManifestTierTokens
+  /** 会话开场冻结的 Tier 1 快照版本。 */
+  tier1Version?: string
+  /** 本轮逐条目 Context Manifest（仅元数据，绝不含正文）。 */
+  entries?: readonly ContextManifestEntry[]
+  /** 该会话最近一次观测到的模型 `cache_read_tokens`。 */
+  cacheReadTokens?: number
+  /** 切域标识（预留：tool-domain-switch）。 */
+  toolDomainSwitch?: string
   recordedAtMs: number
 }
 
@@ -347,6 +404,12 @@ export interface RecordInjectionInput {
   chains?: readonly string[]
   /** 仅装配器总账：因超预算被整链裁掉的链标识。 */
   droppedChains?: readonly string[]
+  budgetTokens?: number
+  tierTokens?: ContextManifestTierTokens
+  tier1Version?: string
+  entries?: readonly ContextManifestEntry[]
+  cacheReadTokens?: number
+  toolDomainSwitch?: string
 }
 
 /** V1-14 前瞻记忆：意图状态。`fired` 与 `cancelled` 是终态，不可互转。 */

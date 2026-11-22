@@ -14,6 +14,7 @@ import type {
   CheckSpec,
   EvidenceRecord,
   LedgerEventRow,
+  ReproCapsule,
   StepRecord,
   TaskId,
   TaskPhase,
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS evidence (
   artifact_path TEXT NOT NULL,
   sha256 TEXT NOT NULL,
   produced_by TEXT NOT NULL,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  repro_json TEXT
 );
 CREATE TABLE IF NOT EXISTS task_bindings (
   task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
@@ -137,6 +139,63 @@ const BUDGET: Actor = { kind: 'system', component: 'budget' }
 const STOP: Actor = { kind: 'system', component: 'stop' }
 const RECOVERY: Actor = { kind: 'system', component: 'recovery' }
 
+const REPRO_FIELDS = new Set(['command', 'codeSha256', 'inputSha256s', 'envFingerprint', 'seed', 'tolerance'])
+
+export function ensureEvidenceReproColumn(db: DatabaseSync): void {
+  const cols = (db.prepare('PRAGMA table_info(evidence)').all() as Array<{ name: string }>).map((c) => c.name)
+  if (!cols.includes('repro_json')) {
+    db.exec('ALTER TABLE evidence ADD COLUMN repro_json TEXT')
+  }
+}
+
+function validateReproCapsule(raw: unknown): ReproCapsule {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    raise('INVALID_INPUT', 'repro must be a plain object')
+  }
+  const obj = raw as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (!REPRO_FIELDS.has(key)) {
+      raise('INVALID_INPUT', `unknown repro field: ${key}`)
+    }
+  }
+  const out: ReproCapsule = {}
+  for (const strKey of ['command', 'codeSha256', 'envFingerprint'] as const) {
+    const val = obj[strKey]
+    if (val !== undefined) {
+      if (typeof val !== 'string' || val.trim() === '') {
+        raise('INVALID_INPUT', `repro.${strKey} must be a non-empty string`)
+      }
+      out[strKey] = val
+    }
+  }
+  if (obj.inputSha256s !== undefined) {
+    const mapRaw = obj.inputSha256s
+    if (mapRaw === null || typeof mapRaw !== 'object' || Array.isArray(mapRaw)) {
+      raise('INVALID_INPUT', 'repro.inputSha256s must be a record of non-empty strings')
+    }
+    const cleanMap: Record<string, string> = {}
+    for (const [k, v] of Object.entries(mapRaw as Record<string, unknown>)) {
+      if (typeof v !== 'string' || v.trim() === '') {
+        raise('INVALID_INPUT', `repro.inputSha256s.${k} must be a non-empty string`)
+      }
+      cleanMap[k] = v
+    }
+    out.inputSha256s = cleanMap
+  }
+  for (const scalarKey of ['seed', 'tolerance'] as const) {
+    const val = obj[scalarKey]
+    if (val !== undefined) {
+      const ok = (typeof val === 'string' && val.trim() !== '')
+        || (typeof val === 'number' && Number.isFinite(val))
+      if (!ok) {
+        raise('INVALID_INPUT', `repro.${scalarKey} must be a non-empty string or finite number`)
+      }
+      out[scalarKey] = val
+    }
+  }
+  return out
+}
+
 function eventOf(row: EventDbRow): LedgerEventRow {
   return {
     seq: row.seq,
@@ -155,11 +214,13 @@ export class Ledger {
   private readonly db: DatabaseSync
   private readonly now: () => number
   private readonly readOnly: boolean
+  private readonly ownsDb: boolean
 
-  private constructor(db: DatabaseSync, now: () => number, readOnly: boolean) {
+  private constructor(db: DatabaseSync, now: () => number, readOnly: boolean, ownsDb = true) {
     this.db = db
     this.now = now
     this.readOnly = readOnly
+    this.ownsDb = ownsDb
   }
 
   static open(dbPath: string, opts?: { now?: () => number; readOnly?: boolean }): Ledger {
@@ -167,18 +228,29 @@ export class Ledger {
       const db = new DatabaseSync(dbPath, { readOnly: true })
       db.exec('PRAGMA foreign_keys = ON')
       db.exec('PRAGMA busy_timeout = 5000')
-      return new Ledger(db, opts.now ?? (() => Date.now()), true)
+      return new Ledger(db, opts.now ?? (() => Date.now()), true, true)
     }
     const db = new DatabaseSync(dbPath)
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA foreign_keys = ON')
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec(SCHEMA)
-    return new Ledger(db, opts?.now ?? (() => Date.now()), false)
+    ensureEvidenceReproColumn(db)
+    return new Ledger(db, opts?.now ?? (() => Date.now()), false, true)
+  }
+
+  /** 基于调用方持有的 core.sqlite 连接构造 Ledger；close() 不关闭外部连接。 */
+  static fromDb(db: DatabaseSync, opts?: { now?: () => number; readOnly?: boolean }): Ledger {
+    const readOnly = Boolean(opts?.readOnly)
+    if (!readOnly) {
+      db.exec(SCHEMA)
+      ensureEvidenceReproColumn(db)
+    }
+    return new Ledger(db, opts?.now ?? (() => Date.now()), readOnly, false)
   }
 
   close(): void {
-    this.db.close()
+    if (this.ownsDb) this.db.close()
   }
 
   // ---------- 事务与事件追加 ----------
@@ -295,15 +367,21 @@ export class Ledger {
 
   evidence(taskId: TaskId): EvidenceRecord[] {
     const rows = this.db.prepare('SELECT * FROM evidence WHERE task_id = ? ORDER BY rowid').all(taskId) as {
-      task_id: string; artifact_path: string; sha256: string; produced_by: string; recorded_at: number
+      task_id: string; artifact_path: string; sha256: string; produced_by: string; recorded_at: number; repro_json?: string | null
     }[]
-    return rows.map((r) => ({
-      taskId: r.task_id as TaskId,
-      artifactPath: r.artifact_path,
-      sha256: r.sha256,
-      producedBy: r.produced_by,
-      recordedAt: r.recorded_at,
-    }))
+    return rows.map((r) => {
+      const rec: EvidenceRecord = {
+        taskId: r.task_id as TaskId,
+        artifactPath: r.artifact_path,
+        sha256: r.sha256,
+        producedBy: r.produced_by,
+        recordedAt: r.recorded_at,
+      }
+      if (typeof r.repro_json === 'string' && r.repro_json !== '') {
+        rec.repro = JSON.parse(r.repro_json) as ReproCapsule
+      }
+      return rec
+    })
   }
 
   // ---------- 校验辅助 ----------
@@ -741,11 +819,16 @@ export class Ledger {
 
   // ---------- 证据与预算 ----------
 
-  addEvidence(actor: Actor, ref: TaskRef, e: { artifactPath: string; producedBy: string }): TaskSnapshot {
+  addEvidence(
+    actor: Actor,
+    ref: TaskRef,
+    e: { artifactPath: string; producedBy: string; repro?: ReproCapsule },
+  ): TaskSnapshot {
     this.perm(actor, 'addEvidence')
     Ledger.nonEmpty(e?.artifactPath, 'artifactPath')
     Ledger.nonEmpty(e?.producedBy, 'producedBy')
     Ledger.absolutePath(e.artifactPath, 'artifactPath')
+    const cleanRepro = e.repro === undefined ? undefined : validateReproCapsule(e.repro)
     const resolved = resolve(e.artifactPath)
     if (!existsSync(resolved)) {
       raise('EVIDENCE_MISSING', `evidence file not found: ${resolved}`)
@@ -761,6 +844,7 @@ export class Ledger {
         artifactPath: e.artifactPath,
         sha256: sha,
         producedBy: e.producedBy,
+        ...(cleanRepro === undefined ? {} : { repro: cleanRepro }),
       })
       return this.snapshot(row.task_id)
     })

@@ -3,9 +3,8 @@
  *
  * 采用后下一轮就生效（`attachSkillInjection` 每轮 `list({ phase: 'active' })`），不需要重启。
  */
-import { join } from 'node:path'
 import { attribute } from '../../runtime/skill-attribution.ts'
-import { SkillStore, type SkillPhase, type SkillSnapshot, type SkillVerdict } from '../../skills/index.ts'
+import type { SkillPhase, SkillSnapshot, SkillStore, SkillVerdict } from '../../skills/index.ts'
 import type { ChatDeps } from '../chat.ts'
 
 const SKILL_PHASES: readonly string[] = ['candidate', 'active', 'retired', 'rejected']
@@ -42,14 +41,17 @@ function resolveSkill(store: SkillStore, ref: string): SkillSnapshot {
 }
 
 export async function runSkill(deps: ChatDeps, arg: string): Promise<void> {
-  const dbPath = process.env.PRTS_SKILLS_DB ?? join(deps.dataRoot, 'skills.sqlite')
+  const store = deps.skills
+  if (store === undefined) {
+    deps.out('[prts] 未配置技能库，/skill 不可用\n')
+    deps.onIdle?.()
+    return
+  }
   const parts = arg.split(/\s+/).filter((x) => x !== '')
   const head = parts[0]
   const sub = head === undefined || head.startsWith('-') ? 'list' : head
   const owner = { kind: 'owner' } as const
-  let store: SkillStore | undefined
   try {
-    store = SkillStore.open(dbPath)
 
     if (sub === 'list') {
       const rest = parts.slice(1)
@@ -156,7 +158,6 @@ export async function runSkill(deps: ChatDeps, arg: string): Promise<void> {
   } catch (error) {
     deps.out(`[prts] 技能命令失败：${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
-    store?.close()
     deps.onIdle?.()
   }
 }

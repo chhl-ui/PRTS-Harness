@@ -27,6 +27,7 @@ function hasManifestEvent(dbPath: string): boolean {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 5000')
     return (db.prepare(`SELECT COUNT(*) c FROM audit_events WHERE kind='integrity.manifest-updated'`).get() as { c: number }).c > 0
   } catch {
     return false

@@ -14,6 +14,8 @@ import {
   describeOpenTasks, runAccept, runTaskBind, runTaskCommand, runTasks,
 } from '../../src/cli/commands/task-commands.ts'
 import { Ledger } from '../../src/ledger/index.ts'
+import { PersonaStore } from '../../src/persona/index.ts'
+import { SkillStore } from '../../src/skills/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 function baseDeps(dir: string, out: string[]): ChatDeps {
@@ -45,9 +47,10 @@ test('MC1 memory-commands：未配记忆库时明确报错；/sessions prune 非
 
 test('MC2 system-commands：/model /persona /clock /cost /sandbox 可独立调用', async () => {
   const t = makeTmp('prts-mc2-')
+  const persona = PersonaStore.open(join(t.dir, 'persona.sqlite'))
   try {
     const out: string[] = []
-    const deps = baseDeps(t.dir, out)
+    const deps: ChatDeps = { ...baseDeps(t.dir, out), persona }
     await runModel(deps, '')
     await runPersona(deps, '')
     await runClock(deps, '')
@@ -59,19 +62,29 @@ test('MC2 system-commands：/model /persona /clock /cost /sandbox 可独立调�
     assert.match(joined, /时钟未启用/)
     assert.match(joined, /费用库不可用/)
     assert.match(joined, /当前会话对象不支持 mode 事件/)
+
+    out.length = 0
+    await runPersona(baseDeps(t.dir, out), '')
+    assert.match(out.join(''), /未配置人格库/)
   } finally {
+    persona.close()
     t.cleanup()
   }
 })
 
 test('MC3 skill-command：空技能库下 /skill 默认列待评估候选为 0', async () => {
   const t = makeTmp('prts-mc3-')
+  const skills = SkillStore.open(join(t.dir, 'skills.sqlite'))
   try {
     const out: string[] = []
-    const deps = baseDeps(t.dir, out)
-    await runSkill(deps, '')
+    await runSkill({ ...baseDeps(t.dir, out), skills }, '')
     assert.match(out.join(''), /没有待评估的候选/)
+
+    out.length = 0
+    await runSkill(baseDeps(t.dir, out), '')
+    assert.match(out.join(''), /未配置技能库/)
   } finally {
+    skills.close()
     t.cleanup()
   }
 })

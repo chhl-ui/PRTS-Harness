@@ -31,6 +31,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ChatDeps, ApprovalAsk } from './chat.ts'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
+import type { PersonaStore } from '../persona/index.ts'
+import type { SkillStore } from '../skills/index.ts'
+import type { EmotionStore } from '../emotion/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { ApprovalBridge } from '../runtime/start.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
@@ -43,6 +46,9 @@ export interface OwnerChatApp {
   ctx: Context
   ledger: Ledger
   memory?: MemoryStore
+  persona?: PersonaStore
+  skills?: SkillStore
+  emotion?: EmotionStore
   clock?: WakeClock
   dbPath: string
   authority?: Authority
@@ -94,6 +100,9 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     ledger: app.ledger,
     // 2026-11-14 缺口：这一行以前只在 chat-main 有，serve 与 rig 都没有。
     memory: app.memory,
+    persona: app.persona,
+    skills: app.skills,
+    emotion: app.emotion,
     clock: app.clock,
     // V1-16：费用句柄与闸门配置也从这一处进——`/cost` 与「超限不发」两处
     // 用的是同一份配置，不各读一次 env（两份会在重启前各说各的）。

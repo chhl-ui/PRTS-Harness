@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { sha256hex } from '../chain/index.ts'
 import type { MemVectorIndex } from './vector-index.ts'
+import { coerceSourceTrust } from './trust.ts'
 import type {
   ActorKind,
   ForgetPlan,
@@ -307,7 +308,7 @@ export function executeCorrectFact(
     throw new Error('对话原文（turn）只能删除，不能纠正——内容已发生，修改等于改写历史')
   }
   const old = db.prepare(
-    'SELECT fact_id, subject, predicate, identity_key, origin, retention_class, importance, deleted_at_ms, retired_at_ms, superseded_by, valid_from_ms, applicable_when, confidence, slot FROM mem_facts WHERE fact_id = ?',
+    'SELECT fact_id, subject, predicate, identity_key, origin, retention_class, importance, deleted_at_ms, retired_at_ms, superseded_by, valid_from_ms, applicable_when, confidence, slot, pinned, source_trust FROM mem_facts WHERE fact_id = ?',
   ).get(input.factId) as {
     fact_id: string
     subject: string
@@ -323,9 +324,12 @@ export function executeCorrectFact(
     applicable_when: string | null
     confidence: number | null
     slot: string | null
+    pinned: number
+    source_trust: string
   } | undefined
   if (old === undefined || old.deleted_at_ms !== null) throw new Error(`correctFact：${input.factId} 不存在或已删除`)
   if (old.superseded_by !== null) throw new Error(`correctFact：${input.factId} 已被 ${old.superseded_by} 取代，改它没意义——纠正新行`)
+  const nextTrust = actor === 'owner' ? 'owner' : coerceSourceTrust(old.source_trust, 'local')
   const now = Date.now()
   const newFactId = `fact-${randomUUID()}`
   const bodyRef = `body-${randomUUID()}`
@@ -359,6 +363,8 @@ export function executeCorrectFact(
         // 继承旧行的 slot：纠正后的新值留在同一主题槽里，
         // 之后的模型更正才能继续在同一槽位上取代。
         slot: old.slot,
+        ...(old.pinned !== 0 ? { pinned: true } : {}),
+        ...(nextTrust === 'local' ? {} : { source_trust: nextTrust }),
       },
     })
     db.exec('COMMIT')
