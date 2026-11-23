@@ -1,0 +1,969 @@
+{
+  "schemaVersion": "qa-60-v1",
+  "name": "PRTS T0-b 60 题分层 QA 冻结基准",
+  "createdAt": "2026-11-23T15:15:09.843Z",
+  "purpose": "把「检索没捞到」与「捞到了却答错」分开计量的端到端 QA 标尺；只读，改动即解冻 v2。",
+  "source": {
+    "path": "C:/prts-benchmark/longmemeval/longmemeval_s_cleaned.json",
+    "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+    "totalQuestions": 500
+  },
+  "sampling": {
+    "salt": "prts-qa-60-v1",
+    "method": "sha256(salt|question_id) 升序取前 10；仅取有 gold 的题；六题型轮转交错写入",
+    "perType": 10,
+    "types": [
+      "knowledge-update",
+      "multi-session",
+      "single-session-assistant",
+      "single-session-preference",
+      "single-session-user",
+      "temporal-reasoning"
+    ],
+    "eligible": {
+      "knowledge-update": 72,
+      "multi-session": 125,
+      "single-session-assistant": 56,
+      "single-session-preference": 30,
+      "single-session-user": 64,
+      "temporal-reasoning": 132
+    },
+    "skippedNoGold": 21
+  },
+  "questions": [
+    {
+      "questionId": "22d2cb42",
+      "questionType": "knowledge-update",
+      "question": "Where did I get my guitar serviced?",
+      "questionDate": "2023/06/24 (Sat) 09:01",
+      "answer": "The music shop on Main St.",
+      "goldTurnIds": [
+        "turn-7fd715407880a761b2357b5346f92e07"
+      ],
+      "answerSessionIds": [
+        "answer_bcce0b73_1",
+        "answer_bcce0b73_2"
+      ],
+      "sessionCount": 48
+    },
+    {
+      "questionId": "e3038f8c",
+      "questionType": "multi-session",
+      "question": "How many rare items do I have in total?",
+      "questionDate": "2023/05/30 (Tue) 20:48",
+      "answer": "99",
+      "goldTurnIds": [
+        "turn-ff81190d41eba8eb588fcda82249412b",
+        "turn-facf9b1e4b84eb0713b94b1f579331f6",
+        "turn-22d654b5bc0d9b9b0c874ed2dff2330a",
+        "turn-64aa5047d941abe842a8a7ff9ade9685"
+      ],
+      "answerSessionIds": [
+        "answer_b6018747_2",
+        "answer_b6018747_4",
+        "answer_b6018747_1",
+        "answer_b6018747_3"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "352ab8bd",
+      "questionType": "single-session-assistant",
+      "question": "Can you remind me what was the average improvement in framerate when using the Hardware-Aware Modular Training (HAMT) agent in the 'To Adapt or Not to Adapt? Real-Time Adaptation for Semantic Segmentation' submission?",
+      "questionDate": "2023/05/30 (Tue) 23:31",
+      "answer": "The average improvement in framerate was approximately 20% when using the Hardware-Aware Modular Training (HAMT) agent.",
+      "goldTurnIds": [
+        "turn-5a3ad0e7c1233fe51e6df14584f2ba49"
+      ],
+      "answerSessionIds": [
+        "answer_sharegpt_NoDZzot_7"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "75f70248",
+      "questionType": "single-session-preference",
+      "question": "I've been sneezing quite a bit lately. Do you think it might be my living room?",
+      "questionDate": "2023/05/30 (Tue) 17:51",
+      "answer": "The user would prefer responses that consider the potential impact of their cat, Luna, and her shedding on their sneezing, as well as the recent deep clean of the living room and its possible effect on stirring up dust. They might not prefer responses that fail to take into account these specific details previously mentioned, such as generic suggestions or unrelated factors.",
+      "goldTurnIds": [
+        "turn-2f09c008a436be5c7cb29e1c8ea470e7"
+      ],
+      "answerSessionIds": [
+        "answer_8ee04a2e"
+      ],
+      "sessionCount": 42
+    },
+    {
+      "questionId": "8e9d538c",
+      "questionType": "single-session-user",
+      "question": "How many skeins of worsted weight yarn did I find in my stash?",
+      "questionDate": "2023/05/30 (Tue) 18:03",
+      "answer": "17",
+      "goldTurnIds": [
+        "turn-439a207eb3357f9f336efdb3a7f985ba",
+        "turn-8483934a5d680b49b614f2f9f3947661"
+      ],
+      "answerSessionIds": [
+        "answer_7bdcbd23"
+      ],
+      "sessionCount": 48
+    },
+    {
+      "questionId": "gpt4_8279ba02",
+      "questionType": "temporal-reasoning",
+      "question": "How many days ago did I buy a smoker?",
+      "questionDate": "2023/03/25 (Sat) 02:46",
+      "answer": "10 days ago. 11 days (including the last day) is also acceptable.",
+      "goldTurnIds": [
+        "turn-5a6ffc98ce9bb2257a9457c9e01a1dec"
+      ],
+      "answerSessionIds": [
+        "answer_56521e65_1"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "e66b632c",
+      "questionType": "knowledge-update",
+      "question": "What was my previous personal best time for the charity 5K run?",
+      "questionDate": "2023/08/25 (Fri) 05:19",
+      "answer": "27 minutes and 45 seconds",
+      "goldTurnIds": [
+        "turn-5c858be378455ebfef9cf4cfb1bf7720",
+        "turn-3230557d0c988d637263ce95544abd25"
+      ],
+      "answerSessionIds": [
+        "answer_ac0140ce_1",
+        "answer_ac0140ce_2"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "28dc39ac",
+      "questionType": "multi-session",
+      "question": "How many hours have I spent playing games in total?",
+      "questionDate": "2023/05/30 (Tue) 23:42",
+      "answer": "140 hours",
+      "goldTurnIds": [
+        "turn-7e7b83e6a52cf5ef106cb96d7c5c00ac",
+        "turn-36f9ee89968ff16404d8e7c3538dffd8",
+        "turn-ca251c4d5c29727b1b159bccd0a3e7e5",
+        "turn-81823f9aafe4a386b378c719a9f24042",
+        "turn-c62c8185746c6d4c6128c56dc0f16b85"
+      ],
+      "answerSessionIds": [
+        "answer_8d015d9d_3",
+        "answer_8d015d9d_5",
+        "answer_8d015d9d_2",
+        "answer_8d015d9d_4",
+        "answer_8d015d9d_1"
+      ],
+      "sessionCount": 38
+    },
+    {
+      "questionId": "561fabcd",
+      "questionType": "single-session-assistant",
+      "question": "I was thinking back to our previous conversation about the Radiation Amplified zombie, and I was wondering if you remembered what we finally decided to name it?",
+      "questionDate": "2023/05/30 (Tue) 20:36",
+      "answer": "Fissionator.",
+      "goldTurnIds": [
+        "turn-08d7ec0c73ce9c4e3a68d160c05972c5"
+      ],
+      "answerSessionIds": [
+        "answer_sharegpt_hChsWOp_97"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "32260d93",
+      "questionType": "single-session-preference",
+      "question": "Can you recommend a show or movie for me to watch tonight?",
+      "questionDate": "2023/05/30 (Tue) 23:43",
+      "answer": "The user would prefer recommendations for stand-up comedy specials on Netflix, especially those that are known for their storytelling. They may not prefer recommendations for other genres or platforms.",
+      "goldTurnIds": [
+        "turn-bbb4a4d9a9122100e7b09035939fa6de"
+      ],
+      "answerSessionIds": [
+        "answer_0250ae1c"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "86f00804",
+      "questionType": "single-session-user",
+      "question": "What book am I currently reading?",
+      "questionDate": "2023/05/30 (Tue) 18:40",
+      "answer": "The Seven Husbands of Evelyn Hugo",
+      "goldTurnIds": [
+        "turn-e1583b28588a06e5a31b8983ead96896"
+      ],
+      "answerSessionIds": [
+        "answer_96b8c9ee"
+      ],
+      "sessionCount": 43
+    },
+    {
+      "questionId": "gpt4_2487a7cb",
+      "questionType": "temporal-reasoning",
+      "question": "Which event did I attend first, the 'Effective Time Management' workshop or the 'Data Analysis using Python' webinar?",
+      "questionDate": "2023/05/24 (Wed) 08:02",
+      "answer": "'Data Analysis using Python' webinar",
+      "goldTurnIds": [
+        "turn-cd77a5f75135f433333d9073c53053f2",
+        "turn-c5c62b183e89385a735684854e61290a"
+      ],
+      "answerSessionIds": [
+        "answer_1c6b85ea_2",
+        "answer_1c6b85ea_1"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "6aeb4375",
+      "questionType": "knowledge-update",
+      "question": "How many Korean restaurants have I tried in my city?",
+      "questionDate": "2023/10/22 (Sun) 15:38",
+      "answer": "four",
+      "goldTurnIds": [
+        "turn-a3738f84cb324689e79a3900477c6da8",
+        "turn-7f13e0b408ff22c27106ba1c40634883"
+      ],
+      "answerSessionIds": [
+        "answer_3f9693b7_1",
+        "answer_3f9693b7_2"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "2ce6a0f2",
+      "questionType": "multi-session",
+      "question": "How many different art-related events did I attend in the past month?",
+      "questionDate": "2023/03/08 (Wed) 23:27",
+      "answer": "4",
+      "goldTurnIds": [
+        "turn-a7f0d4181f5c6e816089306d6e05deb3",
+        "turn-6328a25484eaf186199362e5544854e5",
+        "turn-444466bbc704a2ce0b52694c41a0c95c",
+        "turn-2206d52342f6df2160a3fff6208bc1aa"
+      ],
+      "answerSessionIds": [
+        "answer_901a6763_2",
+        "answer_901a6763_4",
+        "answer_901a6763_1",
+        "answer_901a6763_3"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "71a3fd6b",
+      "questionType": "single-session-assistant",
+      "question": "I'm planning my trip to Speyer again and I wanted to confirm, what's the phone number of the Speyer tourism board that you provided me earlier?",
+      "questionDate": "2023/05/30 (Tue) 21:38",
+      "answer": "+49 (0) 62 32 / 14 23 - 0",
+      "goldTurnIds": [
+        "turn-60174239163f894ff71d71b356ac0262"
+      ],
+      "answerSessionIds": [
+        "answer_ultrachat_417348"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "1da05512",
+      "questionType": "single-session-preference",
+      "question": "I'm trying to decide whether to buy a NAS device now or wait. What do you think?",
+      "questionDate": "2023/05/30 (Tue) 15:33",
+      "answer": "The user would prefer responses that take into account their current home network storage capacity issues and recent reliance on external hard drives, highlighting the potential benefits of a NAS device in addressing these specific needs. They might not prefer responses that ignore their current storage challenges or fail to consider their recent tech upgrades and priorities. Preferred responses would utilize the user's previous mentions of storage capacity issues and tech investments to inform their decision.",
+      "goldTurnIds": [
+        "turn-23d5a5b5fbe6c2f67d66827044d54aeb",
+        "turn-9c6df64d3117ca55c63e3b6d5f79fd8e"
+      ],
+      "answerSessionIds": [
+        "answer_4d3be2ab"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "4100d0a0",
+      "questionType": "single-session-user",
+      "question": "What is my ethnicity?",
+      "questionDate": "2023/05/30 (Tue) 18:19",
+      "answer": "A mix of Irish and Italian",
+      "goldTurnIds": [
+        "turn-1374a0cfcbdbd1243ba480a90c202025"
+      ],
+      "answerSessionIds": [
+        "answer_83c13ff9"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "gpt4_5438fa52",
+      "questionType": "temporal-reasoning",
+      "question": "Which event happened first, my attendance at a cultural festival or the start of my Spanish classes?",
+      "questionDate": "2023/05/27 (Sat) 16:21",
+      "answer": "Spanish classes",
+      "goldTurnIds": [
+        "turn-94953af17f41b5512316a254da1cca3e",
+        "turn-efcb2c39488d417059d6a05bde134453"
+      ],
+      "answerSessionIds": [
+        "answer_b10f3828_1",
+        "answer_b10f3828_2"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "ba61f0b9",
+      "questionType": "knowledge-update",
+      "question": "How many women are on the team led by my former manager Rachel?",
+      "questionDate": "2023/08/03 (Thu) 06:02",
+      "answer": "6",
+      "goldTurnIds": [
+        "turn-0ad4b28d8e237ccbecb74d568dbbc449",
+        "turn-25cefd5df45a85e84a7eb7664b508dd0"
+      ],
+      "answerSessionIds": [
+        "answer_f377cda7_1",
+        "answer_f377cda7_2"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "81507db6",
+      "questionType": "multi-session",
+      "question": "How many graduation ceremonies have I attended in the past three months?",
+      "questionDate": "2023/07/21 (Fri) 23:33",
+      "answer": "3",
+      "goldTurnIds": [
+        "turn-52c75149c7272fa4afde53e13eae9f6a",
+        "turn-f6a18c013cbd7cdf3520bddfe0123276",
+        "turn-9a7f0e538f403ab16a907fa363875d13"
+      ],
+      "answerSessionIds": [
+        "answer_da3c1266_3",
+        "answer_da3c1266_4",
+        "answer_da3c1266_1",
+        "answer_da3c1266_5",
+        "answer_da3c1266_2"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "2bf43736",
+      "questionType": "single-session-assistant",
+      "question": "I was going through our previous chat and I wanted to clarify something about the prayer of beginners in Tanqueray's Spiritual Life treatise. Can you remind me which chapter of the second part discusses vocal prayer and meditation?",
+      "questionDate": "2023/05/30 (Tue) 21:49",
+      "answer": "Chapter 4 of Book 1, titled 'Vocal Prayer and Meditation'.",
+      "goldTurnIds": [
+        "turn-ab5167aaf457a4e26bda7a60729cc5c7"
+      ],
+      "answerSessionIds": [
+        "answer_sharegpt_2kpncbX_13"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "75832dbd",
+      "questionType": "single-session-preference",
+      "question": "Can you recommend some recent publications or conferences that I might find interesting?",
+      "questionDate": "2023/05/30 (Tue) 13:53",
+      "answer": "The user would prefer suggestions related to recent research papers, articles, or conferences that focus on artificial intelligence in healthcare, particularly those that involve deep learning for medical image analysis. They would not be interested in general AI topics or those unrelated to healthcare.",
+      "goldTurnIds": [
+        "turn-a9cc2dcf5e6ac2fe1a5a1f6ca84af066"
+      ],
+      "answerSessionIds": [
+        "answer_d87a6ef8"
+      ],
+      "sessionCount": 48
+    },
+    {
+      "questionId": "ec81a493",
+      "questionType": "single-session-user",
+      "question": "How many copies of my favorite artist's debut album were released worldwide?",
+      "questionDate": "2023/05/30 (Tue) 17:14",
+      "answer": "500",
+      "goldTurnIds": [
+        "turn-4e6ba3c4474836e34c3d97ed62f0c7f1"
+      ],
+      "answerSessionIds": [
+        "answer_ed1982fc"
+      ],
+      "sessionCount": 51
+    },
+    {
+      "questionId": "c8090214_abs",
+      "questionType": "temporal-reasoning",
+      "question": "How many days before I bought my iPad did I attend the Holiday Market?",
+      "questionDate": "2023/05/30 (Tue) 05:17",
+      "answer": "The information provided is not enough. You mentioned getting the iPhone 13 Pro and attending the market, but you did not mention buying an iPad.",
+      "goldTurnIds": [
+        "turn-47a5bd200c2a2662c1b2136814c4c88c",
+        "turn-3c7378494b46be3693dd743e6621a2c6"
+      ],
+      "answerSessionIds": [
+        "answer_70dc7d08_abs_1",
+        "answer_70dc7d08_abs_2"
+      ],
+      "sessionCount": 53
+    },
+    {
+      "questionId": "c4ea545c",
+      "questionType": "knowledge-update",
+      "question": "Do I go to the gym more frequently than I did previously?",
+      "questionDate": "2023/09/01 (Fri) 19:15",
+      "answer": "Yes",
+      "goldTurnIds": [
+        "turn-22042b7efc72252a168c93a358b9ec89",
+        "turn-acc4e0d3a7f073cb8a26356d43eab1af"
+      ],
+      "answerSessionIds": [
+        "answer_d3bf812b_1",
+        "answer_d3bf812b_2"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "77eafa52",
+      "questionType": "multi-session",
+      "question": "How much more did I have to pay for the trip after the initial quote?",
+      "questionDate": "2023/05/30 (Tue) 20:07",
+      "answer": "$300",
+      "goldTurnIds": [
+        "turn-cbb106f7573d988788baf8c299323c38",
+        "turn-e9ed2d79fac2b1e0dcde363805357cad"
+      ],
+      "answerSessionIds": [
+        "answer_33c251f0_2",
+        "answer_33c251f0_1"
+      ],
+      "sessionCount": 51
+    },
+    {
+      "questionId": "0e5e2d1a",
+      "questionType": "single-session-assistant",
+      "question": "I wanted to follow up on our previous conversation about binaural beats for anxiety and depression. Can you remind me how many subjects were in the study published in the journal Music and Medicine that found significant reductions in symptoms of depression, anxiety, and stress?",
+      "questionDate": "2023/05/30 (Tue) 18:13",
+      "answer": "38 subjects",
+      "goldTurnIds": [
+        "turn-3d3785c0141d73c3c0bb1769b6fed1cf"
+      ],
+      "answerSessionIds": [
+        "answer_ultrachat_113156"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "d6233ab6",
+      "questionType": "single-session-preference",
+      "question": "I've been feeling nostalgic lately. Do you think it would be a good idea to attend my high school reunion?",
+      "questionDate": "2023/05/30 (Tue) 01:29",
+      "answer": "The user would prefer responses that draw upon their personal experiences and memories, specifically their positive high school experiences such as being part of the debate team and taking advanced placement courses. They would prefer suggestions that highlight the potential benefits of attending the reunion, such as reconnecting with old friends and revisiting favorite subjects like history and economics. The user might not prefer generic or vague responses that do not take into account their individual experiences and interests.",
+      "goldTurnIds": [
+        "turn-c6a61b77270fdc4856225b7b212ba4bf",
+        "turn-268983a56767844bf5c8c0a262bbec25"
+      ],
+      "answerSessionIds": [
+        "answer_b0fac439"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "58ef2f1c",
+      "questionType": "single-session-user",
+      "question": "When did I volunteer at the local animal shelter's fundraising dinner?",
+      "questionDate": "2023/04/02 (Sun) 23:49",
+      "answer": "February 14th",
+      "goldTurnIds": [
+        "turn-d93b351c9cac69d6029255131e0acd1f"
+      ],
+      "answerSessionIds": [
+        "answer_59547700"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "gpt4_2d58bcd6",
+      "questionType": "temporal-reasoning",
+      "question": "Which book did I finish reading first, 'The Hate U Give' or 'The Nightingale'?",
+      "questionDate": "2023/05/30 (Tue) 22:18",
+      "answer": "'The Hate U Give'",
+      "goldTurnIds": [
+        "turn-83484c39fe438873ec4ff21ed2e282af",
+        "turn-a595c3031909bd1bda5ce6000c96c287"
+      ],
+      "answerSessionIds": [
+        "answer_3e11e0ae_1",
+        "answer_3e11e0ae_2"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "618f13b2",
+      "questionType": "knowledge-update",
+      "question": "How many times have I worn my new black Converse Chuck Taylor All Star sneakers?",
+      "questionDate": "2023/06/18 (Sun) 22:29",
+      "answer": "six",
+      "goldTurnIds": [
+        "turn-9efeea6182303475172d264bea561de4",
+        "turn-f379f93e9c648a38de2358ee59bc7cc7"
+      ],
+      "answerSessionIds": [
+        "answer_caf5b52e_1",
+        "answer_caf5b52e_2"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "2e6d26dc",
+      "questionType": "multi-session",
+      "question": "How many babies were born to friends and family members in the last few months?",
+      "questionDate": "2023/05/13 (Sat) 23:55",
+      "answer": "5",
+      "goldTurnIds": [
+        "turn-2b77f907d5b2b9e30356127f72ff70b2",
+        "turn-a0f8327b8ebb79c64a2bcaf17484a600",
+        "turn-d06349514a1d221684108ad1b79ce00b",
+        "turn-6010c63db6126b36f37bba1bb4e6c19e"
+      ],
+      "answerSessionIds": [
+        "answer_fa526fc0_4",
+        "answer_fa526fc0_3",
+        "answer_fa526fc0_1",
+        "answer_fa526fc0_2"
+      ],
+      "sessionCount": 54
+    },
+    {
+      "questionId": "6ae235be",
+      "questionType": "single-session-assistant",
+      "question": "I remember you told me about the refining processes at CITGO's three refineries earlier. Can you remind me what kind of processes are used at the Lake Charles Refinery?",
+      "questionDate": "2023/05/30 (Tue) 23:41",
+      "answer": "Atmospheric distillation, fluid catalytic cracking (FCC), alkylation, and hydrotreating.",
+      "goldTurnIds": [
+        "turn-ad09a48fa5a260fa907aec3dcf86d672"
+      ],
+      "answerSessionIds": [
+        "answer_sharegpt_IUWQYGQ_0"
+      ],
+      "sessionCount": 48
+    },
+    {
+      "questionId": "07b6f563",
+      "questionType": "single-session-preference",
+      "question": "Can you suggest some useful accessories for my phone?",
+      "questionDate": "2023/05/30 (Tue) 21:46",
+      "answer": "The user would prefer suggestions of accessories that are compatible with an iPhone 13 Pro, such as high-quality screen protectors, durable cases, portable power banks, or phone wallet cases. They may not prefer suggestions of accessories that are not compatible with Apple products or do not enhance the functionality or protection of their phone.",
+      "goldTurnIds": [
+        "turn-bbe21d36336328d2a0f5fd2e39af1d6f",
+        "turn-f26f01473f133170b3a4c58928e282b6"
+      ],
+      "answerSessionIds": [
+        "answer_d03098f9"
+      ],
+      "sessionCount": 52
+    },
+    {
+      "questionId": "75499fd8",
+      "questionType": "single-session-user",
+      "question": "What breed is my dog?",
+      "questionDate": "2023/05/30 (Tue) 20:25",
+      "answer": "Golden Retriever",
+      "goldTurnIds": [
+        "turn-8461be6e2cdbb67d5adafc830efc61ee"
+      ],
+      "answerSessionIds": [
+        "answer_723bf11f"
+      ],
+      "sessionCount": 52
+    },
+    {
+      "questionId": "c8090214",
+      "questionType": "temporal-reasoning",
+      "question": "How many days before I bought the iPhone 13 Pro did I attend the Holiday Market?",
+      "questionDate": "2023/12/10 (Sun) 17:17",
+      "answer": "7 days. 8 days (including the last day) is also acceptable.",
+      "goldTurnIds": [
+        "turn-d8247ea6fb31e540a7a939533c789c61",
+        "turn-5f0570abbb94f973429da6f76ae036e3"
+      ],
+      "answerSessionIds": [
+        "answer_70dc7d08_2",
+        "answer_70dc7d08_1"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "18bc8abd",
+      "questionType": "knowledge-update",
+      "question": "What brand of BBQ sauce am I currently obsessed with?",
+      "questionDate": "2023/07/15 (Sat) 07:37",
+      "answer": "Kansas City Masterpiece",
+      "goldTurnIds": [
+        "turn-2044cc1365a650f1b09a42995ab94e1a",
+        "turn-223a7fda446368ca34ee8b0291372419"
+      ],
+      "answerSessionIds": [
+        "answer_fff743f5_1",
+        "answer_fff743f5_2"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "1c549ce4",
+      "questionType": "multi-session",
+      "question": "What is the total cost of the car cover and detailing spray I purchased?",
+      "questionDate": "2023/05/30 (Tue) 23:21",
+      "answer": "$140",
+      "goldTurnIds": [
+        "turn-3da865591e4d3a502a0029dd4db3ba5b",
+        "turn-b246db9203dcb8793829754345c91b8b"
+      ],
+      "answerSessionIds": [
+        "answer_4cb841a8_1",
+        "answer_4cb841a8_2"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "c4f10528",
+      "questionType": "single-session-assistant",
+      "question": "I'm planning to visit Bandung again and I was wondering if you could remind me of the name of that restaurant in Cihampelas Walk that serves a great Nasi Goreng?",
+      "questionDate": "2023/05/30 (Tue) 23:00",
+      "answer": "Miss Bee Providore",
+      "goldTurnIds": [
+        "turn-1753c0b205db33fcb3cf545ae63e896a"
+      ],
+      "answerSessionIds": [
+        "answer_ultrachat_234453"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "1c0ddc50",
+      "questionType": "single-session-preference",
+      "question": "Can you suggest some activities I can do during my commute to work?",
+      "questionDate": "2023/05/30 (Tue) 13:09",
+      "answer": "The user would prefer suggestions related to listening to new podcasts or audiobooks, especially the genre beyond true crime or self-improvement, such as history. They may not be interested in activities that require visual attention, such as reading or watching videos, as they are commuting. The user would not prefer general podcast topics such as true crime or self-improvement, as the user wants to explore other topics.",
+      "goldTurnIds": [
+        "turn-99e4cb07b5238ef95e6a478f4fec82e2",
+        "turn-68c9f7cd9f1b1ad3b44d33bf9d041501"
+      ],
+      "answerSessionIds": [
+        "answer_8da8c7e0"
+      ],
+      "sessionCount": 51
+    },
+    {
+      "questionId": "c14c00dd",
+      "questionType": "single-session-user",
+      "question": "What brand of shampoo do I currently use?",
+      "questionDate": "2023/05/30 (Tue) 19:01",
+      "answer": "Trader Joe's",
+      "goldTurnIds": [
+        "turn-532fcbaca2c218ad9a9088e843138b13"
+      ],
+      "answerSessionIds": [
+        "answer_304511ce"
+      ],
+      "sessionCount": 51
+    },
+    {
+      "questionId": "993da5e2",
+      "questionType": "temporal-reasoning",
+      "question": "How long had I been using the new area rug when I rearranged my living room furniture?",
+      "questionDate": "2023/05/26 (Fri) 17:49",
+      "answer": "One week. Answers ranging from 7 days to 10 days are also acceptable.",
+      "goldTurnIds": [
+        "turn-73271747da80d7d2387f4982b9c5bcb0",
+        "turn-7f604837a33dc3756039b0cf40efbd25"
+      ],
+      "answerSessionIds": [
+        "answer_54f0d6f9_1",
+        "answer_54f0d6f9_2"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "4d6b87c8",
+      "questionType": "knowledge-update",
+      "question": "How many titles are currently on my to-watch list?",
+      "questionDate": "2023/06/03 (Sat) 15:47",
+      "answer": "25",
+      "goldTurnIds": [
+        "turn-4286af0af82042385e2c9579fb372609",
+        "turn-ab24a32ecdf4839f2a6bd452d3ddda4c"
+      ],
+      "answerSessionIds": [
+        "answer_766ab8da_1",
+        "answer_766ab8da_2"
+      ],
+      "sessionCount": 52
+    },
+    {
+      "questionId": "gpt4_2f8be40d",
+      "questionType": "multi-session",
+      "question": "How many weddings have I attended in this year?",
+      "questionDate": "2023/10/15 (Sun) 23:47",
+      "answer": "I attended three weddings. The couples were Rachel and Mike, Emily and Sarah, and Jen and Tom.",
+      "goldTurnIds": [
+        "turn-92d4133f3708175c9deae902c617952a",
+        "turn-382e3166c3f3596ca48a14647f322625",
+        "turn-53447835f008b26ffbea777d98aadb55"
+      ],
+      "answerSessionIds": [
+        "answer_e7b0637e_2",
+        "answer_e7b0637e_1",
+        "answer_e7b0637e_3"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "65240037",
+      "questionType": "single-session-assistant",
+      "question": "I remember you told me to dilute tea tree oil with a carrier oil before applying it to my skin. Can you remind me what the recommended ratio is?",
+      "questionDate": "2023/05/30 (Tue) 23:54",
+      "answer": "The recommended ratio is 1:10, meaning one part tea tree oil to ten parts carrier oil.",
+      "goldTurnIds": [
+        "turn-8e4bb420975e8bf4fc902fdda0134d90"
+      ],
+      "answerSessionIds": [
+        "answer_ultrachat_403752"
+      ],
+      "sessionCount": 51
+    },
+    {
+      "questionId": "1d4e3b97",
+      "questionType": "single-session-preference",
+      "question": "I noticed my bike seems to be performing even better during my Sunday group rides. Could there be a reason for this?",
+      "questionDate": "2024/02/20 (Tue) 23:40",
+      "answer": "The user would prefer responses that reference specific details from their previous interactions, such as the replacement of the bike's chain and cassette, and the use of a new Garmin bike computer. They might prefer explanations that connect these details to the observed improvement in bike performance. The user may not prefer responses that fail to acknowledge these specific details or provide vague, general explanations for the improvement.",
+      "goldTurnIds": [
+        "turn-90c88a7e0042ad2f821d2dfbc586fd48",
+        "turn-419d9ef9bfe431431d043d5a8daa1521"
+      ],
+      "answerSessionIds": [
+        "answer_e6b6353d"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "76d63226",
+      "questionType": "single-session-user",
+      "question": "What size is my new Samsung TV?",
+      "questionDate": "2023/05/30 (Tue) 16:56",
+      "answer": "55-inch",
+      "goldTurnIds": [
+        "turn-23b6742c51f301d6b954f6de6f1e031b"
+      ],
+      "answerSessionIds": [
+        "answer_bbdc7b0a"
+      ],
+      "sessionCount": 48
+    },
+    {
+      "questionId": "gpt4_b5700ca0",
+      "questionType": "temporal-reasoning",
+      "question": "Where did I attend the religious activity last week?",
+      "questionDate": "2023/04/10 (Mon) 13:35",
+      "answer": "the Episcopal Church",
+      "goldTurnIds": [
+        "turn-ca9abd2c3f358739e48de6a27a2a68ff"
+      ],
+      "answerSessionIds": [
+        "answer_a17423e8_1"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "7401057b",
+      "questionType": "knowledge-update",
+      "question": "How many free night's stays can I redeem at any Hilton property with my accumulated points?",
+      "questionDate": "2023/06/16 (Fri) 09:50",
+      "answer": "Two",
+      "goldTurnIds": [
+        "turn-528da810df9e5c5ecb2b5c0c63515525",
+        "turn-09bf210b778c8ee04d58a6ab11073064"
+      ],
+      "answerSessionIds": [
+        "answer_94650bfa_1",
+        "answer_94650bfa_2"
+      ],
+      "sessionCount": 47
+    },
+    {
+      "questionId": "d851d5ba",
+      "questionType": "multi-session",
+      "question": "How much money did I raise for charity in total?",
+      "questionDate": "2023/03/20 (Mon) 23:59",
+      "answer": "$3,750",
+      "goldTurnIds": [
+        "turn-5959178d417b5057d46a1d2b6fe18bc1",
+        "turn-64f7597b81e140a0f1d3dc1ef0953171",
+        "turn-f19fa933681ca0fea4d37ba23613f3e4",
+        "turn-76302e044eea175677faaf199e379307"
+      ],
+      "answerSessionIds": [
+        "answer_5cdf9bd2_2",
+        "answer_5cdf9bd2_1",
+        "answer_5cdf9bd2_3",
+        "answer_5cdf9bd2_4"
+      ],
+      "sessionCount": 46
+    },
+    {
+      "questionId": "89527b6b",
+      "questionType": "single-session-assistant",
+      "question": "I'm going back to our previous conversation about the children's book on dinosaurs. Can you remind me what color was the scaly body of the Plesiosaur in the image?",
+      "questionDate": "2023/05/30 (Tue) 23:39",
+      "answer": "The Plesiosaur had a blue scaly body.",
+      "goldTurnIds": [
+        "turn-da68830d6597e6d465bb476a746881ca"
+      ],
+      "answerSessionIds": [
+        "answer_sharegpt_YkWn1Ne_0"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "0a34ad58",
+      "questionType": "single-session-preference",
+      "question": "I’m a bit anxious about getting around Tokyo. Do you have any helpful tips?",
+      "questionDate": "2023/05/30 (Tue) 22:40",
+      "answer": "The user would prefer responses that utilize their existing resources, such as their Suica card and TripIt app, to provide personalized tips for navigating Tokyo's public transportation. They might not prefer general tips or recommendations that do not take into account their prior preparations.",
+      "goldTurnIds": [
+        "turn-bc899489fbab5fabcb90293ec7e19cdb",
+        "turn-1e2918fd317b0c5fb9253dfa7bb92205"
+      ],
+      "answerSessionIds": [
+        "answer_cebb7159"
+      ],
+      "sessionCount": 42
+    },
+    {
+      "questionId": "dccbc061",
+      "questionType": "single-session-user",
+      "question": "What was my previous stance on spirituality?",
+      "questionDate": "2023/05/30 (Tue) 19:10",
+      "answer": "A staunch atheist",
+      "goldTurnIds": [
+        "turn-f51f28383ea4b2dde656df4b5425c820"
+      ],
+      "answerSessionIds": [
+        "answer_8f276838"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "gpt4_2f56ae70",
+      "questionType": "temporal-reasoning",
+      "question": "Which streaming service did I start using most recently?",
+      "questionDate": "2023/05/26 (Fri) 00:18",
+      "answer": "Disney+",
+      "goldTurnIds": [
+        "turn-4c44e29aa99f34229d560b5334a14b44",
+        "turn-1eaa3ae9840d6b5dc3168a3c5759f1ab",
+        "turn-6a7d94059cc8b0e381d0dec516657977"
+      ],
+      "answerSessionIds": [
+        "answer_7a36e820_2",
+        "answer_7a36e820_3",
+        "answer_7a36e820_1"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "8fb83627",
+      "questionType": "knowledge-update",
+      "question": "How many issues of National Geographic have I finished reading?",
+      "questionDate": "2023/08/14 (Mon) 23:19",
+      "answer": "Five",
+      "goldTurnIds": [
+        "turn-ed05594c47d4ea03ad415793d3f06480",
+        "turn-551ffdc310cb6485a4c71e862b5d97a9",
+        "turn-d1120f96e25a5170f47516bb873a9a0d"
+      ],
+      "answerSessionIds": [
+        "answer_966cecbb_1",
+        "answer_966cecbb_2"
+      ],
+      "sessionCount": 44
+    },
+    {
+      "questionId": "0100672e",
+      "questionType": "multi-session",
+      "question": "How much did I spend on each coffee mug for my coworkers?",
+      "questionDate": "2023/05/30 (Tue) 03:16",
+      "answer": "$12",
+      "goldTurnIds": [
+        "turn-d6890da378409886f25f25bac1d6c442",
+        "turn-05b4d3ae038f69c8a03de1e22bc6691c"
+      ],
+      "answerSessionIds": [
+        "answer_35c9798c_2",
+        "answer_35c9798c_1"
+      ],
+      "sessionCount": 49
+    },
+    {
+      "questionId": "e48988bc",
+      "questionType": "single-session-assistant",
+      "question": "I was looking back at our previous conversation about environmentally responsible supply chain practices, and I was wondering if you could remind me of the company you mentioned that's doing a great job with sustainability?",
+      "questionDate": "2023/05/30 (Tue) 23:26",
+      "answer": "Patagonia",
+      "goldTurnIds": [
+        "turn-728188b4f5177506c95f4ef03e4e2619"
+      ],
+      "answerSessionIds": [
+        "answer_ultrachat_174360"
+      ],
+      "sessionCount": 50
+    },
+    {
+      "questionId": "fca70973",
+      "questionType": "single-session-preference",
+      "question": "I am planning another theme park weekend; do you have any suggestions?",
+      "questionDate": "2023/08/15 (Tue) 23:59",
+      "answer": "The user would prefer theme park suggestions that cater to their interest in both thrill rides and special events, utilizing their previous experiences at Disneyland, Knott's Berry Farm, Six Flags Magic Mountain, and Universal Studios Hollywood as a reference point. They would also appreciate recommendations that highlight unique food experiences and nighttime shows. The user might not prefer suggestions that focus solely on one aspect of theme parks, such as only thrill rides or only family-friendly attractions, and may not be interested in parks that lack special events or unique dining options.",
+      "goldTurnIds": [
+        "turn-5f74e144caddbcd47c781e0b36bd526f"
+      ],
+      "answerSessionIds": [
+        "answer_a1e169b1"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "7527f7e2",
+      "questionType": "single-session-user",
+      "question": "How much did I spend on a designer handbag?",
+      "questionDate": "2023/05/30 (Tue) 23:20",
+      "answer": "$800",
+      "goldTurnIds": [
+        "turn-43f65929d5c941715b4b5c488140c5b9"
+      ],
+      "answerSessionIds": [
+        "answer_7cb94507"
+      ],
+      "sessionCount": 45
+    },
+    {
+      "questionId": "gpt4_4ef30696",
+      "questionType": "temporal-reasoning",
+      "question": "How many days passed between the day I finished reading 'The Nightingale' and the day I started reading 'The Hitchhiker's Guide to the Galaxy'?",
+      "questionDate": "2022/05/01 (Sun) 04:58",
+      "answer": "1 day. 2 days (including the last day) is also acceptable.",
+      "goldTurnIds": [
+        "turn-450949205f96f244c8ad0e3ab1e1fff1",
+        "turn-7fc93a2aa9ccd69739b53763f21fd7bf"
+      ],
+      "answerSessionIds": [
+        "answer_f964cea3_1",
+        "answer_f964cea3_2"
+      ],
+      "sessionCount": 49
+    }
+  ],
+  "contentSha256": "c96846366b9b7807c92cf1b14f770b22e2243e080713d59ca01d488ce94f5c03"
+}

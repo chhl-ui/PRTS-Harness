@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-23（11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-23（T0-b：60 题分层 QA 冻结基准 + 全库 246,607 turn 基线 46.7%（28/60）；11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
 
 ## 0. 初版范围变更
 
@@ -86,6 +86,8 @@
 | V1-18 宿主 vs 自管 | ✅ | ❌ | 冻结（host 74/100、self 0/100） |
 
 **小结**：V1-11 移出后，初版 17 项**全部有实现**；验收全过 **9 项**（含 V1-08）、机制级 1 项（V1-05）、部分 2 项（V1-12 停机权 / V1-16 费用）、未验 5 项。其中 V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。
+
+**T0-b（PLAN-10 标尺节点，2026-11-23 已落地）**：60 题分层 QA 冻结基准 `bench/qa-60-frozen.json`（六题型各 10、`contentSha256=c9684636…`、单测 `test/bench/qa-60-frozen.test.ts` 钉住）+ 全库 246,607 turn 生产装配基线——**准确率 46.7%（28/60）**、自动注入覆盖 22/60、覆盖后答对 16/22，60 题全部有效（错误 0 / 判分无效 0）。口径、切分与偏差见 `docs/memory-eval-inventory-2026-11-14.md` §十；证据 `C:/prts-benchmark/qa-60-baseline-2026-11-23/`。这是 `T1-a` 的启动门（配对净胜 ≥6 题且退化 ≤1 题 + 479 题检索门禁不退化）。
 
 ## B. 等博士（判据是主观认定，无法代做）
 
