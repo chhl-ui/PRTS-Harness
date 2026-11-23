@@ -12,7 +12,7 @@ import {
   openPriestessNoteStore,
   type ProactiveMention,
 } from '../../src/proactive/index.ts'
-import { createClosureSentinel } from '../../src/runtime/closure-sentinel.ts'
+import { createClosureSentinel, evaluateClosureHealth } from '../../src/runtime/closure-sentinel.ts'
 import { createOwnerMutate } from '../../src/runtime/owner-mutate.ts'
 import { createOwnerQuery } from '../../src/runtime/owner-query.ts'
 import { MetaAssetGraph } from '../../src/skills/index.ts'
@@ -241,4 +241,150 @@ test('CS2 owner-query 与 owner-mutate Phase 3 扩展指令全通路联调', asy
   } finally {
     t.cleanup(assets, notes, persona, audit, ledger)
   }
+})
+
+test('CS3 owner-query persona：当前预设 + 预设列表；未配置回 unavailable；persona.switch 后立即可见', async () => {
+  const t = makeTmp('prts-persona-q-')
+  const persona = PersonaStore.open(t.db('persona.sqlite'))
+  try {
+    const bare = createOwnerQuery({ sessionsRoot: join(t.dir, 'sessions'), currentSessionId: () => 's' })
+    const qNone = await bare({ type: 'query', id: 'q0', what: 'persona' })
+    assert.equal(qNone.ok, false)
+    if (!qNone.ok) assert.equal(qNone.error.code, 'unavailable')
+
+    const query = createOwnerQuery({ sessionsRoot: join(t.dir, 'sessions'), currentSessionId: () => 's', persona })
+    const qEmpty = await query({ type: 'query', id: 'q1', what: 'persona' })
+    assert.deepEqual(qEmpty.ok ? qEmpty.data : null, { active: null, presets: [] })
+
+    persona.define(OWNER, { preset: 'prts', core: 'PRTS', style: 'calm' })
+    persona.define(OWNER, { preset: 'priestess', core: 'Priestess', style: 'warm' })
+    persona.switchTo(OWNER, 'prts')
+    const mutate = createOwnerMutate({ persona, currentSessionId: () => 's' })
+    const m = await mutate({ type: 'owner/mutate', id: 'm1', op: 'persona.switch', args: { preset: 'priestess' } })
+    assert.equal(m.ok, true)
+
+    const q = await query({ type: 'query', id: 'q2', what: 'persona' })
+    assert.deepEqual(q.ok ? q.data : null, { active: 'priestess', presets: ['priestess', 'prts'] })
+  } finally {
+    t.cleanup(persona)
+  }
+})
+
+test('CS4 owner-query model 与 owner-mutate model.effort / model.select：热切思考强度与切换预设', async () => {
+  const t = makeTmp('prts-model-qm-')
+  try {
+    let selection: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      reasoningEffort: 'high',
+    }
+    const agents = {
+      get: (id: string) => (id === 's-ui'
+        ? {
+            model: {
+              current: () => selection,
+              select: (sel: { provider: string; model: string; reasoningEffort?: string }) => { selection = sel },
+            },
+          }
+        : undefined),
+    }
+    const patches: Array<{ domain: string; op: string; patch: unknown }> = []
+    const query = createOwnerQuery({
+      sessionsRoot: join(t.dir, 'sessions'),
+      currentSessionId: () => 's-ui',
+      agents,
+      dataRoot: t.dir,
+    })
+    const mutate = createOwnerMutate({
+      agents,
+      dataRoot: t.dir,
+      currentSessionId: () => 's-ui',
+      onPatch: (p) => patches.push({ domain: p.domain, op: p.op, patch: p.patch }),
+    })
+
+    const q0 = await query({ type: 'query', id: 'qm0', what: 'model' })
+    assert.equal(q0.ok, true)
+    if (q0.ok) {
+      const d = q0.data as { profile: string; model: string; reasoningEffort: string; profiles: Array<{ id: string }> }
+      assert.equal(d.profile, 'deepseek')
+      assert.equal(d.model, 'deepseek-chat')
+      assert.equal(d.reasoningEffort, 'high')
+      assert.deepEqual(d.profiles.map((p) => p.id), ['deepseek', 'llama-sage-q4', 'llama-sage-q8'])
+    }
+
+    const mBad = await mutate({ type: 'owner/mutate', id: 'm-bad', op: 'model.effort', args: { effort: 'turbo' } })
+    assert.equal(mBad.ok, false)
+    if (!mBad.ok) assert.equal(mBad.error.code, 'bad-request')
+
+    const mEff = await mutate({ type: 'owner/mutate', id: 'm-eff', op: 'model.effort', args: { effort: 'max' } })
+    assert.equal(mEff.ok, true)
+    assert.equal(selection.reasoningEffort, 'max')
+
+    const mRoute = await mutate({ type: 'owner/mutate', id: 'm-rt', op: 'model.select', args: { model: 'deepseek-v4-pro', reasoningEffort: 'low' } })
+    assert.equal(mRoute.ok, true)
+    assert.equal(selection.model, 'deepseek-v4-pro')
+    assert.equal(selection.reasoningEffort, 'low')
+
+    const mProf = await mutate({ type: 'owner/mutate', id: 'm-pf', op: 'model.select', args: { profile: 'llama-sage-q4' } })
+    assert.equal(mProf.ok, true)
+    if (mProf.ok) {
+      const d = mProf.data as { profile: string; needsRestart: boolean }
+      assert.equal(d.profile, 'llama-sage-q4')
+      assert.equal(d.needsRestart, true)
+    }
+
+    const q1 = await query({ type: 'query', id: 'qm1', what: 'model' })
+    assert.equal(q1.ok, true)
+    if (q1.ok) {
+      const d = q1.data as { profile: string; model: string; reasoningEffort: string }
+      assert.equal(d.profile, 'llama-sage-q4')
+    }
+    assert.equal(patches.every((p) => p.domain === 'model'), true)
+  } finally {
+    t.cleanup()
+  }
+})
+
+test('CS5 世界模型冲突率排除多值集合槽与 24h 窗口外历史演变，保留近期单值震荡检测', () => {
+  const dayMs = 24 * 60 * 60 * 1000
+  const now = 10 * dayMs
+  const base: Omit<WorldStateRow, 'stateId' | 'slotKey' | 'status' | 'currentValue' | 'validFromMs' | 'updatedAtMs'> = {
+    scope: 'prts',
+    origin: 'live',
+    subject: '博士',
+    previousStateId: null,
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    pinned: false,
+    sourceTrust: 'local',
+    sourceTurnIds: ['t1'],
+    sourceFactIds: ['f1'],
+    retiredAtMs: null,
+  }
+
+  // 1) 多值集合槽（搜索工具、原始数据记录）多条 active + 窗口外单值演变 → 冲突率应为 0
+  const cleanRows: WorldStateRow[] = [
+    { ...base, stateId: 'w1', slotKey: '搜索工具', status: 'active', currentValue: 'curl', validFromMs: now - 1000, updatedAtMs: now },
+    { ...base, stateId: 'w2', slotKey: '搜索工具', status: 'active', currentValue: 'grep', validFromMs: now - 500, updatedAtMs: now },
+    { ...base, stateId: 'w3', slotKey: '原始数据记录', status: 'active', currentValue: '16份', validFromMs: now - 1000, updatedAtMs: now },
+    { ...base, stateId: 'w4', slotKey: '原始数据记录', status: 'active', currentValue: 'C:\\prts-data', validFromMs: now - 500, updatedAtMs: now },
+    { ...base, stateId: 'w5', slotKey: '输出格式', status: 'retired', currentValue: '一句话', validFromMs: now - 5 * dayMs, updatedAtMs: now },
+    { ...base, stateId: 'w6', slotKey: '输出格式', status: 'retired', currentValue: '两字', validFromMs: now - 4 * dayMs, updatedAtMs: now },
+    { ...base, stateId: 'w7', slotKey: '输出格式', status: 'retired', currentValue: '原文', validFromMs: now - 3 * dayMs, updatedAtMs: now },
+    { ...base, stateId: 'w8', slotKey: '输出格式', status: 'active', currentValue: '300字内', validFromMs: now - 2 * dayMs, updatedAtMs: now },
+  ]
+  const repClean = evaluateClosureHealth({ worldStates: () => cleanRows, now: () => now })
+  assert.equal(repClean.metrics.worldModelConflictRate, 0)
+  assert.equal(repClean.alerts.some((a) => a.metric === 'world-model-conflict'), false)
+
+  // 2) 单值槽在 24h 内发生 >= 3 次不同值切换 → 准确告警
+  const oscRows: WorldStateRow[] = [
+    ...cleanRows,
+    { ...base, stateId: 'w9', slotKey: '当前模型', status: 'retired', currentValue: 'A', validFromMs: now - 3600_000, updatedAtMs: now },
+    { ...base, stateId: 'w10', slotKey: '当前模型', status: 'retired', currentValue: 'B', validFromMs: now - 1800_000, updatedAtMs: now },
+    { ...base, stateId: 'w11', slotKey: '当前模型', status: 'active', currentValue: 'C', validFromMs: now - 60_000, updatedAtMs: now },
+  ]
+  const repOsc = evaluateClosureHealth({ worldStates: () => oscRows, now: () => now })
+  assert.equal(repOsc.metrics.worldModelConflictRate, 0.25)
+  assert.equal(repOsc.alerts.some((a) => a.metric === 'world-model-conflict'), true)
 })

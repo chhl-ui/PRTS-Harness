@@ -8,6 +8,7 @@
  * 4. **主动回忆忽略率**（提示调节人格主动节奏）。
  */
 import type { InjectionRecord, WorldStateRow } from '../memory/types.ts'
+import { isAdditiveWorldSlot } from '../memory/world-model.ts'
 import type { ProactiveMention, SilenceBudget } from '../proactive/index.ts'
 
 export type SentinelSeverity = 'info' | 'warn' | 'critical'
@@ -52,6 +53,8 @@ export interface ClosureSentinelThresholds {
   cacheCriticalDropThreshold?: number
   worldModelConflictWarn?: number
   worldModelConflictCritical?: number
+  /** 单值槽高频震荡的统计时间窗（毫秒，默认 24 小时）。只在此窗口内出现 >= 3 个不同值才判震荡。 */
+  worldModelOscillationWindowMs?: number
   assemblyDropWarn?: number
   proactiveIgnoreWarn?: number
   proactiveStreakWarn?: number
@@ -95,6 +98,7 @@ export function evaluateClosureHealth(
   const cacheCriticalDropThreshold = thresholds.cacheCriticalDropThreshold ?? 0.45
   const worldConflictWarn = thresholds.worldModelConflictWarn ?? 0.15
   const worldConflictCritical = thresholds.worldModelConflictCritical ?? 0.3
+  const worldOscillationWindowMs = Math.max(0, thresholds.worldModelOscillationWindowMs ?? 24 * 60 * 60 * 1000)
   const assemblyDropWarn = thresholds.assemblyDropWarn ?? 0.35
   const proactiveIgnoreWarn = thresholds.proactiveIgnoreWarn ?? 0.6
   const proactiveStreakWarn = thresholds.proactiveStreakWarn ?? 3
@@ -205,18 +209,28 @@ export function evaluateClosureHealth(
   }
 
   // 2. 世界模型冲突率
+  // - 集合类/多值并存槽（isAdditiveWorldSlot）：多条 active 与历史演进属正常累积，不判冲突；
+  // - 单值槽：同槽多活（activeCount >= 2）或最近时间窗内高频震荡（recentValues.size >= 3）判为冲突。
   const states = safeCall(() => deps.worldStates?.(), [] as WorldStateRow[])
-  const slotGroups = new Map<string, { activeCount: number; values: Set<string> }>()
+  const slotGroups = new Map<string, { additive: boolean; activeCount: number; recentValues: Set<string> }>()
   for (const st of states) {
     const key = `${st.subject.trim().toLowerCase()}\u0000${st.slotKey.trim().toLowerCase()}`
-    const g = slotGroups.get(key) ?? { activeCount: 0, values: new Set<string>() }
+    const g = slotGroups.get(key) ?? {
+      additive: isAdditiveWorldSlot(st.slotKey),
+      activeCount: 0,
+      recentValues: new Set<string>(),
+    }
     if (st.status === 'active') g.activeCount += 1
-    g.values.add(st.currentValue.trim().toLowerCase())
+    const changedAtMs = st.validFromMs ?? st.updatedAtMs
+    if (nowMs - changedAtMs <= worldOscillationWindowMs) {
+      g.recentValues.add(st.currentValue.trim().toLowerCase())
+    }
     slotGroups.set(key, g)
   }
   let conflictedSlots = 0
   for (const g of slotGroups.values()) {
-    if (g.activeCount >= 2 || g.values.size >= 3) {
+    if (g.additive) continue
+    if (g.activeCount >= 2 || g.recentValues.size >= 3) {
       conflictedSlots += 1
     }
   }
