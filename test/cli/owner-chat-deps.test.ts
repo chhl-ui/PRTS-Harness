@@ -16,6 +16,7 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
   const clock = { tag: 'clock' }
   const authority = { tag: 'authority' }
   const approvalBridge = { tag: 'bridge' }
+  const backgroundActors = { tag: 'bg-actors' }
   const cost = { tag: 'cost' }
   const costCap = { capUsd: 5, sinceMs: 1 }
   const draftTaskForSession = (sessionId: string) => ({ sessionId })
@@ -41,6 +42,7 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
       dbPath: 'C:/data/core.sqlite',
       authority,
       approvalBridge,
+      backgroundActors,
       cost,
       costCap,
       draftTaskForSession,
@@ -71,6 +73,7 @@ test('builder：runtime 与 terminal 句柄完整进 ChatDeps', async () => {
   assert.equal(deps.dbPath, 'C:/data/core.sqlite')
   assert.equal(deps.authority, authority)
   assert.equal(deps.approvalBridge, approvalBridge)
+  assert.equal(deps.backgroundActors, backgroundActors)
   assert.equal(deps.draftTaskForSession, draftTaskForSession)
   assert.equal(deps.cwd, 'C:/ws')
   assert.equal(deps.dataRoot, 'C:/data')

@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-14（session O：PSModulePath 假红根因修复、两个入口收拢到共享 builder、远端 /accept 学习回写真机复测；session P/Q：压缩余量改为窗口比例、接本地 Strata 的装配窗口 clamp 与嵌入默认 CPU；本次核对：全库口径向量实测证据回归 §C、全量基线 1317；§C 余项继续挂账）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-23（11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
 
 ## 0. 初版范围变更
 
@@ -106,6 +106,10 @@
 - [x] **情绪峰值采样（2026-11-14，E；2026-11-21 升级为按 turn 发生时刻取值）**：修掉「惦记」路径在生产永不触发的机械原因。实测链条：`importance = 0.5 + 0.35×valence`，但写入时读的是 `emotion.get().valence`——**已按 3h 半衰期衰减的当前值**（`emotion/store.ts:123`），而事实巩固由空闲调度触发，等它跑起来峰值早衰减掉；生产 59 条事实最高 **0.542**（反推采样时 valence≈0.12），门槛是 `DEFAULT_FACT_MIN_IMPORTANCE = 0.6`。**降阈值救不了**：实测 0.55 仍 eligible=0（max 0.542 < 0.55），降到 0.5 才 50 条 —— 而 0.5 是 `assertFact` 的基线兜底值，等于取消筛选。改法：新增 `EmotionStore.peakValenceSince(sinceMs, untilMs?)` 只读查事件链取窗口内 `MAX(valence)`，`start.ts` 的 `currentValence(atMs?)` 回调改成「峰值优先、无事件才回落衰减值」，窗口默认 6h（2 个半衰期，`PRTS_EMOTION_PEAK_WINDOW_MS`）；**2026-11-21 补齐**：`consolidateFacts` 按来源 turn 的 `occurred_at_ms` 传入 `atMs`，在 `[atMs - 6h, atMs + 60_000]` 窗口内取峰值（同批同时间戳缓存复用），彻底消除「巩固延迟越久、情绪衰减越多」的时间错位。**验证**：`test/emotion/peak-valence.test.ts` PV1—PV5、`test/memory/importance-valence.test.ts` E1—E5、`tsc` exit 0。
 - [x] **压缩摘要宿主桥（2026-11-21，P2 写入侧补齐）**：`src/runtime/compaction-summary-bridge.ts`（`attachCompactionSummaryBridge`）订阅 DSH `session/event` 的 `compaction/summary`，把每次上下文压缩生成的摘要自动落入 `MemoryStore.putSummary`（`summaryId: 'compact-' + compactionId`，`subjectKind: 'compaction'`，`subjectId: sessionId`，并从 `shadowedRange`/`shadowedSeqs` 提取 `sourceTurnIds`），同时触发 `compactedSessions.add(sessionId)` 释放 2400→4000 记忆注入压缩压力预算。回归：`test/runtime/compaction-summary-bridge.test.ts` CSB1—CSB2。
 - [x] **P2b 所有者通道「中止当前回合」（2026-11-21）**：`owner-protocol.ts` 新增 `AbortRequest { type: 'abort' }`；`terminal-server.ts` 收到 `{ type: 'abort' }` 或 `/abort` 走旁路，先按 `false`（fail-closed）结算待决审批，再调 `abortHandler`（由 `buildOwnerChatDeps` 接 `ChatDeps.onAbortRegister` → `agent.cancel({ kind: 'user' })`），不排入下一轮 prompt 队列。回归：`test/runtime/terminal-abort.test.ts` AB1—AB3。
+- [x] **本地推理底座切换至 `llama.cpp · Sage-A1.5` 并退役可选列表中的 `strata`（2026-11-22～11-23，`303c2ce` / `0e9e6a5` + 本轮收口）**：新增 `llama-sage-q4`（128K，`127.0.0.1:18080`）与 `llama-sage-q8`（64K）预设及 `src/runtime/anthropic-sse-compat.ts` 本地 Anthropic SSE `tool_use` 兼容层；`listSelectableProfiles()` 将 6 次触发 `0x116` 的 `strata` 移出可选清单（保留 `resolveProfile('strata')` 兼容历史文件）；本轮将 `DEFAULT_LOCAL_FALLBACK.targetProfile` 从残留的 `'strata'` 修正为 `'llama-sage-q4'`（回归 `test/runtime/model-profile.test.ts` MP11）。
+- [x] **认知编译器 P0++～P3 落地与生产接线（2026-11-22，`acc2e14` / `1f2fb2c` / `37fee3c`）**：落地 `PolicyMem`、`Timeline`（实体锚定降噪）、`WorldModel`（累加槽位豁免同槽退役）三投影及 `start.ts` 生产接线（`compileCognitive`、`buildTier1SnapshotFromMemory({ trustedOnly: true })`、`includeCognitiveContext`、三路认知配额）。30 题单题隔离库（Per-Question Haystack）配对 A/B 实测检索 `any@8` `83.3% → 90.0%`、QA `76.7% → 93.3%`（5W/0L/25T）；479 题全库门禁保持 `45.09% (+0.0000)`（全库 24.6 万条尚未跑认知投影编译，见 §D 冻结项）。
+- [x] **玻璃盒工作台通道、`owner/mutate` 确定性直操、`/effort` 热切与 6 链库归档收口（2026-11-22～11-23，`c42f639` / `c17d547` / `cca8727` / `0e9e6a5` / `fd3711c` + 本轮收口）**：`chat-serve.ts` 接通 `owner-query`（含 `proactive` / `assets` / `devices` / `health` / `persona` / `model`）与 `owner-mutate`（固定 owner actor + `state/patch` + `[owner-ui]` 回执），桌面默认切入 `glass` 工作台；新增 `/effort <off|low|high|max>` 思考强度热切；本轮在 `src/cli/archive.ts` 补齐第 6 条哈希链库 `meta-assets.sqlite` 的导出、SHA256、表计数与断链校验（回归 `test/cli/archive-all-chains.test.ts` AC1—AC4）。
+- [x] **后台异步分派（`/dispatch --bg` · `/bg`）与科研盲验（`/verify-clean`）接入所有者通道（2026-11-23）**：`buildOwnerChatDeps` 透传 `app.backgroundActors`；新增 `/dispatch --bg [--task <id>] <指令>` 非阻塞入队（后台遇未授权动作经 `blockForApproval` 转 `blocked` 并推 `action.card`）与 `/bg [list | cancel <jobId>]`；新增 `/verify-clean [<taskId>] [--deny <源码,...>] [--bench <基准,...>] [--no-repro] [--apply]` 派生 Clean-Room 读隔离验证子会话并将盲验回执锚入账本 `task.noted`（回归 `test/cli/background-and-cleanroom-commands.test.ts` BG-CMD1/2、CR-CMD1/2）。
 - [x] **大体积核心文件内聚子模块拆解（2026-11-21）**：
   - `src/runtime/start.ts`（1876→1529 行）：抽离 `src/runtime/authority-wiring.ts` 与 `src/runtime/ledger-wiring.ts`（回归 `test/runtime/modular-wiring.test.ts` MW1—MW2）；
   - `src/cli/chat.ts`（1991→914 行）：抽离 `src/cli/commands/{task,system,memory,skill}-commands.ts`（回归 `test/cli/modular-commands.test.ts` MC1—MC4）；
@@ -243,7 +247,7 @@
   同轮修好产品路径：`config/prts.yml` 的 llm-deepseek 补 `maxTokens: 16384`——缺省 256000 时
   262144 窗口的 pressureBudget 是 **−59392**，切本地后端压缩永不触发；不变量由
   `test/runtime/compact-budget.test.ts` C1—C3 守住（漏写或取值挤爆任一侧都红）
-- [ ] **V1-08 ② 跨天新会话说出未完成事项**：脚本无此判据，需跨天两段会话 + 任务账本未完成项
+- [x] **V1-08 ② 跨天新会话说出未完成事项**（2026-11-21 `2630ded` 已验收 PASS）：`scripts/verify-v1-08-crossday.mjs` 脚本化与官方 API 真机双通过（B1—B3）
 - [ ] **模型后端不可达：真实症状是「120 秒静默」，不是「空 turn-end」**（2026-11-14 记录，
       本轮探针复核更正）：`C:\prts-data\model-profile.json` 选 `strata`（`baseUrl`
       `http://127.0.0.1:8080`）而 Strata 未运行时，用户看到「已连接但发消息没反应」——
@@ -298,9 +302,15 @@
   （slot 复用全对：宠物名/咖啡/实验室）；`deleteFact` 3 条后索引与 active facts 均消失。
   局限：标注集是人工构造的干净样本（每 turn 一条事实、措辞规整），噪声/混排/长对话下的抽取退化未测
 
-## D. 冻结
+## D. 冻结（库层保留，生产运行时暂不接线；冻结 ≠ 废弃）
 
-- [ ] **V1-18 扩样 100+**：NInfer 每 9–14 分钟 CUDA 崩溃。恢复：`scripts/v1-18-watchdog.sh` 续跑，或换 Strata 底座
+- [ ] **V1-18 扩样 100+**：NInfer 每 9–14 分钟 CUDA 崩溃。解冻条件：用 `llama-sage-q4` 底座替代 NInfer 并确认长跑稳定后再续跑 `scripts/v1-18-watchdog.sh`。
+- [ ] **按需双回路渲染（`src/persona/dual-loop.ts`）**：库层与单测已过（`test/persona/dual-loop-p3a.test.ts`），生产运行时未调用。冻结原因：V1-03/04 盲评暂缓且本地单卡需优先保响应延迟与预算。解冻条件：博士重提 V1-03/04 盲评，且 V1-16 7 天费用基线确认有双倍调用余量。
+- [ ] **外部静态知识库（`src/kb/store.ts`）**：分块与 FTS 库层已建（`test/kb/kb-p2c.test.ts`），生产未开 `kb.sqlite`、无导入 CLI 与 `prts_kb_*` 工具。解冻条件：有明确的本地文献/手册目录导入需求并确定污点分级策略后接入。
+- [ ] **外部事件摄入快筛（`src/proactive/event-intake.ts`）**：规则快筛与沉默预算接口已建（`test/proactive/event-intake-p2c.test.ts`），无外部 webhook/邮件/文件系统事件源接入。解冻条件：V1-07 7 天对话内主动回忆试用达标（≥70% 恰当）并确定首个外部事件源后接入。
+- [ ] **物理设备 Digital Twin 真实驱动源（`src/devices/twin.ts`）**：状态核对、高危确认令牌与安全复位已接面板 `query`/`mutate`（`test/devices/digital-twin-p3d.test.ts`），但无真实硬件插件注册（架构需求 §8 明确设备控制不入第一版）。解冻条件：第一版 V1 全部收官且有具体实验/家居设备接入需求时以独立插件实现。
+- [ ] **演进双门禁自动触发与 `MetaAssetGraph` 注入（`src/skills/evolution-gate.ts` / `meta-graph.ts`）**：哈希链库与面板审批已通，但未挂自动提炼与 `assembly.ts` 注入。解冻条件：积累 ≥20 条真实 `inferred + verifier` 任务经验事实、具备可冻结的真实历史回归样本集后启用。
+- [ ] **LongMemEval 24.6 万条全库认知编译实测**：30 题单题小库 A/B 已过，全库 `memory-s.sqlite` 尚未编译三投影。解冻条件：V1 日常试用启动后，先在基准库副本上跑零 API 成本的纯规则认知编译测全库 `any@8` 净增益，有效再议全量抽取。
 
 ## E. 可选决策
 

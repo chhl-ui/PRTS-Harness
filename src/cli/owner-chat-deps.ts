@@ -36,6 +36,7 @@ import type { SkillStore } from '../skills/index.ts'
 import type { EmotionStore } from '../emotion/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { ApprovalBridge } from '../runtime/start.ts'
+import type { BackgroundActorPool } from '../runtime/background-actors.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { CostCapConfig } from '../cost/gate.ts'
@@ -53,6 +54,7 @@ export interface OwnerChatApp {
   dbPath: string
   authority?: Authority
   approvalBridge?: ApprovalBridge
+  backgroundActors?: BackgroundActorPool
   draftTaskForSession?: (sessionId: string) => unknown
   /** V1-16：`/cost` 的观察位与额度闸门（运行时打不开费用库时为 undefined）。 */
   cost?: CostStore
@@ -114,6 +116,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     dbPath: app.dbPath,
     authority: app.authority,
     approvalBridge: app.approvalBridge,
+    backgroundActors: app.backgroundActors,
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
     onSessionChange,

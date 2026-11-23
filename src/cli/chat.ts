@@ -28,6 +28,7 @@ import {
 } from '../runtime/session-retention.ts'
 import { dispatchTasks } from '../runtime/dispatcher.ts'
 import type { Authority } from '../authority/index.ts'
+import type { BackgroundActorPool } from '../runtime/background-actors.ts'
 import type { ApprovalBridge } from '../runtime/start.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
 import { checkCostGate, type CostCapConfig } from '../cost/gate.ts'
@@ -42,8 +43,9 @@ import {
 } from './commands/system-commands.ts'
 import { runSkill } from './commands/skill-command.ts'
 import {
-  describeOpenTasks, renderTaskLine, runAccept, runBudget, runCancel, runReject,
-  runStepEnd, runStepRetry, runTaskApprove, runTaskBind, runTaskCommand, runTasks,
+  describeOpenTasks, renderTaskLine, runAccept, runBackgroundJobs, runBudget, runCancel,
+  runCleanVerify, runDispatchBackground, runReject, runStepEnd, runStepRetry, runTaskApprove,
+  runTaskBind, runTaskCommand, runTasks,
 } from './commands/task-commands.ts'
 export { describeOpenTasks, renderTaskLine } from './commands/task-commands.ts'
 
@@ -287,6 +289,8 @@ export interface ChatDeps {
   authority?: Authority
   /** E3 审批桥：按 callId 取 pre-execute 暂存的 capabilities。 */
   approvalBridge?: ApprovalBridge
+  /** ADR-04 后台 Actor 池：`/dispatch --bg` 与 `/bg` 使用。 */
+  backgroundActors?: BackgroundActorPool
   /**
    * `/dispatch` 的分派参数（Router 侧一次性分派，worker 只回摘要）。
    * 未提供时该命令明确报不可用——不静默忽略，也不猜 provider/model。
@@ -680,6 +684,14 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         await runTasks(deps, line.slice('/tasks'.length).trim())
         continue
       }
+      if (line === '/verify-clean' || line.startsWith('/verify-clean ')) {
+        await runCleanVerify(deps, line.slice('/verify-clean'.length).trim(), sessionId, costBlocked)
+        continue
+      }
+      if (line === '/bg' || line.startsWith('/bg ')) {
+        await runBackgroundJobs(deps, line.slice('/bg'.length).trim())
+        continue
+      }
       // ---- Wave 3：会话表（live ∪ disk），只读 ----
       // 保留策略执行口：/sessions prune [天数] [--yes]（先列计划，带 --yes 才删）。
       if (line === '/sessions prune' || line.startsWith('/sessions prune ')) {
@@ -810,7 +822,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         deps.onIdle?.()
         continue
       }
-      // ---- Wave 3 分派器：Router 侧把任务交给 worker，只回摘要 ----
+      // ---- Wave 3 分派器：Router 侧把任务交给 worker，只回摘要（--bg 走异步后台 Actor 池）----
+      if (line === '/dispatch --bg' || line.startsWith('/dispatch --bg ')) {
+        await runDispatchBackground(deps, line.slice('/dispatch --bg'.length).trim(), sessionId, costBlocked)
+        continue
+      }
       if (line === '/dispatch' || line.startsWith('/dispatch ')) {
         const task = line.slice('/dispatch'.length).trim()
         if (task === '') {

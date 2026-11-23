@@ -4,7 +4,9 @@
  * `/budget`、`/step-retry`、`/step-end`，以及 `renderTaskLine` / `describeOpenTasks`
  * 与验收结局→情感/经验事实（DESIGN-05 / DESIGN-08）回写。
  */
+import { resolve } from 'node:path'
 import type { Ledger, TaskSnapshot } from '../../ledger/index.ts'
+import { runCleanRoomVerification } from '../../runtime/clean-room-verifier.ts'
 import { createEmotionSignals } from '../../runtime/emotion-signals.ts'
 import { selectOutcomeMood, type OutcomeMoodSelection } from '../../runtime/emotion-skill-outcome.ts'
 import { buildExperienceFact, type ExperienceSkill } from '../../runtime/memory-experience.ts'
@@ -351,7 +353,273 @@ export async function runTasks(deps: ChatDeps, arg = ''): Promise<void> {
   } else {
     deps.out(all ? `[prts] 全部任务 ${tasks.length} 个：\n` : `[prts] 未结任务 ${tasks.length} 个：\n`)
     for (const t of tasks) deps.out(renderTaskLine(t, ledger.steps(t.id)) + '\n')
-    deps.out('  裁决：/accept <id> · /reject <理由> · /cancel <id>；步骤收口：/step-retry · /step-end\n')
+    deps.out('  裁决：/accept <id> · /reject <理由> · /cancel <id> · /verify-clean <id>；步骤收口：/step-retry · /step-end\n')
+  }
+  deps.onIdle?.()
+}
+
+/**
+ * `/dispatch --bg [--task <taskId>] <后台指令>`：
+ * 提交异步后台子会话作业（ADR-04 / P1-f），立即非阻塞返回；遇越界动作账本转 `blocked` 并推 `action.card`。
+ */
+export async function runDispatchBackground(
+  deps: ChatDeps,
+  arg: string,
+  sessionId: string,
+  costBlocked: () => boolean,
+): Promise<void> {
+  if (deps.backgroundActors === undefined || deps.ledger === undefined) {
+    deps.out('[prts] 未配置后台 Actor 池或任务账本，/dispatch --bg 不可用\n')
+    deps.onIdle?.()
+    return
+  }
+  let rest = arg.trim()
+  let explicitTaskId = ''
+  if (rest === '--task' || rest.startsWith('--task ')) {
+    const afterFlag = rest.slice('--task'.length).trim()
+    const spaceIdx = afterFlag.search(/\s/)
+    if (spaceIdx <= 0) {
+      deps.out('[prts] 用法：/dispatch --bg [--task <taskId>] <后台指令>（状态查询：/bg）\n')
+      deps.onIdle?.()
+      return
+    }
+    explicitTaskId = afterFlag.slice(0, spaceIdx).trim()
+    rest = afterFlag.slice(spaceIdx + 1).trim()
+  }
+  if (rest === '') {
+    deps.out('[prts] 用法：/dispatch --bg [--task <taskId>] <后台指令>（状态查询：/bg）\n')
+    deps.onIdle?.()
+    return
+  }
+  if (costBlocked()) {
+    deps.onIdle?.()
+    return
+  }
+  try {
+    const owner = { kind: 'owner' } as const
+    let targetTask: TaskSnapshot
+    if (explicitTaskId !== '') {
+      targetTask = deps.ledger.get(explicitTaskId as never)
+      if (targetTask.phase !== 'active') {
+        throw new Error(`任务 ${targetTask.id} 当前处于 '${targetTask.phase}'，必须是 'active'`)
+      }
+    } else {
+      const bound = deps.ledger.taskForSession(sessionId)
+      if (bound !== undefined) {
+        if (bound.phase !== 'active') {
+          throw new Error(`当前会话绑定任务 ${bound.id} 处于 '${bound.phase}'，请先恢复 active 或显式传 --task <taskId>`)
+        }
+        targetTask = bound
+      } else {
+        const created = deps.ledger.create(owner, {
+          title: rest.length > 60 ? `${rest.slice(0, 60)}…` : rest,
+          objective: rest,
+          acceptance: { kind: 'owner-confirm' },
+        })
+        targetTask = deps.ledger.activate(owner, { id: created.id, revision: created.revision })
+      }
+    }
+    const job = deps.backgroundActors.submit({
+      taskId: targetTask.id,
+      prompt: rest,
+      parentSessionId: sessionId,
+    })
+    deps.out(
+      `[prts] 已提交后台任务：job=${job.jobId} · task=${job.taskId} · session=${job.sessionId}（状态：${job.status}；查看：/bg）\n`,
+    )
+  } catch (error) {
+    deps.out(`[prts] 提交后台任务失败：${error instanceof Error ? error.message : String(error)}\n`)
+  }
+  deps.onIdle?.()
+}
+
+/** `/bg [list | cancel <jobId>]`：查看或取消后台 Actor 池中的作业。 */
+export async function runBackgroundJobs(deps: ChatDeps, arg: string): Promise<void> {
+  const pool = deps.backgroundActors
+  if (pool === undefined) {
+    deps.out('[prts] 未配置后台 Actor 池，/bg 不可用\n')
+    deps.onIdle?.()
+    return
+  }
+  const trimmed = arg.trim()
+  if (trimmed === '' || trimmed === 'list') {
+    const jobs = pool.list()
+    if (jobs.length === 0) {
+      deps.out('[prts] 当前没有后台作业记录（提交：/dispatch --bg <指令>）\n')
+    } else {
+      deps.out(`[prts] 后台作业 ${jobs.length} 个：\n`)
+      for (const j of jobs) {
+        const detail = j.actionCard !== undefined
+          ? `阻塞待批：${j.actionCard.tool} (${j.actionCard.reason})`
+          : j.error !== undefined
+            ? `错误：${j.error}`
+            : j.summary !== undefined && j.summary.trim() !== ''
+              ? j.summary.trim().split('\n')[0]!.slice(0, 50)
+              : j.prompt.slice(0, 40)
+        deps.out(`  ${j.jobId}  ${j.status.padEnd(10)} ${j.taskId}  ${detail}\n`)
+      }
+      deps.out('  取消排队/运行中作业：/bg cancel <jobId>；解除阻塞：批准动作卡或 /task-approve · 工作台直操\n')
+    }
+    deps.onIdle?.()
+    return
+  }
+  if (trimmed === 'cancel' || trimmed.startsWith('cancel ')) {
+    const jobId = trimmed.slice('cancel'.length).trim()
+    if (jobId === '') {
+      deps.out('[prts] 用法：/bg cancel <jobId>\n')
+      deps.onIdle?.()
+      return
+    }
+    const ok = pool.cancel(jobId)
+    if (ok) deps.out(`[prts] 已取消后台作业 ${jobId}\n`)
+    else deps.out(`[prts] 未找到可取消的活跃后台作业 ${jobId}\n`)
+    deps.onIdle?.()
+    return
+  }
+  deps.out('[prts] 用法：/bg [list | cancel <jobId>]\n')
+  deps.onIdle?.()
+}
+
+function splitCsvPaths(raw: string, workspace: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s !== '')
+    .map((p) => resolve(workspace, p))
+}
+
+/**
+ * `/verify-clean [<taskId>] [--deny <源码路径,...>] [--bench <基准路径,...>] [--no-repro] [--apply]`：
+ * 派生受 Clean-Room 读隔离屏障保护的独立验证子会话核验科研产物（ADR-06 / E5），将回执写入任务账本。
+ */
+export async function runCleanVerify(
+  deps: ChatDeps,
+  arg: string,
+  sessionId: string,
+  costBlocked: () => boolean,
+): Promise<void> {
+  if (deps.ledger === undefined || deps.authority === undefined || deps.dispatch === undefined) {
+    deps.out('[prts] 未配置账本、授权器或分派参数，/verify-clean 不可用\n')
+    deps.onIdle?.()
+    return
+  }
+  const tokens = arg.trim() === '' ? [] : arg.trim().split(/\s+/)
+  let explicitTaskId = ''
+  let applyRuling = false
+  let noRepro = false
+  const denyPaths: string[] = []
+  const benchPaths: string[] = []
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tk = tokens[i]!
+    if (tk === '--apply') {
+      applyRuling = true
+    } else if (tk === '--no-repro') {
+      noRepro = true
+    } else if (tk === '--deny') {
+      const next = tokens[i + 1]
+      if (next === undefined || next.startsWith('--')) {
+        deps.out('[prts] 用法：/verify-clean [<taskId>] [--deny <源码路径,...>] [--bench <基准路径,...>] [--no-repro] [--apply]\n')
+        deps.onIdle?.()
+        return
+      }
+      denyPaths.push(...splitCsvPaths(next, deps.dispatch.workspace))
+      i += 1
+    } else if (tk === '--bench') {
+      const next = tokens[i + 1]
+      if (next === undefined || next.startsWith('--')) {
+        deps.out('[prts] 用法：/verify-clean [<taskId>] [--deny <源码路径,...>] [--bench <基准路径,...>] [--no-repro] [--apply]\n')
+        deps.onIdle?.()
+        return
+      }
+      benchPaths.push(...splitCsvPaths(next, deps.dispatch.workspace))
+      i += 1
+    } else if (tk.startsWith('--')) {
+      deps.out(`[prts] 未知选项 ${tk}；用法：/verify-clean [<taskId>] [--deny <源码路径,...>] [--bench <基准路径,...>] [--no-repro] [--apply]\n`)
+      deps.onIdle?.()
+      return
+    } else if (explicitTaskId === '') {
+      explicitTaskId = tk
+    } else {
+      deps.out('[prts] 用法：/verify-clean [<taskId>] [--deny <源码路径,...>] [--bench <基准路径,...>] [--no-repro] [--apply]\n')
+      deps.onIdle?.()
+      return
+    }
+  }
+
+  try {
+    const ref = targetRef(deps, explicitTaskId, sessionId)
+    const snap = deps.ledger.get(ref.id)
+    const evidence = deps.ledger.evidence(snap.id)
+    const artifactPaths = [...new Set(evidence.map((ev) => resolve(deps.dispatch!.workspace, ev.artifactPath)))]
+    if (artifactPaths.length === 0) {
+      deps.out(`[prts] 盲验失败：任务 ${snap.id} 尚无任何已登记产物证据（evidence 为空）\n`)
+      deps.onIdle?.()
+      return
+    }
+    if (costBlocked()) {
+      deps.onIdle?.()
+      return
+    }
+    const firstTolerance = evidence.find((ev) => ev.repro?.tolerance !== undefined)?.repro?.tolerance
+    const res = await runCleanRoomVerification(
+      {
+        ctx: deps.ctx,
+        authority: deps.authority,
+        ledger: deps.ledger,
+        workspace: deps.dispatch.workspace,
+        dataRoot: deps.dataRoot,
+        parentSessionId: sessionId,
+        provider: deps.dispatch.provider,
+        model: deps.dispatch.model,
+        summaryWaitMs: 2_000,
+      },
+      {
+        taskId: snap.id,
+        problemSpec: snap.objective,
+        artifactPaths,
+        ...(benchPaths.length === 0 ? {} : { benchmarkPaths: benchPaths }),
+        workerSourcePaths: denyPaths,
+        ...(firstTolerance === undefined ? {} : { tolerance: firstTolerance }),
+        requireReproCapsule: !noRepro,
+      },
+    )
+
+    let cur = deps.ledger.get(snap.id)
+    if (cur.phase !== 'done' && cur.phase !== 'cancelled' && cur.phase !== 'stopped-by-owner') {
+      const snippet = res.summary.trim() === '' ? '' : `\n${res.summary.trim().slice(0, 500)}`
+      cur = deps.ledger.note(
+        { kind: 'owner' },
+        { id: cur.id, revision: cur.revision },
+        `[clean-room] verdict=${res.verdict.toUpperCase()} session=${res.sessionId} repro=${String(res.reproVerified)}${snippet}`,
+      )
+    }
+
+    deps.out(
+      `[prts] Clean-Room 盲验完成（${res.sessionId}）：结论 ${res.verdict.toUpperCase()}（证据 ${res.evidenceCount} 条，复现胶囊=${res.reproVerified ? '完备' : '未强制'}）\n`,
+    )
+    if (res.summary.trim() !== '') {
+      deps.out(`${res.summary.trim()}\n`)
+    }
+
+    if (applyRuling) {
+      if (cur.phase !== 'verifying') {
+        deps.out(`[prts] 任务当前处于 '${cur.phase}'（非 verifying），未自动执行裁决\n`)
+      } else if (res.verdict === 'pass') {
+        const accepted = deps.ledger.ownerAccept({ id: cur.id, revision: cur.revision })
+        deps.out(`[prts] 已按盲验 PASS 自动验收 ${accepted.id}（${accepted.phase}）\n`)
+        recordOutcomeEmotion(deps, accepted.id, 'accept', `Clean-Room 盲验通过（${res.sessionId}）`)
+      } else if (res.verdict === 'fail') {
+        const reason = `Clean-Room 独立盲验未通过（${res.sessionId}）`
+        const rejected = deps.ledger.ownerReject({ id: cur.id, revision: cur.revision }, reason)
+        deps.out(`[prts] 已驳回 ${rejected.id}（${rejected.phase}）：${reason}\n`)
+        recordOutcomeEmotion(deps, rejected.id, 'reject', reason)
+      } else {
+        deps.out('[prts] 盲验结论为 INCONCLUSIVE，保持 verifying 等待人工裁决\n')
+      }
+    }
+  } catch (error) {
+    deps.out(`[prts] 盲验失败：${error instanceof Error ? error.message : String(error)}\n`)
   }
   deps.onIdle?.()
 }

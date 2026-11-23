@@ -93,7 +93,7 @@ export interface LocalFallbackConfig {
 
 export const DEFAULT_LOCAL_FALLBACK: Readonly<LocalFallbackConfig> = {
   enabled: false,
-  targetProfile: 'strata',
+  targetProfile: 'llama-sage-q4',
   safeContextWindow: 65_536,
   disableDualLoop: true,
   enforceGpuMutex: true,

@@ -22,7 +22,7 @@ import { EmotionStore } from '../emotion/index.ts'
 import { Ledger } from '../ledger/index.ts'
 import { MemoryStore } from '../memory/index.ts'
 import { PersonaStore } from '../persona/index.ts'
-import { SkillStore } from '../skills/index.ts'
+import { MetaAssetGraph, SkillStore } from '../skills/index.ts'
 
 /** 归档格式版本。将来改结构时靠它拒绝旧归档，而不是让它在半懂不懂的状态下导进来。 */
 const ARCHIVE_FORMAT = 1
@@ -50,6 +50,7 @@ const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks', 'evidence']
 const PERSONA_TABLES = ['persona_presets', 'persona_events', 'persona_active']
 const SKILLS_TABLES = ['skill_events', 'skills']
 const EMOTION_TABLES = ['emotion_events', 'emotion_state']
+const META_ASSETS_TABLES = ['meta_asset_events', 'meta_assets']
 
 /**
  * 人格设定的快照。
@@ -84,6 +85,7 @@ export interface ArchiveManifest {
     persona?: ChainStatus
     skills?: ChainStatus
     emotion?: ChainStatus
+    metaAssets?: ChainStatus
   }
   persona: PersonaSnapshot | null
 }
@@ -232,6 +234,7 @@ export function exportArchive(input: {
   let personaChain: ChainStatus | undefined
   let skillsChain: ChainStatus | undefined
   let emotionChain: ChainStatus | undefined
+  let metaAssetsChain: ChainStatus | undefined
 
   if (existsSync(memorySrc)) {
     memoryChain = exportChainedStore(
@@ -272,6 +275,14 @@ export function exportArchive(input: {
     )
   }
 
+  const metaAssetsDbSrc = join(input.dataRoot, 'meta-assets.sqlite')
+  if (existsSync(metaAssetsDbSrc)) {
+    metaAssetsChain = exportChainedStore(
+      metaAssetsDbSrc, join(input.outDir, 'meta-assets.sqlite'), 'meta-assets.sqlite',
+      META_ASSETS_TABLES, (p) => MetaAssetGraph.open(p), counts, sha256,
+    )
+  }
+
   // 人格快照：整份 profile 文件复制进归档。人设嵌在其中的 agent-preset.persona 里，
   // 单独抽出来需要 YAML 解析 + 回写，格式一漂移人设就失效；整份存 + 哈希比对更稳。
   let persona: PersonaSnapshot | null = null
@@ -299,6 +310,7 @@ export function exportArchive(input: {
       ...(personaChain === undefined ? {} : { persona: personaChain }),
       ...(skillsChain === undefined ? {} : { skills: skillsChain }),
       ...(emotionChain === undefined ? {} : { emotion: emotionChain }),
+      ...(metaAssetsChain === undefined ? {} : { metaAssets: metaAssetsChain }),
     },
     persona,
   }
@@ -366,6 +378,10 @@ export function importArchive(input: {
   verifyImportedStore(
     join(input.dataRoot, 'emotion.sqlite'), EMOTION_TABLES, manifest.counts, counts,
     (p) => verifySingleChain(p, (x) => EmotionStore.open(x)), '导入后核对失败：emotion.sqlite 事件链在',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'meta-assets.sqlite'), META_ASSETS_TABLES, manifest.counts, counts,
+    (p) => verifySingleChain(p, (x) => MetaAssetGraph.open(x)), '导入后核对失败：meta-assets.sqlite 事件链在',
   )
 
   // 人格：全新安装（目标不存在）才写；已存在且内容不同则拒绝，除非显式 forcePersona。

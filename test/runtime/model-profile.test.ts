@@ -9,9 +9,11 @@ import assert from 'node:assert/strict'
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  DEFAULT_LOCAL_FALLBACK,
   MODEL_PROFILE_FILE,
   MODEL_PROFILES,
   listProfiles,
+  listSelectableProfiles,
   profileEnv,
   readLocalFallback,
   readProfile,
@@ -154,4 +156,13 @@ test('MP10 llama-sage-q4 / llama-sage-q8 读写、env 映射与 localFallback ta
     assert.equal(fb.targetProfile, 'llama-sage-q4')
     assert.equal(readLocalFallback(t.dir, {}).targetProfile, 'llama-sage-q4')
   } finally { t.cleanup() }
+})
+
+test('MP11 DEFAULT_LOCAL_FALLBACK 默认目标预设不得指向已退役的 strata，应指向可选本地预设 llama-sage-q4', () => {
+  const selectableIds = listSelectableProfiles().map((p) => p.id)
+  assert.equal(DEFAULT_LOCAL_FALLBACK.targetProfile, 'llama-sage-q4')
+  assert.ok(
+    selectableIds.includes(DEFAULT_LOCAL_FALLBACK.targetProfile),
+    '默认本地降级预设必须在可选预设列表中',
+  )
 })

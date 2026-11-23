@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，229 个测试文件
+npm test               # node --test，275 个测试文件
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
 ```
@@ -97,7 +97,8 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
 | `/persona [预设名]` | 人格预设；切换后**下一回合**生效（无需重启，`src\runtime\persona-section.ts` 每回合动态装配） |
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
-| `/model <预设名>` | 模型后端；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
+| `/model <预设名>` | 模型后端（`deepseek` / `llama-sage-q4` / `llama-sage-q8`）；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
+| `/effort [off\|low\|high\|max]` | 查看或热切当前会话思考强度（下一轮立即生效，无需重启） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
 | `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话。`/sessions` 末尾额外打一行保留策略汇总（磁盘占用 / 超过 `PRTS_SESSION_RETENTION_DAYS` 的条数） |
 | `/sessions prune [天数] [--yes]` | 按保留期清理**空闲**会话日志（整目录删除，没有归档可回滚）：不带 `--yes` 只列计划；`live` 会话与写锁未释放的目录一律不删。天数缺省用 `PRTS_SESSION_RETENTION_DAYS`（默认 30；`0` 表示不判定过期） |
@@ -105,8 +106,10 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/task-bind <taskId>` | 把**未结且未完成**的任务接回本会话（崩溃/关机后恢复；`/task-approve` 只处理 draft）。`verifying`（已声明完成待裁决）**不接回**——用 `/accept` 或 `/reject` 处理（`ledger.ts:474` 只放行 draft/active/paused/blocked） |
 | `/step-retry <taskId> <stepNo>` | 把重启恢复标成 unknown 的步骤重开（非幂等步骤只有 owner 能重试，模型侧会被拒） |
 | `/step-end <taskId> <stepNo> <succeeded\|failed>` | 结束一个已 started 的步骤（与 `/step-retry` 配套收口） |
+| `/verify-clean [<taskId>] [--deny <源码,...>] [--bench <基准,...>] [--no-repro] [--apply]` | 派生受 Clean-Room 读隔离屏障保护的独立验证子会话核验科研产物（默认强制校验 6 字段最小复现胶囊），回执记入任务账本；加 `--apply` 可按 `PASS`/`FAIL` 自动验收或驳回 |
 | `/clock [log\|tick]` | 自主时钟：查看 tick / 开口 / 跳过 / 连续未回应计数；`log` 读审计链里最近的主动开口；`tick` 手动跑一次。视图里含「惦记候选 N 条（阈值 / 有效事实数 / 最高重要性）」——**候选 0 有两种原因**（没事可惦记 / 阈值够不着），这行把两个数摆出来 |
-| `/dispatch <任务>` | 分派给 worker，只回摘要。**前置**：启动组合里必须注入 dispatch 与 authority，否则报「未配置分派器」不可用 |
+| `/dispatch <任务>` | 前台同步分派给 worker，只回摘要。**前置**：启动组合里必须注入 dispatch 与 authority，否则报「未配置分派器」不可用 |
+| `/dispatch --bg [--task <taskId>] <指令>` · `/bg [list \| cancel <jobId>]` | 异步提交后台长任务（非阻塞返回；遇越界动作账本转 `blocked` 并向工作台推送动作卡），`/bg` 查看队列与状态或取消作业 |
 | `/abort` | 中止当前正在执行的模型回合（远端所有者通道亦支持 `{type:'abort'}` 旁路请求，待决审批按拒绝结算；与取消账本任务的 `/cancel` 区分） |
 | `/exit` · `/quit` | 退出 |
 
@@ -126,12 +129,16 @@ src\
   memory\       长期记忆：写入 / 巩固 / 检索 / 纠正 / 遗忘 / 向量索引
   persona\      人格预设      emotion\  情感状态      skills\  进化：候选 / 评估 / 采用 / 回退
   proactive\    前瞻回忆      reminders\ 任务提醒        cost\    费用计量
-  spill\        工具输出卸载：超阈值落文件，read 可回读
+  spill\        工具输出卸载：超阈值落文件与多尺度视觉卸载，read 可回读
+  archive\      加密增量备份与冷热分层（`prts backup`）
+  devices\      物理设备 Digital Twin 核对与安全联锁（面板协议已接，真实驱动源冻结）
+  kb\           外部静态知识库（库层已建，运行时冻结）
   runtime\      start.ts（boot + 接线）、assembly.ts（注入链）、task-tools、subtask、
-                terminal-server、owner-protocol、各 *-tools、tool-loop-guard
-  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive）
+                background-actors、clean-room-verifier、terminal-server、owner-protocol、
+                owner-query、owner-mutate、各 *-tools、tool-loop-guard
+  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           229 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           275 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -141,9 +148,10 @@ test\           229 个测试文件；test\support\ 是驱动、脚本化模型�
 | 路径 | 内容 |
 | --- | --- |
 | `core.sqlite` | K1 账本 + K4 审计（独立表、独立链） |
-| `memory.sqlite` | 长期记忆：片段、事实、向量索引、巩固与纠正记录 |
+| `memory.sqlite` | 长期记忆：片段、事实、认知编译投影（PolicyMem / Timeline / WorldModel）、向量索引、巩固与纠正记录 |
 | `persona.sqlite` | 人格预设与当前 active |
-| `skills.sqlite` · `emotion.sqlite` · `proactive.sqlite` · `reminders.sqlite` · `cost.sqlite` | 各机制自己的库 |
+| `skills.sqlite` · `emotion.sqlite` · `meta-assets.sqlite` | 技能库、情感状态、跨领域演进资产哈希链库（均纳入 `prts archive` 与 `prts backup` 全链校验） |
+| `proactive.sqlite` · `reminders.sqlite` · `cost.sqlite` | 主动性/留言、任务提醒、费用计量辅助库 |
 | `model-profile.json` | `/model` 写入的后端预设；两个入口（`chat:serve` / `prts chat`）启动时读并覆盖 env |
 | `terminal.endpoint` | 所有者通道的管道名（listen 成功之后才原子发布） |
 | `secrets\deepseek.key` · `secrets\firecrawl.key` | 兜底明文密钥（读到即告警） |
