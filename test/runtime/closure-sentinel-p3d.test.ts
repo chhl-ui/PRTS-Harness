@@ -388,3 +388,37 @@ test('CS5 世界模型冲突率排除多值集合槽与 24h 窗口外历史演�
   assert.equal(repOsc.metrics.worldModelConflictRate, 0.25)
   assert.equal(repOsc.alerts.some((a) => a.metric === 'world-model-conflict'), true)
 })
+
+test('CS6 排除无 chain 的单链 memory-inject skipped 记录防假告警，且双记账下扩大采样不截半窗口', () => {
+  // 1) 仅有单链 memory-inject 无命中 skipped（chain: undefined）→ 不是装配器退化，assemblyDropRate 必须为 0
+  const memoryOnlySkipped: InjectionRecord[] = [
+    { sessionId: 's1', turn: 3, step: 0, injected: 0, hitIds: [], kinds: {}, usedChars: 0, limit: 5, outcome: 'skipped', recordedAtMs: 300 },
+    { sessionId: 's1', turn: 2, step: 0, injected: 0, hitIds: [], kinds: {}, usedChars: 0, limit: 5, outcome: 'skipped', recordedAtMs: 200 },
+    { sessionId: 's1', turn: 1, step: 0, injected: 0, hitIds: [], kinds: {}, usedChars: 0, limit: 5, outcome: 'skipped', recordedAtMs: 100 },
+  ]
+  const rep1 = evaluateClosureHealth({ injectionRecords: () => memoryOnlySkipped, now: () => 1000 })
+  assert.equal(rep1.metrics.assemblyDropRate, 0, '单链无命中 skipped 不得误算为装配器退化率')
+  assert.equal(rep1.alerts.some((a) => a.metric === 'assembly-drop-rate'), false)
+
+  // 2) 双记账下请求 limit 至少为 recordLimit * 2，保证 10 条 assembly 记录不被伴随的 10 条单链记录挤出窗口
+  let requestedLimit = 0
+  const interleaved: InjectionRecord[] = []
+  for (let t = 10; t >= 1; t--) {
+    interleaved.push(makeRecord({ turn: t, droppedChains: t >= 7 ? ['proactive'] : [], recordedAtMs: t * 100 }))
+    interleaved.push({
+      sessionId: 's1', turn: t, step: 0, injected: 1, hitIds: ['f1'], kinds: { fact: 1 }, usedChars: 50, limit: 5, outcome: 'injected', recordedAtMs: t * 100 - 1,
+    })
+  }
+  const rep2 = evaluateClosureHealth(
+    {
+      injectionRecords: (lim) => {
+        requestedLimit = lim
+        return interleaved.slice(0, lim)
+      },
+      now: () => 2000,
+    },
+    { recordLimit: 10 },
+  )
+  assert.ok(requestedLimit >= 20, `双记账下采样上限应至少为 20，实得 ${requestedLimit}`)
+  assert.equal(rep2.metrics.assemblyDropRate, 0.4, '10 轮中 4 轮裁剪，退化率应精确为 0.4')
+})

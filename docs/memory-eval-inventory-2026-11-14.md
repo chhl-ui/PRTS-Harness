@@ -85,3 +85,21 @@
 - preference 的「可检索表示」该长什么样（抽取成 fact？单独偏好表？）未定。
 - knowledge-update 的 QA 准确率在全量 479 题上未测（只有 24 题与 30 题样本）。
 - `single-session-assistant` 854ms/题是当前最慢的一类，离 1s 线很近；负载波动会破线。
+
+---
+
+## 九、2026-11-23 全库（246,607 turn）认知编译规模化实测与修复（已核实）
+
+在 30 题单题隔离库（Per-Question Haystack，每库 ~500 turn，含 LLM `consolidateFacts` + `Tier 1` 注入）测出检索 `any@8` `83.3% → 90.0%`、QA `76.7% → 93.3%` 后，本轮在全量 `memory-s.sqlite` 临时副本（`246,607` turn，479 题竞争池扩大约 500 倍）上完成了两组零 API 成本规则编译对比实验：
+
+### 9.1 实验 E1：全库纯规则三投影 + 纯字面检索（`EMBED=0`）
+- **编译规模与耗时**（58.5s）：`PolicyMem` 扫描 122,336 条用户 turn 产出 `1,325` 条规则（1.5s）；`Timeline` 扫描 246,595 条 turn 产出 `684,710` 条事件（57.0s）；`WorldModel` 因全库 `mem_facts=0` 产出 `0` 条。
+- **479 题全库检索结果**（`COGNITIVE=1`，294.4s）：`any@8 = 45.1% (+0.0pp)`、`all@8 = 27.1% (+0.0pp)`、`any@32 = 58.0% (+0.2pp)`、`MRR = 0.2780 (-0.0026)`，延迟 `p50 = 533ms / p95 = 1175ms`（破 1s 门禁）。
+- **已核实归因**：① 无查询向量时 `PolicyMem` 走字面匹配，无法跨越 `preference` 的零字面重叠盲区（仍 `3.3%`）；② 500 个虚拟用户的会话混在同一 `scope='prts'` 下生成 `68.4` 万行 `mem_timeline_events`，高频同名实体跨用户串味拉低 `multi-session` `MRR`（`0.1753 → 0.1662`），且 `mem_fts_timeline` 大表扫描将 `p95` 推过 1s（单用户生产库 `C:\prts-data` 仅 605 行无此膨胀）。
+
+### 9.2 实验 E1b：全库 246,607 turn + 仅对 1,319 条 `PolicyMem` 规则建 `bge-m3` 向量
+- **建库耗时**：`1,319` 条 active 规则嵌入仅耗时 `49.6s`（对比 24.6 万条 turn 嵌入的 ~8 小时快约 580 倍）。
+- **修复前 479 题全库实测**（234.3s，`p50 = 430ms / p95 = 957ms`）：
+  - `single-session-preference`：`any@8 = 3.3%`（未动：LongMemEval 的 30 道偏好题多为隐式叙事，正则子句抽取未覆盖，必须靠 LLM 事实/偏好抽取表示）；
+  - 总体 `any@8` 从 `45.09%` 降至 **`43.84%`（-1.25pp，漏 6 题）**：`multi-session` `29.6% → 27.2%`、`single-session-user` `45.3% → 42.2%`、`temporal-reasoning` `39.4% → 38.6%`。
+- **根因定位与修复（`CC9`，已落地）**：`MemoryStore.search` 原先对所有带 `queryVector` 的查询无差别以 `rankFloor(..., POLICY_SEMANTIC_EXPAND_WEIGHT = 0.94)` 强插最多 2 条 `policy-expand` 源 turn；在 `bge-m3` 各向异性向量空间中，纯客观计数/日期回溯问题也易与某条偏好规则擦边越过 `minSim=0.50`，从而挤走排在第 7–8 位的真实字面命中。现已在 `src/memory/policy-mem.ts` 增加 `isPreferenceSeekingQuery` 意图门控：仅对推荐/建议/偏好类查询启用 `0.94` 强插保底，客观回溯查询降级为 `0.15` 兜底权重（回归 `test/memory/cognitive-compiler-p1e.test.ts` `CC9` 先红后绿，479 题门禁保持 `45.09%` 零退化）。

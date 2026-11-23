@@ -15,7 +15,11 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { probeConsolidateBackend } from '../../src/runtime/memory-scheduler.ts'
+import {
+  probeConsolidateBackend,
+  resolveConsolidateOpenAiTarget,
+  resolveSummaryOpenAiTarget,
+} from '../../src/runtime/memory-scheduler.ts'
 
 const failingFetch = (async () => { throw new Error('ECONNREFUSED') }) as unknown as typeof fetch
 const okFetch = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch
@@ -64,4 +68,69 @@ test('CP5 超大 timeoutMs 不被压成 1ms（溢出会把自检变成必然失�
   }) as unknown as typeof fetch
   const r = await probeConsolidateBackend({ env: {}, fetchImpl: slowOk, timeoutMs: 3_000_000_000 })
   assert.equal(r.ok, true, '80ms 的 fetch 被当成超时了——timeoutMs 溢出成了 1ms')
+})
+
+test('CP6 openai 后端默认指向 18080 (llama-sage-q4)，跟随本地 DEEPSEEK_BASE_URL，且自动迁移残留的退役 strata 模型名', async () => {
+  // 1) 未设 PRTS_CONSOLIDATE_BASE、主对话走云端时，openai 巩固默认打 18080（不再打已退役的 8080）
+  const def = await probeConsolidateBackend({
+    env: { PRTS_CONSOLIDATE_BACKEND: 'openai', PRTS_CONSOLIDATE_MODEL: 'qwen3.8-flash-next-iq3_xxs' },
+    fetchImpl: okFetch,
+  })
+  assert.equal(def.url, 'http://127.0.0.1:18080/v1/models')
+
+  const target1 = resolveConsolidateOpenAiTarget({
+    PRTS_CONSOLIDATE_BACKEND: 'openai',
+    PRTS_CONSOLIDATE_MODEL: 'qwen3.8-flash-next-iq3_xxs',
+  })
+  assert.equal(target1.baseUrl, 'http://127.0.0.1:18080/v1')
+  assert.equal(target1.model, 'sage-a1.5-q4')
+  assert.equal(target1.migratedFromStrata, true)
+
+  // 2) 主对话切到本地预设（如 llama-sage-q8 @ 18080），巩固自动跟随 PRTS_LLM_MODEL
+  const target2 = resolveConsolidateOpenAiTarget({
+    DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080',
+    PRTS_LLM_MODEL: 'sage-a1.5-q8',
+    PRTS_CONSOLIDATE_BACKEND: 'openai',
+    PRTS_CONSOLIDATE_MODEL: 'qwen3.8-flash-next-iq3_xxs',
+  })
+  assert.equal(target2.baseUrl, 'http://127.0.0.1:18080/v1')
+  assert.equal(target2.model, 'sage-a1.5-q8')
+  assert.equal(target2.migratedFromStrata, true)
+
+  // 3) 若显式配了 8080 端口，则保留 qwen3.8-flash-next-iq3_xxs 不强行迁移
+  const legacyExplicit = resolveConsolidateOpenAiTarget({
+    PRTS_CONSOLIDATE_BACKEND: 'openai',
+    PRTS_CONSOLIDATE_BASE: 'http://127.0.0.1:8080/v1',
+    PRTS_CONSOLIDATE_MODEL: 'qwen3.8-flash-next-iq3_xxs',
+  })
+  assert.equal(legacyExplicit.baseUrl, 'http://127.0.0.1:8080/v1')
+  assert.equal(legacyExplicit.model, 'qwen3.8-flash-next-iq3_xxs')
+  assert.equal(legacyExplicit.migratedFromStrata, false)
+})
+
+test('CP7 摘要生成器 resolveSummaryOpenAiTarget 跟随本地预设并默认 18080 + sage-a1.5-q4', () => {
+  assert.deepEqual(resolveSummaryOpenAiTarget({}), {
+    baseUrl: 'http://127.0.0.1:18080/v1',
+    model: 'sage-a1.5-q4',
+  })
+  assert.deepEqual(
+    resolveSummaryOpenAiTarget({
+      DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080/',
+      PRTS_LLM_MODEL: 'sage-a1.5-q8',
+    }),
+    {
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      model: 'sage-a1.5-q8',
+    },
+  )
+  assert.deepEqual(
+    resolveSummaryOpenAiTarget({
+      PRTS_SUMMARY_BASE: 'http://127.0.0.1:9090/v1/',
+      PRTS_SUMMARY_MODEL: 'custom-summary',
+    }),
+    {
+      baseUrl: 'http://127.0.0.1:9090/v1',
+      model: 'custom-summary',
+    },
+  )
 })

@@ -82,12 +82,19 @@ for (const q of picked) {
   // C 第二步：把摘要路打开（`SUMMARY_QUOTA>0`），看「摘要命中→回表展开」是否抬 any@8。
   // 默认 0 = 关闭，与 bench/memory-baseline.json 的口径一致。
   const summaryQuota = Number(process.env.SUMMARY_QUOTA ?? '0')
+  const cogOn = process.env.COGNITIVE === '1'
+  const policyQuota = Number(process.env.POLICY_QUOTA ?? (cogOn ? '4' : '0'))
+  const timelineQuota = Number(process.env.TIMELINE_QUOTA ?? (cogOn ? '4' : '0'))
+  const worldStateQuota = Number(process.env.WORLD_QUOTA ?? (cogOn ? '4' : '0'))
   const hits = store.search({
     text: q.question, includeOrigin: ['benchmark'], limit: K2,
     ...(hintAnchorMs === undefined ? {} : { hintAnchorMs }),
     ...(diversityCap > 0 ? { diversityCap } : {}),
     ...(spreadHops === 1 ? { spreadHops } : {}),
     ...(summaryQuota > 0 ? { summaryQuota } : {}),
+    ...(policyQuota > 0 ? { policyQuota } : {}),
+    ...(timelineQuota > 0 ? { timelineQuota } : {}),
+    ...(worldStateQuota > 0 ? { worldStateQuota } : {}),
     ...(queryVector === undefined ? {} : { queryVector, semanticTopK: K2, semanticMinSim: 0.25 }),
   })
     .filter((h) => h.kind === 'turn')

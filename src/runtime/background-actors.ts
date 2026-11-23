@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Authority } from '../authority/index.ts'
-import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
+import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
@@ -115,7 +115,6 @@ interface InternalJob extends BackgroundJob {
 }
 
 const DEFAULT_MAX_CONCURRENT = 2
-const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_SUMMARY_WAIT_MS = 2_000
 const DISPOSE_WAIT_MS = 5_000
 
@@ -139,7 +138,7 @@ function cloneJob(j: InternalJob): BackgroundJob {
 
 export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): BackgroundActorPool {
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? DEFAULT_MAX_CONCURRENT)
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs = deps.timeoutMs ?? resolveTurnTimeoutMs()
   const summaryWaitMs = deps.summaryWaitMs ?? DEFAULT_SUMMARY_WAIT_MS
   const log = deps.log ?? ((msg: string) => console.error(msg))
 

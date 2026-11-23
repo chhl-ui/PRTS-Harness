@@ -1082,3 +1082,62 @@ test('CC8 P2 Timeline: 锚定实体优先直取与多词共现/停用时间词�
   assert.equal(genericRes.length, 1, `expected only matching generic-subject baking turn, got ${genericRes.length}`)
   assert.equal(genericRes[0]!.sessionId, 's-cc8-gen-3')
 })
+
+test('CC9 E1b 发现修复：客观时间/计数回溯查询不得被 PolicyMem 擦边向量 0.94 强插挤掉第 8 名直接字面命中', async () => {
+  const { store } = openTempStore('prts-p1e-cc9-')
+
+  // 8 条客观历史记录（第 8 条是排在末尾的真实目标命中）
+  const literalIds: string[] = []
+  for (let i = 1; i <= 8; i++) {
+    literalIds.push(store.recordTurn({
+      actor: 'system',
+      sessionId: `s-cc9-lit-${i}`,
+      turnIndex: 0,
+      speaker: 'user',
+      text: `Hardware store receipt #${i}: purchased bolts and brackets${i < 8 ? ' hardware store' : ''}.`,
+      occurredAtMs: 1_700_000_000_000 + (9 - i) * 10_000,
+    }))
+  }
+  const eighthTarget = literalIds[7]!
+
+  // 1 条无关偏好规则，但在 bge-m3 各向异性空间中擦边越过 minSim=0.50（sim ≈ 0.56）
+  const tPrefNoise = store.recordTurn({
+    actor: 'system',
+    sessionId: 's-cc9-pref',
+    turnIndex: 0,
+    speaker: 'user',
+    text: 'I prefer stainless steel kitchenware over plastic containers.',
+    occurredAtMs: 1_700_200_000_000,
+  })
+  await store.compilePolicyRules({ nowMs: 1_700_300_000_000 })
+
+  const mockEmb = {
+    model: 'mock-bge-m3',
+    async embed(texts: string[]): Promise<number[][]> {
+      return texts.map((s) => (/stainless steel/i.test(s) ? [0.6, 0.8, 0, 0] : [0, 0, 1, 0]))
+    },
+  }
+  await store.embedPending({ embedder: mockEmb, kinds: ['policy_rule'], limit: 20 })
+
+  // 1) 纯客观过去回溯问题（sim = 0.6*1 + 0 = 0.60 >= 0.50）：不得用 0.94 强插挤走第 8 名直接 FTS 命中
+  const factualHits = store.search({
+    text: 'How many days passed since I visited the hardware store?',
+    queryVector: [1, 0, 0, 0],
+    policyQuota: 4,
+    policyMinSim: 0.50,
+    limit: 8,
+  }).filter((h) => h.kind === 'turn')
+  const factualIds = factualHits.map((h) => h.id)
+  assert.ok(factualIds.includes(eighthTarget), '客观计数/时间回溯查询不得被擦边偏好强插挤掉第 8 名字面命中')
+  assert.equal(factualIds.includes(tPrefNoise), false, '擦边偏好在客观查询下不应盖过 8 条真实字面命中')
+
+  // 2) 对照：显式推荐/建议查询依然触发 0.94 强插，召回零字面重叠偏好源 turn
+  const recHits = store.search({
+    text: 'Can you recommend containers for my hardware store parts?',
+    queryVector: [1, 0, 0, 0],
+    policyQuota: 4,
+    policyMinSim: 0.50,
+    limit: 8,
+  }).filter((h) => h.kind === 'turn')
+  assert.ok(recHits.some((h) => h.id === tPrefNoise), '推荐/建议类查询必须保留 PolicyMem 0.94 语义强插召回')
+})

@@ -15,7 +15,7 @@ import { isAbsolute, normalize, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import type { Authority } from '../authority/index.ts'
-import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
+import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
 import {
   REQUIRED_REPRO_FIELDS,
   checkReproCompleteness,
@@ -79,7 +79,6 @@ interface AgentHandleLike {
   dispose(): Promise<void>
 }
 
-const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_SUMMARY_WAIT_MS = 30_000
 
 function pathKey(p: string): string {
@@ -252,7 +251,7 @@ export async function runCleanRoomVerification(
       content: [{ type: 'text', text: brief }],
       source: { kind: 'user' },
     })))
-    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? resolveTurnTimeoutMs())
     if (!settled) {
       throw new Error('clean-room verifier: 子会话未在时限内收敛')
     }

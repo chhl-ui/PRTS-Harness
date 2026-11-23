@@ -36,6 +36,7 @@ import { createOwnerQuery } from '../runtime/owner-query.ts'
 import { createOwnerMutate, type OwnerMutateAgentRegistry } from '../runtime/owner-mutate.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
+import { installServeFileLogger } from '../runtime/serve-log.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
 const workspace = process.env.PRTS_WORKSPACE
@@ -44,6 +45,8 @@ if (!dataRoot || !workspace || !configPath) {
   console.error('prts chat:serve: 需要 PRTS_DATA_ROOT / PRTS_WORKSPACE / PRTS_CONFIG 三个环境变量')
   process.exit(2)
 }
+
+const serveLogger = installServeFileLogger({ dataRoot, attachConsoleError: true })
 
 // 模型后端 profile（桌面端可切）：**只在 profile 文件存在时**接管环境变量。
 // 手动调试（`DEEPSEEK_BASE_URL=... node src/cli/chat-serve.ts`）不会被默认预设默默覆盖。
@@ -193,4 +196,5 @@ try {
   offActionCards()
   term.close()
   await app.dispose()
+  serveLogger.dispose()
 }

@@ -35,8 +35,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { MemoryStore } from 'file:///C:/prts-system/src/memory/index.ts'
 import { OpenAIGenerator } from 'file:///C:/prts-system/src/memory/generate.ts'
 
-const BASE = (process.env.V106_BASE ?? 'http://127.0.0.1:8080/v1').replace(/\/+$/, '')
-const MODEL = process.env.V106_MODEL ?? 'qwen3.8-flash-next-iq3_xxs'
+const BASE = (process.env.V106_BASE ?? 'http://127.0.0.1:18080/v1').replace(/\/+$/, '')
+const MODEL = process.env.V106_MODEL ?? 'sage-a1.5-q4'
 
 const results = []
 function check(id, label, ok, detail) {

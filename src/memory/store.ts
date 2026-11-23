@@ -58,6 +58,7 @@ import {
 } from './cognitive-compiler.ts'
 import {
   compilePolicyRules,
+  isPreferenceSeekingQuery,
   listActivePolicyRules,
   searchActivePolicyRules,
   type CompilePolicyOptions,
@@ -1577,7 +1578,11 @@ export class MemoryStore {
             temporalBoostFor,
             'policy-expand',
           )
-          rankFloor(policyExpanded, 'policy-expand', POLICY_SEMANTIC_EXPAND_WEIGHT)
+          if (isPreferenceSeekingQuery(q.text)) {
+            rankFloor(policyExpanded, 'policy-expand', POLICY_SEMANTIC_EXPAND_WEIGHT)
+          } else {
+            rank(policyExpanded, 'policy-expand', POLICY_EXPAND_WEIGHT)
+          }
         }
       } else {
         const matchedRules = searchActivePolicyRules(this.db, {

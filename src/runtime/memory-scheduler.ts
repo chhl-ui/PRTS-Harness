@@ -371,6 +371,85 @@ export interface ConsolidateBackendProbe {
   warning: string | null
 }
 
+export const DEFAULT_LOCAL_OPENAI_BASE = 'http://127.0.0.1:18080/v1'
+export const DEFAULT_LOCAL_OPENAI_MODEL = 'sage-a1.5-q4'
+export const LEGACY_STRATA_MODEL = 'qwen3.8-flash-next-iq3_xxs'
+
+function isLocalHttpUrl(raw: string | undefined): raw is string {
+  if (typeof raw !== 'string' || raw.trim() === '') return false
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(raw.trim())
+}
+
+function toOpenAiV1Base(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`
+}
+
+function isLegacyStrataPort(baseUrl: string): boolean {
+  return /^https?:\/\/(127\.0\.0\.1|localhost):8080(\/|$)/i.test(baseUrl)
+}
+
+/**
+ * 解析事实巩固（`PRTS_CONSOLIDATE_BACKEND=openai`）的目标端点与模型：
+ * - 显式 `PRTS_CONSOLIDATE_BASE` 最优先（去尾斜杠）；
+ * - 未显式指定时，若当前主对话 `DEEPSEEK_BASE_URL` 指向本机（如 `:18080`），自动同源复用 `${DEEPSEEK_BASE_URL}/v1`；
+ * - 否则回落 `DEFAULT_LOCAL_OPENAI_BASE`（`:18080/v1`）；
+ * - 模型保持 opt-in（`PRTS_CONSOLIDATE_MODEL === undefined` 时返 `undefined`）；当环境变量残留已退役的
+ *   `qwen3.8-flash-next-iq3_xxs` 且目标端口已非 `:8080` 时，自动迁移至当前本机模型或 `sage-a1.5-q4`。
+ */
+export function resolveConsolidateOpenAiTarget(
+  env: Record<string, string | undefined> = process.env,
+): { baseUrl: string; model: string | undefined; migratedFromStrata: boolean } {
+  const explicitBase = env.PRTS_CONSOLIDATE_BASE?.trim()
+  const baseUrl = explicitBase !== undefined && explicitBase !== ''
+    ? explicitBase.replace(/\/+$/, '')
+    : isLocalHttpUrl(env.DEEPSEEK_BASE_URL)
+      ? toOpenAiV1Base(env.DEEPSEEK_BASE_URL)
+      : DEFAULT_LOCAL_OPENAI_BASE
+
+  const rawModel = env.PRTS_CONSOLIDATE_MODEL
+  if (rawModel === undefined) {
+    return { baseUrl, model: undefined, migratedFromStrata: false }
+  }
+  const localActiveModel = isLocalHttpUrl(env.DEEPSEEK_BASE_URL) && env.PRTS_LLM_MODEL !== undefined && env.PRTS_LLM_MODEL.trim() !== ''
+    ? env.PRTS_LLM_MODEL.trim()
+    : DEFAULT_LOCAL_OPENAI_MODEL
+
+  const trimmedModel = rawModel.trim()
+  if (trimmedModel === '') {
+    return { baseUrl, model: localActiveModel, migratedFromStrata: false }
+  }
+  if (trimmedModel === LEGACY_STRATA_MODEL && !isLegacyStrataPort(baseUrl)) {
+    return { baseUrl, model: localActiveModel, migratedFromStrata: true }
+  }
+  return { baseUrl, model: trimmedModel, migratedFromStrata: false }
+}
+
+/**
+ * 解析摘要工具（`prts_memory_summarize`）的 OpenAI 兼容端点与模型：
+ * 显式 `PRTS_SUMMARY_BASE` / `PRTS_SUMMARY_MODEL` 优先，其次跟随本地 `DEEPSEEK_BASE_URL` / `PRTS_LLM_MODEL`，
+ * 兜底 `127.0.0.1:18080/v1` + `sage-a1.5-q4`。
+ */
+export function resolveSummaryOpenAiTarget(
+  env: Record<string, string | undefined> = process.env,
+): { baseUrl: string; model: string } {
+  const explicitBase = env.PRTS_SUMMARY_BASE?.trim()
+  const baseUrl = explicitBase !== undefined && explicitBase !== ''
+    ? explicitBase.replace(/\/+$/, '')
+    : isLocalHttpUrl(env.DEEPSEEK_BASE_URL)
+      ? toOpenAiV1Base(env.DEEPSEEK_BASE_URL)
+      : DEFAULT_LOCAL_OPENAI_BASE
+
+  const explicitModel = env.PRTS_SUMMARY_MODEL?.trim()
+  const model = explicitModel !== undefined && explicitModel !== ''
+    ? explicitModel
+    : isLocalHttpUrl(env.DEEPSEEK_BASE_URL) && env.PRTS_LLM_MODEL !== undefined && env.PRTS_LLM_MODEL.trim() !== ''
+      ? env.PRTS_LLM_MODEL.trim()
+      : DEFAULT_LOCAL_OPENAI_MODEL
+
+  return { baseUrl, model }
+}
+
 /**
  * 事实抽取后端的启动自检（2026-11-14 联调漏检的补丁）。
  *
@@ -400,7 +479,7 @@ export async function probeConsolidateBackend(opts: {
   const backend: ConsolidateBackendProbe['backend'] =
     env.PRTS_CONSOLIDATE_BACKEND === 'openai' ? 'openai' : 'ollama'
   const rawBase = backend === 'openai'
-    ? env.PRTS_CONSOLIDATE_BASE ?? 'http://127.0.0.1:8080/v1'
+    ? resolveConsolidateOpenAiTarget(env).baseUrl
     : env.PRTS_OLLAMA_URL ?? 'http://127.0.0.1:11434'
   const baseUrl = rawBase.replace(/\/+$/, '')
   const path = backend === 'openai' ? '/models' : '/api/version'

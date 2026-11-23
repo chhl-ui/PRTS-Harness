@@ -30,6 +30,19 @@ const DEFAULT_SCOPE = 'prts'
 const PREFERENCE_KEYWORD_RE =
   /偏好|喜欢|不喜欢|讨厌|习惯|要求|规范|风格|原则|规则|约束|禁忌|避免|prefer|like|dislike|habit|style|workflow|always|never|avoid|rule|policy/i
 
+const PREFERENCE_SEEKING_QUERY_RE =
+  /\b(?:recommend\w*|suggest\w*|should\s+i|would\s+i|could\s+i|any\s+(?:ideas?|tips?|advice|options?|choices?)|looking\s+for|help\s+me\s+(?:choose|pick|find|plan)|for\s+me|my\s+(?:style|preference\w*|taste\w*|favorite\w*|habit\w*|routine)|what\s+(?:kind|type|sort)\s+of|prefer\w*|tonight|this\s+weekend|gift|recipe)\b|推荐|建议|选哪|吃什么|喝什么|看什么|读什么|怎么写|按我|适合我|偏好|习惯|风格/i
+
+/**
+ * 判定查询是否在寻求建议、推荐或调用个人偏好/习惯：
+ * 仅对这类意图开放 `POLICY_SEMANTIC_EXPAND_WEIGHT (0.94)` 强插保底，防止客观计数/日期回溯查询
+ * 因各向异性向量擦边越过 `minSim` 而挤掉直接 FTS 字面命中（全库 479Q E1b 实测发现）。
+ */
+export function isPreferenceSeekingQuery(text: string | undefined): boolean {
+  if (typeof text !== 'string' || text.trim() === '') return false
+  return PREFERENCE_SEEKING_QUERY_RE.test(text)
+}
+
 const ZH_PREF_CLAUSE_RE =
   /(?:^|[，。！？；\n])([^，。！？；\n]{0,30}?(?:我(?:平时|一般|通常|比较|更|向来|一直)?(?:偏好|喜欢|习惯|不喜欢|讨厌|倾向于?)|以后[^，。！？；\n]{0,20}?请|请(?:务必|始终|尽量|不要)[^，。！？；\n]{2,60})[^。！？\n]*)/g
 const EN_PREF_CLAUSE_RE =

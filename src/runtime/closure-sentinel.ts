@@ -106,8 +106,13 @@ export function evaluateClosureHealth(
   const alerts: SentinelAlert[] = []
 
   // 1. Prompt Cache 命中率突变 + Tier 1 会话内漂移 + 装配退化率
-  const rawRecords = safeCall(() => deps.injectionRecords?.(recordLimit), [] as InjectionRecord[])
-  const chronoRecords = [...rawRecords].reverse()
+  // 每轮 pre-step 会同时写单链 memory-inject 记录（无 chain）与统一 assembly Manifest（chain='assembly'），
+  // 取 2 倍 limit 再截取最新 recordLimit 条装配器记录，避免双记账把观测窗口截半。
+  const rawRecords = safeCall(() => deps.injectionRecords?.(recordLimit * 2), [] as InjectionRecord[])
+  const isAssemblyRecord = (r: InjectionRecord): boolean =>
+    r.chain === 'assembly' || r.chains !== undefined || r.droppedChains !== undefined
+  const latestAssemblyDesc = rawRecords.filter(isAssemblyRecord).slice(0, recordLimit)
+  const chronoRecords = [...latestAssemblyDesc].reverse()
 
   const cacheSamples: Array<{
     hitRate: number
@@ -190,9 +195,7 @@ export function evaluateClosureHealth(
     })
   }
 
-  const assemblyPool = chronoRecords.some((r) => r.chain === 'assembly')
-    ? chronoRecords.filter((r) => r.chain === 'assembly')
-    : chronoRecords
+  const assemblyPool = chronoRecords
   const droppedOrSkipped = assemblyPool.filter(
     (r) => (r.droppedChains?.length ?? 0) > 0 || r.outcome === 'skipped',
   ).length

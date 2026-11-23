@@ -61,7 +61,7 @@ import { attachCompactionSummaryBridge } from './compaction-summary-bridge.ts'
 import { resolveThresholdRatio } from './compaction-policy.ts'
 import {
   attachMemoryScheduler, createOllamaProbe, parseFactsLimit, parseRulesMaxTurns,
-  probeConsolidateBackend,
+  probeConsolidateBackend, resolveConsolidateOpenAiTarget, resolveSummaryOpenAiTarget,
   type MemoryScheduler,
 } from './memory-scheduler.ts'
 import {
@@ -955,13 +955,16 @@ async function wireBootedRuntime(params: {
     ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
     ...(reranker === undefined ? {} : { reranker }),
     ...cognitiveRecallOpts,
-    // 摘要工具用的生成器：惰性构造，默认 Strata（OpenAI 兼容 /v1/chat/completions）。
+    // 摘要工具用的生成器：惰性构造，默认跟随本地 OpenAI 兼容预设（18080 / sage-a1.5-q4）。
     // 不在这里探活——启动时连不上本地模型不该阻断 boot；工具调用时失败会明确报错，
     // 模型看得到「摘要不可用」而不是拿到一个空成功。
-    generator: async () => meterGeneration(new OpenAIGenerator({
-      ...(process.env.PRTS_SUMMARY_BASE === undefined ? {} : { baseUrl: process.env.PRTS_SUMMARY_BASE }),
-      ...(process.env.PRTS_SUMMARY_MODEL === undefined ? {} : { model: process.env.PRTS_SUMMARY_MODEL }),
-    })),
+    generator: async () => {
+      const summaryTarget = resolveSummaryOpenAiTarget(process.env)
+      return meterGeneration(new OpenAIGenerator({
+        baseUrl: summaryTarget.baseUrl,
+        model: summaryTarget.model,
+      }))
+    },
   })
 
   // Firecrawl 联网工具：key 存在才挂。工具跑在**本进程**（有网络），不走 pwsh 沙箱
@@ -1383,18 +1386,15 @@ async function wireBootedRuntime(params: {
   // 其余旋钮：PRTS_OLLAMA_URL（默认 http://127.0.0.1:11434，与向量路共用探活）、
   // PRTS_CONSOLIDATE_IDLE_MS、PRTS_CONSOLIDATE_RULES_MAX、PRTS_CONSOLIDATE_FACTS_MAX。
   const consolidateModel = process.env.PRTS_CONSOLIDATE_MODEL
-  // 事实抽取后端（2026-11-12）：`PRTS_CONSOLIDATE_BACKEND=openai` 改走 OpenAI 兼容
-  // 端点（默认 Strata :8080/v1，由 PRTS_CONSOLIDATE_BASE 覆盖），与
-  // prts_memory_summarize 复用同一台模型进程。原因：Strata（~44GB）与 Ollama
-  // q38（~12GB）同时驻留顶穿了 62GB 物理内存 + 32GB 页文件的提交上限，
-  // 2026-11-12 22:24 实测 "Virtual Memory Minimum Too Low" 后整机冻结。
-  // 兼并后 Ollama 只剩 bge-m3（~1GB）做嵌入，可与 Strata 共存。
-  // openai 模式探活改打 `${base}/models`（OpenAI 端点的就绪语义），
-  // 探活不过同样降级为当轮只跑规则巩固。
   const consolidateBackend = process.env.PRTS_CONSOLIDATE_BACKEND ?? 'ollama'
-  const consolidateBase = process.env.PRTS_CONSOLIDATE_BASE
+  const consolidateOpenAi = resolveConsolidateOpenAiTarget(process.env)
+  if (consolidateBackend === 'openai' && consolidateOpenAi.migratedFromStrata) {
+    console.error(
+      `[prts] 巩固模型已从已退役的 qwen3.8-flash-next-iq3_xxs 自动迁移至 ${consolidateOpenAi.model}（${consolidateOpenAi.baseUrl}）`,
+    )
+  }
   const consolidateProbe = consolidateBackend === 'openai'
-    ? createOllamaProbe({ baseUrl: consolidateBase ?? 'http://127.0.0.1:8080/v1', path: '/models' })
+    ? createOllamaProbe({ baseUrl: consolidateOpenAi.baseUrl, path: '/models' })
     : ollamaProbe
   const memoryScheduler = (memory === undefined || process.env.PRTS_CONSOLIDATE === 'off') ? undefined : attachMemoryScheduler({
     store: memory,
@@ -1405,8 +1405,8 @@ async function wireBootedRuntime(params: {
       generator: async () => (await consolidateProbe())
         ? meterGeneration(consolidateBackend === 'openai'
           ? new OpenAIGenerator({
-            ...(consolidateBase === undefined ? {} : { baseUrl: consolidateBase }),
-            model: consolidateModel === '' ? 'qwen3.8-flash-next-iq3_xxs' : consolidateModel,
+            baseUrl: consolidateOpenAi.baseUrl,
+            model: consolidateOpenAi.model ?? 'sage-a1.5-q4',
             timeoutMs: envNum('PRTS_CONSOLIDATE_TIMEOUT_MS', 60_000),
           })
           : new OllamaGenerator({
