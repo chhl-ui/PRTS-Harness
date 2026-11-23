@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`。最后更新：2026-11-23（11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-23（11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
 
 ## 0. 初版范围变更
 
