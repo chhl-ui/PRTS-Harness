@@ -391,8 +391,8 @@ export class MemoryStore {
       provenance: input.provenance,
       confirmation_basis: input.confirmationBasis,
       origin,
-      confidence: null,
-      applicable_when: null,
+      confidence: input.confidence ?? null,
+      applicable_when: input.applicableWhen ?? null,
       retention_class: input.retentionClass ?? 'clearable',
       source_turn_ids: input.sourceTurnIds ?? [],
       importance: input.importance ?? 0.5,
@@ -1104,7 +1104,8 @@ export class MemoryStore {
     const out = new Map<string, FactMeta>()
     if (factIds.length === 0) return out
     const rows = this.db.prepare(
-      `SELECT fact_id, subject, predicate, slot, valid_from_ms, recorded_at_ms, source_turn_ids
+      `SELECT fact_id, subject, predicate, slot, valid_from_ms, recorded_at_ms, source_turn_ids,
+              confidence, applicable_when
          FROM mem_facts
         WHERE scope = ? AND fact_id IN (${factIds.map(() => '?').join(',')})`,
     ).all(SCOPE, ...factIds) as Array<{
@@ -1115,6 +1116,8 @@ export class MemoryStore {
       valid_from_ms: number | null
       recorded_at_ms: number | null
       source_turn_ids: string | null
+      confidence: number | null
+      applicable_when: string | null
     }>
     for (const r of rows) {
       let sourceTurnIds: string[] = []
@@ -1127,6 +1130,7 @@ export class MemoryStore {
       out.set(r.fact_id, {
         subject: r.subject, predicate: r.predicate, slot: r.slot,
         validFromMs: r.valid_from_ms, recordedAtMs: r.recorded_at_ms, sourceTurnIds,
+        confidence: r.confidence, applicableWhen: r.applicable_when,
       })
     }
     return out

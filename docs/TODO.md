@@ -89,6 +89,8 @@
 
 **T0-b（PLAN-10 标尺节点，2026-11-23 已落地）**：60 题分层 QA 冻结基准 `bench/qa-60-frozen.json`（六题型各 10、`contentSha256=c9684636…`、单测 `test/bench/qa-60-frozen.test.ts` 钉住）+ 全库 246,607 turn 生产装配基线——**准确率 46.7%（28/60）**、自动注入覆盖 22/60、覆盖后答对 16/22，60 题全部有效（错误 0 / 判分无效 0）。口径、切分与偏差见 `docs/memory-eval-inventory-2026-11-14.md` §十；证据 `C:/prts-benchmark/qa-60-baseline-2026-11-23/`。这是 `T1-a` 的启动门（配对净胜 ≥6 题且退化 ≤1 题 + 479 题检索门禁不退化）。
 
+**T1-a（PLAN-10 记忆表示节点，2026-11-24 开工）**：设计见 `docs/design-t1a-write-path-cards-2026-11-24.md`——**不新增表**，会话「心智卡」复用事实层（`slot` / `valid_from_ms` / `source_turn_ids` / `confidence` / `applicable_when`），同槽新值走既有 `supersedeSameSlot`。已完成库层前提：`assertFact` 支持 `confidence` / `applicableWhen` 且重开库后投影可读回（`test/memory/session-cards.test.ts` C1/C2）。**未做**：按会话蒸馏入口（`distillSessions`）、`cardQuota` 与同槽新值优先、qa-60 + 479 门禁实跑。
+
 ## B. 等博士（判据是主观认定，无法代做）
 
 > **2026-11-14 博士决定：盲评不做，暂定这版。** V1-03/04/05 保持未验证、不记为通过；当前人格文本（rev2）冻结，不再为盲评改文本。解冻由博士重提。

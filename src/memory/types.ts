@@ -48,6 +48,15 @@ export interface AssertFactInput {
   sourceTurnIds?: string[]
   retentionClass?: RetentionClass
   /**
+   * 模型蒸馏的置信度（0..1）。目前只有 T1-a 的会话卡写入路径会传；
+   * 缺省 null，与旧事实等价（不去猜置信度）。
+   */
+  confidence?: number | null
+  /**
+   * 适用条件（如「推荐/建议类查询」）。偏好卡用它做意图门控；缺省 null。
+   */
+  applicableWhen?: string | null
+  /**
    * 事实主题的稳定规范名（如「咖啡」「实验室」），同槽取代的匹配键。
    *
    * 不用 `subject|predicate` 当槽位：真机抽取证实谓词匹配双向失败——
@@ -543,6 +552,9 @@ export interface FactMeta {
   recordedAtMs: number | null
   /** 产出本事实的来源 turn——更正 turn 与由它抽出的新事实天然同卡。 */
   sourceTurnIds: string[]
+  /** T1-a 会话卡：蒸馏置信度与适用条件；旧事实为 null。 */
+  confidence?: number | null
+  applicableWhen?: string | null
 }
 
 /** turn 上的实体提及（`mem_mentions` × `mem_entities` 联查）。 */
