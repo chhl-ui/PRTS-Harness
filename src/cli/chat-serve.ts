@@ -33,7 +33,7 @@ import {
 } from '../runtime/owner-protocol.ts'
 import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
 import { createOwnerQuery } from '../runtime/owner-query.ts'
-import { createOwnerMutate } from '../runtime/owner-mutate.ts'
+import { createOwnerMutate, type OwnerMutateAgentRegistry } from '../runtime/owner-mutate.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
 
@@ -123,6 +123,8 @@ handleQuery = createOwnerQuery({
   metaAssets: app.metaAssets,
   devices: app.devices,
   closureSentinel: app.closureSentinel,
+  persona: app.persona,
+  dataRoot,
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
@@ -135,6 +137,8 @@ handleMutate = createOwnerMutate({
   priestessNotes: app.priestessNotes,
   metaAssets: app.metaAssets,
   devices: app.devices,
+  agents: app.ctx.get('agents') as OwnerMutateAgentRegistry | undefined,
+  dataRoot,
   currentSessionId: () => currentSessionId,
   onPatch: (p) => term.pushStatePatch(p),
   onReceipt: (sid, r) => app.ownerUiReceipts.enqueue(sid, r),

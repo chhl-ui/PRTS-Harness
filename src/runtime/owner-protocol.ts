@@ -84,6 +84,8 @@ export type QueryWhat =
   | 'assets'
   | 'devices'
   | 'health'
+  | 'persona'
+  | 'model'
 
 export interface QueryArgs {
   /** `what='memory'` 必填：检索词。 */
@@ -114,6 +116,8 @@ export type OwnerMutateOp =
   | 'asset.rollback'
   | 'device.confirm'
   | 'device.safe-reset'
+  | 'model.select'
+  | 'model.effort'
 
 /**
  * 语音插件 Barge-in 打断请求（ADR-16 / P3-c）：
@@ -255,7 +259,7 @@ export type OwnerMutateResultPush =
     error: { code: MutateErrorCode; message: string }
   }
 
-export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive'
+export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model'
 
 export type VoiceState = 'idle' | 'speaking' | 'interrupted'
 

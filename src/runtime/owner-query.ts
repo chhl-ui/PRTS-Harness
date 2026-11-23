@@ -29,15 +29,20 @@ import { queryErrorPush, queryResultPush } from './owner-protocol.ts'
 import type { QueryRequest, QueryResultPush } from './owner-protocol.ts'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
+import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
 import type { MetaAssetGraph } from '../skills/index.ts'
 import type { DeviceTwinRegistry } from '../devices/index.ts'
+import { listSelectableProfiles, readProfile, resolveProfile } from './model-profile.ts'
 import type { ClosureSentinel } from './closure-sentinel.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
   list?(): Array<{ session?: { id?: string } }>
-  get?(id: string): { session?: unknown } | undefined
+  get?(id: string): {
+    session?: unknown
+    model?: { current?(): { provider: string; model: string; reasoningEffort?: string } | undefined }
+  } | undefined
 }
 
 export interface OwnerQueryDeps {
@@ -61,6 +66,10 @@ export interface OwnerQueryDeps {
   devices?: DeviceTwinRegistry
   /** P3-d 可露希尔自观测哨兵。 */
   closureSentinel?: ClosureSentinel
+  /** 人格库（桌面工作台的人格胶囊：当前预设 + 可切换列表）；只读 `activePreset()` / `listPresets()`。 */
+  persona?: Pick<PersonaStore, 'activePreset' | 'listPresets'>
+  /** 数据根路径（读 `model-profile.json` 用；缺省时回落默认预设）。 */
+  dataRoot?: string
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -146,6 +155,34 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '可露希尔自观测哨兵未配置'))
         }
         return Promise.resolve(queryResultPush(id, req.what, deps.closureSentinel.evaluate()))
+      }
+      case 'persona': {
+        if (deps.persona === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '人格库未配置'))
+        }
+        // `active: null` = 库里还没设当前人格（与「响应残缺」区分，同 sandbox 的 mode）。
+        return Promise.resolve(queryResultPush(id, req.what, {
+          active: deps.persona.activePreset() ?? null,
+          presets: deps.persona.listPresets(),
+        }))
+      }
+      case 'model': {
+        const activeProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
+          ? readProfile(deps.dataRoot)
+          : resolveProfile('deepseek')
+        const agent = deps.agents?.get?.(deps.currentSessionId())
+        const currentSel = agent?.model?.current?.()
+        const model = currentSel?.model
+          ?? (activeProfile.model !== '' ? activeProfile.model : (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'))
+        return Promise.resolve(queryResultPush(id, req.what, {
+          profile: activeProfile.id,
+          profileLabel: activeProfile.label,
+          contextWindow: activeProfile.contextWindow,
+          profiles: listSelectableProfiles(),
+          model,
+          reasoningEffort: currentSel?.reasoningEffort ?? 'high',
+          efforts: ['off', 'low', 'high', 'max'],
+        }))
       }
       default:
         return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', `未知的查询类别：${String(req.what)}`))

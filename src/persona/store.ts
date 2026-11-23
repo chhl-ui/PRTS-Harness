@@ -204,6 +204,12 @@ export class PersonaStore {
     return row?.preset
   }
 
+  /** 全部预设名（按名字升序）。只读投影查询，供所有者面板列出可切换的人格。 */
+  listPresets(): string[] {
+    const rows = this.db.prepare('SELECT preset FROM persona_presets ORDER BY preset').all() as Array<{ preset: string }>
+    return rows.map((r) => r.preset)
+  }
+
   /** 按名字取预设。查不到就是 undefined（不抛：`get` 是查表，不是断言）。 */
   get(preset: string): PersonaPreset | undefined {
     if (typeof preset !== 'string') return undefined

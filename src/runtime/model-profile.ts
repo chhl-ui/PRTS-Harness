@@ -110,6 +110,14 @@ export function listProfiles(): readonly ModelProfile[] {
   return MODEL_PROFILES
 }
 
+/**
+ * 可在工作台与 `/model` 列表里展示的模型预设：已退役的 `strata` 不再列出，
+ * 但保留 `MODEL_PROFILES` / `resolveProfile('strata')` 以兼容既有配置与测试。
+ */
+export function listSelectableProfiles(): readonly ModelProfile[] {
+  return MODEL_PROFILES.filter((p) => p.id !== 'strata')
+}
+
 /** 按 id 取预设；未知/非字符串一律回落默认，不抛。 */
 export function resolveProfile(id: unknown): ModelProfile {
   const hit = MODEL_PROFILES.find((p) => p.id === id)

@@ -6,7 +6,7 @@ import { AuditLog } from '../../audit/audit.ts'
 import { renderCostReport, startOfLocalDay } from '../../cost/gate.ts'
 import { consolidationPriceFromEnv, priceFromEnv } from '../../cost/pricing.ts'
 import { resolveFactMinImportance } from '../../memory/index.ts'
-import { listProfiles, readProfile, writeProfile } from '../../runtime/model-profile.ts'
+import { listSelectableProfiles, readProfile, writeProfile } from '../../runtime/model-profile.ts'
 import type { WakeClock } from '../../runtime/wake-clock.ts'
 import type { ChatDeps } from '../chat.ts'
 
@@ -107,7 +107,7 @@ export async function runModel(deps: ChatDeps, arg: string): Promise<void> {
   const current = readProfile(deps.dataRoot)
   if (arg === '') {
     deps.out(`[prts] 当前模型预设：${current.label}（窗口 ${current.contextWindow}）\n`)
-    for (const p of listProfiles()) {
+    for (const p of listSelectableProfiles()) {
       deps.out(`[prts]   ${p.id === current.id ? '*' : ' '} ${p.id} — ${p.label}\n`)
     }
     deps.out('[prts] 用法：/model <预设名>；切换后需重启当前入口才生效（窗口在启动期定）\n')
@@ -122,6 +122,47 @@ export async function runModel(deps: ChatDeps, arg: string): Promise<void> {
     deps.out(`[prts] ${error instanceof Error ? error.message : String(error)}\n`)
     deps.out('[prts] 用法：/model <预设名>\n')
   }
+  deps.onIdle?.()
+}
+
+const VALID_EFFORTS = ['off', 'low', 'high', 'max'] as const
+
+/** `/effort [off|low|high|max]`：查看 / 热切当前会话思考强度（下一轮生效，无需重启）。 */
+export async function runEffort(
+  deps: ChatDeps,
+  agent: {
+    model?: {
+      current?(): { provider: string; model: string; reasoningEffort?: string } | undefined
+      select?(sel: { provider: string; model: string; reasoningEffort?: string }): void
+    }
+  },
+  arg: string,
+): Promise<void> {
+  const cur = agent.model?.current?.()
+  const currentEffort = cur?.reasoningEffort ?? 'high'
+  if (arg === '') {
+    deps.out(`[prts] 当前思考强度：${currentEffort}（模型：${cur?.model ?? (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat')}）\n`)
+    deps.out('[prts] 用法：/effort <off|low|high|max>（热切，下一轮生效）\n')
+    deps.onIdle?.()
+    return
+  }
+  const target = arg.toLowerCase()
+  if (!(VALID_EFFORTS as readonly string[]).includes(target)) {
+    deps.out(`[prts] 未知思考强度：${arg}；可选 off / low / high / max\n`)
+    deps.onIdle?.()
+    return
+  }
+  if (agent.model?.select === undefined) {
+    deps.out('[prts] 当前会话适配器不支持热切思考强度\n')
+    deps.onIdle?.()
+    return
+  }
+  agent.model.select({
+    provider: cur?.provider ?? 'deepseek-official',
+    model: cur?.model ?? (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'),
+    reasoningEffort: target,
+  })
+  deps.out(`[prts] 已切换思考强度：${target}（下一轮生效）\n`)
   deps.onIdle?.()
 }
 

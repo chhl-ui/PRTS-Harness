@@ -16,6 +16,7 @@ import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
 import type { MetaAssetGraph, SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
+import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
 import {
   ownerMutateErrorPush,
   ownerMutateResultPush,
@@ -26,6 +27,24 @@ import {
 } from './owner-protocol.ts'
 
 const OWNER = { kind: 'owner' } as const
+
+const VALID_EFFORTS = ['off', 'low', 'high', 'max'] as const
+type EffortLevel = (typeof VALID_EFFORTS)[number]
+const EFFORT_LABEL: Record<EffortLevel, string> = {
+  off: '关闭',
+  low: '轻量',
+  high: '深度',
+  max: '极限',
+}
+
+export interface OwnerMutateAgentRegistry {
+  get?(id: string): {
+    model?: {
+      current?(): { provider: string; model: string; reasoningEffort?: string } | undefined
+      select?(sel: { provider: string; model: string; reasoningEffort?: string }): void
+    }
+  } | undefined
+}
 
 export interface OwnerMutatePatch {
   domain: StatePatchDomain
@@ -46,6 +65,8 @@ export interface OwnerMutateDeps {
   priestessNotes?: PriestessNoteStore
   metaAssets?: MetaAssetGraph
   devices?: DeviceTwinRegistry
+  agents?: OwnerMutateAgentRegistry
+  dataRoot?: string
   currentSessionId(): string
   onPatch?: (patch: OwnerMutatePatch) => void
   onReceipt?: (sessionId: string, receipt: string) => void
@@ -351,6 +372,80 @@ export function createOwnerMutate(
           const device = await deps.devices.forceSafeState(OWNER, deviceId, reason)
           const receipt = `设备 ${deviceId} 已执行安全态复位（${reason}）`
           return commit(req, 'devices', { device }, { device }, receipt)
+        }
+        case 'model.effort': {
+          const effort = requireStr(args, 'effort') as EffortLevel
+          if (!(VALID_EFFORTS as readonly string[]).includes(effort)) {
+            throw mutateError('bad-request', `未知思考强度：${effort}（可选 off / low / high / max）`)
+          }
+          const activeProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
+            ? readProfile(deps.dataRoot)
+            : resolveProfile('deepseek')
+          const agent = deps.agents?.get?.(deps.currentSessionId())
+          const cur = agent?.model?.current?.()
+          const provider = cur?.provider ?? 'deepseek-official'
+          const model = cur?.model
+            ?? (activeProfile.model !== '' ? activeProfile.model : (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'))
+          agent?.model?.select?.({ provider, model, reasoningEffort: effort })
+          const payload = {
+            profile: activeProfile.id,
+            profileLabel: activeProfile.label,
+            contextWindow: activeProfile.contextWindow,
+            model,
+            reasoningEffort: effort,
+            needsRestart: false,
+          }
+          const receipt = `思考强度已切换为「${EFFORT_LABEL[effort]}」(${effort})，下一轮立即生效`
+          return commit(req, 'model', payload, payload, receipt)
+        }
+        case 'model.select': {
+          const profileArg = optionalStr(args, 'profile')
+          const modelArg = optionalStr(args, 'model')
+          const effortArg = optionalStr(args, 'reasoningEffort') as EffortLevel | undefined
+          if (profileArg === undefined && modelArg === undefined && effortArg === undefined) {
+            throw mutateError('bad-request', 'model.select 至少需要 args.profile、args.model 或 args.reasoningEffort 之一')
+          }
+          if (profileArg !== undefined && !listProfiles().some((p) => p.id === profileArg)) {
+            throw mutateError('bad-request', `未知的模型预设：${profileArg}`)
+          }
+          if (effortArg !== undefined && !(VALID_EFFORTS as readonly string[]).includes(effortArg)) {
+            throw mutateError('bad-request', `未知思考强度：${effortArg}`)
+          }
+          const prevProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
+            ? readProfile(deps.dataRoot)
+            : resolveProfile('deepseek')
+          const nextProfile = profileArg !== undefined
+            ? (deps.dataRoot !== undefined && deps.dataRoot !== ''
+              ? writeProfile(deps.dataRoot, profileArg)
+              : resolveProfile(profileArg))
+            : prevProfile
+          const needsRestart = profileArg !== undefined && nextProfile.id !== prevProfile.id
+          const agent = deps.agents?.get?.(deps.currentSessionId())
+          const cur = agent?.model?.current?.()
+          const targetModel = modelArg
+            ?? (nextProfile.model !== ''
+              ? nextProfile.model
+              : (cur?.model ?? (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat')))
+          const targetEffort = (effortArg ?? cur?.reasoningEffort ?? 'high') as EffortLevel
+          if (!needsRestart || modelArg !== undefined || effortArg !== undefined) {
+            agent?.model?.select?.({
+              provider: cur?.provider ?? 'deepseek-official',
+              model: targetModel,
+              reasoningEffort: targetEffort,
+            })
+          }
+          const payload = {
+            profile: nextProfile.id,
+            profileLabel: nextProfile.label,
+            contextWindow: nextProfile.contextWindow,
+            model: targetModel,
+            reasoningEffort: targetEffort,
+            needsRestart,
+          }
+          const receipt = needsRestart
+            ? `已切换模型预设为「${nextProfile.label}」(需重启服务生效)`
+            : `已切换模型路由为 ${targetModel} / 思考「${EFFORT_LABEL[targetEffort] ?? targetEffort}」(下一轮生效)`
+          return commit(req, 'model', payload, payload, receipt)
         }
         default:
           return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)

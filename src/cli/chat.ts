@@ -38,7 +38,7 @@ import {
   runCorrect, runForget, runForgetSession, runIntent, runMemoryFind, runSessionsPrune,
 } from './commands/memory-commands.ts'
 import {
-  runClock, runCost, runModel, runPersona, runSandbox,
+  runClock, runCost, runEffort, runModel, runPersona, runSandbox,
 } from './commands/system-commands.ts'
 import { runSkill } from './commands/skill-command.ts'
 import {
@@ -726,6 +726,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       // ---- 模型后端预设（owner 通道；重启当前入口后生效）----
       if (line === '/model' || line.startsWith('/model ')) {
         await runModel(deps, line.slice('/model'.length).trim())
+        continue
+      }
+      // ---- 思考强度热切（off/low/high/max；下一轮生效）----
+      if (line === '/effort' || line.startsWith('/effort ')) {
+        await runEffort(deps, agent as Parameters<typeof runEffort>[1], line.slice('/effort'.length).trim())
         continue
       }
       // ---- 沙箱三档切换（仅可查看 / 工作区内修改 / 完全权限）----
