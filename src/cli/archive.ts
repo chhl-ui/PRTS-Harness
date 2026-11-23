@@ -49,6 +49,8 @@ const CORE_TABLES = ['ledger_events', 'audit_events', 'tasks', 'evidence']
  */
 const PERSONA_TABLES = ['persona_presets', 'persona_events', 'persona_active']
 const SKILLS_TABLES = ['skill_events', 'skills']
+/** T2-a 外部文献库：无哈希链，导出按一致性副本 + sha，导入只核对条数。 */
+const KB_TABLES = ['kb_documents', 'kb_chunks']
 const EMOTION_TABLES = ['emotion_events', 'emotion_state']
 const META_ASSETS_TABLES = ['meta_asset_events', 'meta_assets']
 
@@ -283,6 +285,16 @@ export function exportArchive(input: {
     )
   }
 
+  // T2-a 外部文献库：静态文献不是事实账本、没有哈希链，所以不参与 chain 校验；
+  // 但它是「博士的资料」而不是缓存——同样要能导走。用 VACUUM INTO 出一致副本 + sha256。
+  const kbDbSrc = join(input.dataRoot, 'kb.sqlite')
+  if (existsSync(kbDbSrc)) {
+    const dest = join(input.outDir, 'kb.sqlite')
+    vacuumInto(kbDbSrc, dest)
+    sha256['kb.sqlite'] = sha256File(dest)
+    for (const t of KB_TABLES) counts[t] = countIn(dest, t)
+  }
+
   // 人格快照：整份 profile 文件复制进归档。人设嵌在其中的 agent-preset.persona 里，
   // 单独抽出来需要 YAML 解析 + 回写，格式一漂移人设就失效；整份存 + 哈希比对更稳。
   let persona: PersonaSnapshot | null = null
@@ -382,6 +394,11 @@ export function importArchive(input: {
   verifyImportedStore(
     join(input.dataRoot, 'meta-assets.sqlite'), META_ASSETS_TABLES, manifest.counts, counts,
     (p) => verifySingleChain(p, (x) => MetaAssetGraph.open(x)), '导入后核对失败：meta-assets.sqlite 事件链在',
+  )
+  // KB 无链：sha 已在落地前逐文件核对，这里只核对条数（文件不存在则跳过）。
+  verifyImportedStore(
+    join(input.dataRoot, 'kb.sqlite'), KB_TABLES, manifest.counts, counts,
+    () => ({ ok: true }), '',
   )
 
   // 人格：全新安装（目标不存在）才写；已存在且内容不同则拒绝，除非显式 forcePersona。

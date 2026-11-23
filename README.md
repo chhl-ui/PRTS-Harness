@@ -77,7 +77,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码，不要抄文档：`grep -rn "name: 'prts_" src`。
 
-- **PRTS 自有工具**（当前 30 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载；`PRTS_WEB_SEARCH` 控的是 DSH 侧 server-side search，不是这两个工具）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
+- **PRTS 自有工具**（当前 32 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载；`PRTS_WEB_SEARCH` 控的是 DSH 侧 server-side search，不是这两个工具）、知识库 2（`prts_kb_search` / `prts_kb_read_chunk`，只读；命中外部文献会给会话打 external 污点）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
 - **DSH 插件工具**（`config\prts.yml`）：`read` / `read_image` / `write` / `edit`（经 K2a 守卫）、`glob` / `grep`（ripgrep 后端）、`working_directory`（只切会话 cwd，不产生能力）、`pwsh`（win32）/ `bash`（非 win32，互斥）。
 - **写前必读**：`write` 新建放行；覆盖会话从未接触过的已存在文件被拒（`FS_NOT_OBSERVED`）；`edit` 必须先读，读过后文件被外部改动会报 `FS_STALE_VERSION`。回归见 `test\runtime\fs-tools.test.ts`。
 - **模型侧不接受 actor 入参**：actor 在工具内部写死为 `{ kind: 'model', sessionId }`；属于 owner/system 的固定通道没有任何工具封装。
@@ -132,7 +132,7 @@ src\
   spill\        工具输出卸载：超阈值落文件与多尺度视觉卸载，read 可回读
   archive\      加密增量备份与冷热分层（`prts backup`）
   devices\      物理设备 Digital Twin 核对与安全联锁（面板协议已接，真实驱动源冻结）
-  kb\           外部静态知识库（库层已建，运行时冻结）
+  kb\           外部静态知识库：页段级引用 + 只读工具 + 外部污点（T2-a）
   runtime\      start.ts（boot + 接线）、assembly.ts（注入链）、task-tools、subtask、
                 background-actors、clean-room-verifier、terminal-server、owner-protocol、
                 owner-query、owner-mutate、各 *-tools、tool-loop-guard

@@ -16,6 +16,7 @@ import { sha256hex } from '../chain/index.ts'
 import { chunkDocument } from './chunker.ts'
 import type {
   KbChunk,
+  KbChunkRef,
   KbDocument,
   KbIngestDirectoryOptions,
   KbIngestDirectoryResult,
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
   doc_id          TEXT NOT NULL REFERENCES kb_documents(doc_id) ON DELETE CASCADE,
   chunk_index     INTEGER NOT NULL,
   heading         TEXT,
+  page            INTEGER,
   body            TEXT NOT NULL,
   char_start      INTEGER NOT NULL,
   char_end        INTEGER NOT NULL,
@@ -77,6 +79,7 @@ interface ChunkJoinRow {
   doc_id: string
   chunk_index: number
   heading: string | null
+  page: number | null
   body: string
   uri: string
   title: string
@@ -193,6 +196,12 @@ export class KbStore {
       db.exec('BEGIN IMMEDIATE')
       try {
         db.exec(SCHEMA)
+        // 旧库补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列。
+        // 页号是 T2-a 新增的引用维度，旧库升级后必须能读到 page（null = 无页概念）。
+        const cols = db.prepare('PRAGMA table_info(kb_chunks)').all() as Array<{ name: string }>
+        if (!cols.some((c) => c.name === 'page')) {
+          db.exec('ALTER TABLE kb_chunks ADD COLUMN page INTEGER')
+        }
         db.exec('COMMIT')
       } catch (err) {
         db.exec('ROLLBACK')
@@ -267,6 +276,7 @@ export class KbStore {
       const chunks = chunkDocument(input.content, {
         maxChunkChars: input.maxChunkChars,
         overlapChars: input.overlapChars,
+        pageStarts: input.pageStarts,
       })
 
       if (existing !== undefined) {
@@ -287,8 +297,8 @@ export class KbStore {
 
       const insertChunk = this.db.prepare(
         `INSERT INTO kb_chunks
-          (chunk_id, doc_id, chunk_index, heading, body, char_start, char_end, token_estimate)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          (chunk_id, doc_id, chunk_index, heading, page, body, char_start, char_end, token_estimate)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       const insertFts = this.db.prepare('INSERT INTO kb_fts_chunks(rowid, body) VALUES (?, ?)')
 
@@ -298,6 +308,7 @@ export class KbStore {
           docId,
           c.chunkIndex,
           c.heading,
+          c.page,
           c.text,
           c.charStart,
           c.charEnd,
@@ -342,11 +353,14 @@ export class KbStore {
         const relPosix = relative(rootResolved, full).replace(/\\/g, '/')
         const uri = `${prefix}${relPosix}`
         seenUris.add(uri)
-        const content = readFileSync(full, 'utf8')
+        const read = opts.readFile === undefined
+          ? { content: readFileSync(full, 'utf8') }
+          : opts.readFile(full, relPosix)
         const out = this.ingest({
           uri,
           title: relPosix,
-          content,
+          content: read.content,
+          ...(read.pageStarts === undefined ? {} : { pageStarts: read.pageStarts }),
           sourceTrust: opts.sourceTrust,
           tags: opts.tags,
           maxChunkChars: opts.maxChunkChars,
@@ -396,6 +410,7 @@ export class KbStore {
       doc_id: string
       chunk_index: number
       heading: string | null
+      page: number | null
       body: string
       char_start: number
       char_end: number
@@ -406,11 +421,47 @@ export class KbStore {
       docId: r.doc_id,
       chunkIndex: r.chunk_index,
       heading: r.heading,
+      page: r.page,
       text: r.body,
       charStart: r.char_start,
       charEnd: r.char_end,
       tokenEstimate: r.token_estimate,
     }))
+  }
+
+  /**
+   * 按 chunkId 读回单块与所属文档：`prts_kb_read_chunk` 的唯一取数入口。
+   * 返回 null 表示块不存在（被重新导入后旧 chunkId 会失效——引用过期要说清楚，不返回别的内容）。
+   */
+  getChunk(chunkId: string): KbChunkRef | null {
+    const row = this.db.prepare('SELECT * FROM kb_chunks WHERE chunk_id = ?').get(chunkId) as {
+      chunk_id: string
+      doc_id: string
+      chunk_index: number
+      heading: string | null
+      page: number | null
+      body: string
+      char_start: number
+      char_end: number
+      token_estimate: number
+    } | undefined
+    if (row === undefined) return null
+    const doc = this.db.prepare('SELECT * FROM kb_documents WHERE doc_id = ?').get(row.doc_id) as DocRow | undefined
+    if (doc === undefined) return null
+    return {
+      chunk: {
+        chunkId: row.chunk_id,
+        docId: row.doc_id,
+        chunkIndex: row.chunk_index,
+        heading: row.heading,
+        page: row.page,
+        text: row.body,
+        charStart: row.char_start,
+        charEnd: row.char_end,
+        tokenEstimate: row.token_estimate,
+      },
+      document: mapDocRow(doc),
+    }
   }
 
   /**
@@ -429,7 +480,7 @@ export class KbStore {
     if (longTokens.length > 0) {
       const ftsMatch = longTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
       const ftsRows = this.db.prepare(
-        `SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading, c.body,
+        `SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading, c.page, c.body,
                 d.uri, d.title, d.source_trust, d.tags_json
            FROM kb_fts_chunks
            JOIN kb_chunks c ON c.rowid = kb_fts_chunks.rowid
@@ -451,7 +502,7 @@ export class KbStore {
       return [pat, pat, pat]
     })
     const likeRows = this.db.prepare(
-      `SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading, c.body,
+      `SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading, c.page, c.body,
               d.uri, d.title, d.source_trust, d.tags_json
          FROM kb_chunks c
          JOIN kb_documents d ON d.doc_id = c.doc_id
@@ -499,6 +550,7 @@ export class KbStore {
           uri: row.uri,
           title: row.title,
           heading: row.heading,
+          page: row.page,
           snippet: buildSnippet(row.body, tokens),
           text: row.body,
           score: finalScore,
@@ -529,7 +581,8 @@ export function formatKbCitationsBlock(hits: readonly KbSearchHit[], maxChars?: 
 
   for (const hit of hits) {
     const head = hit.heading ? ` > ${hit.heading}` : ''
-    const entry = `${hit.citation} [source_trust=${hit.sourceTrust}] ${hit.title}${head}\n${hit.snippet}`
+    const page = hit.page === null ? '' : ` [p.${hit.page}]`
+    const entry = `${hit.citation}${page} [source_trust=${hit.sourceTrust}] ${hit.title}${head}\n${hit.snippet}`
     const sep = blocks.length > 0 ? 2 : 0
     if (total + sep + entry.length > limit) break
     blocks.push(entry)

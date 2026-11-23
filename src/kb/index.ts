@@ -6,11 +6,13 @@ export { KbStore, formatKbCitationsBlock } from './store.ts'
 export { chunkDocument, type ChunkOptions, type RawChunk } from './chunker.ts'
 export type {
   KbChunk,
+  KbChunkRef,
   KbDocument,
   KbIngestDirectoryOptions,
   KbIngestDirectoryResult,
   KbIngestInput,
   KbIngestResult,
+  KbReadFile,
   KbSearchHit,
   KbSearchQuery,
   KbSourceTrust,

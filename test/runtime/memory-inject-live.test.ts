@@ -74,7 +74,9 @@ test('inject-live: 每轮新增注入、历史回放计数递增、本会话 tur
     const sessDir = join(dataRoot, 'dsh-home', 'sessions')
     let jl = ''
     if (existsSync(sessDir)) for (const f of readdirSync(sessDir, { recursive: true }) as string[]) try { jl += readFileSync(join(sessDir, f), 'utf8') } catch { /* dir */ }
-    const injLines = jl.split('\n').filter(l => l.includes(INJ))
+    // 只数注入消息本身：`request/header` 也会把工具描述写进日志，任何描述里出现
+    // 「记忆检索」四个字都会让纯文本过滤多数一条（2026-11-23 被 KB 工具描述命中）。
+    const injLines = jl.split('\n').filter(l => l.includes(INJ) && l.includes('"type":"user/message"'))
     assert.equal(injLines.length, 3, `会话日志应有 3 条注入消息：实得 ${injLines.length}`)
   } finally {
     await app?.dispose()

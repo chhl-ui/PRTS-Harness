@@ -9,6 +9,7 @@ import type { Manifest, ProtectedSpec } from '../integrity/manifest.ts'
 import { IntegrityError } from '../integrity/errors.ts'
 import { initCoreDb } from '../core/init.ts'
 import { emotionCommand } from './emotion.ts'
+import { kbCommand } from './kb.ts'
 import { startupCheck } from '../core/startup-check.ts'
 import { AuditLog } from '../audit/index.ts'
 import { memoryCommand, memoryEmbedVectors, memoryExtractFacts, memorySummarize } from './memory.ts'
@@ -235,6 +236,7 @@ try {
   else if (args[0] === 'archive') code = archiveCommand(args.slice(1))
   else if (args[0] === 'backup') code = backupCommand(args.slice(1))
   else if (args[0] === 'emotion') code = emotionCommand(args.slice(1))
+  else if (args[0] === 'kb') code = kbCommand(args.slice(1))
   else {
     console.error('usage: prts upgrade ... | prts memory <stats|consolidate|retire|restore> ... | prts archive <export|import> ... | prts backup <create|restore|drill> ... | prts emotion <get|set> ...')
     code = 2

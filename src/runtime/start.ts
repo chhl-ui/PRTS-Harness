@@ -29,6 +29,7 @@ import { registerWebSearch } from './web-search.ts'
 import { createWebTools } from './web-tools.ts'
 import { createIntentTools } from './intent-tools.ts'
 import { createSkillTools } from './skill-tools.ts'
+import { createKbTools } from './kb-tools.ts'
 import { attachIntentTrigger } from './intent-trigger.ts'
 import { attachMemoryInjection } from './memory-inject.ts'
 import { attachAssembly } from './assembly.ts'
@@ -96,6 +97,7 @@ import type { TextGenerator } from '../memory/index.ts'
 import { MetaAssetGraph, SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
+import { KbStore } from '../kb/index.ts'
 import { PythonReranker } from '../memory/rerank.ts'
 import { attachSpill, resolveSpillRoot } from '../spill/wiring.ts'
 import { attachPersonaSection } from './persona-section.ts'
@@ -217,6 +219,8 @@ function unrunnablePlugins(configPath: string): string[] {
 export async function startRuntime(o: StartRuntimeOptions): Promise<{
   /** 记忆库句柄（打不开时为 undefined）。 */
   memory?: MemoryStore
+  /** 外部文献库句柄（T2-a；打不开时为 undefined，模型侧 KB 工具随之缺席）。 */
+  kb?: KbStore
   /** 人格、技能、情绪库共享单句柄（打不开或链断时为 undefined）。 */
   persona?: PersonaStore
   skills?: SkillStore
@@ -542,6 +546,16 @@ async function wireBootedRuntime(params: {
     }
   } catch (error) {
     console.error(`[prts] memory store unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  // T2-a 外部文献库：独立 `kb.sqlite`，与记忆/技能同构的「打不开就缺席」。
+  // 它不是安全面——没有库只是少了文献检索，对话照常。与记忆库物理隔离，
+  // 静态文献无时间衰减（ADR-23）；导入是所有者 CLI 动作，模型面只有只读工具。
+  let kb: KbStore | undefined
+  try {
+    kb = KbStore.open(process.env.PRTS_KB_DB ?? join(o.dataRoot, 'kb.sqlite'))
+  } catch (error) {
+    console.error(`[prts] kb store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
 
   // V1-09 技能库：独立 DB、独立链。与记忆面互不牵连——记忆挂了不该连带让
@@ -1087,6 +1101,10 @@ async function wireBootedRuntime(params: {
   // 人工闸门退到 /skill（博士随时可撤）与哈希链（逐条可 verify）。
   const skillTools = skills === undefined ? undefined : createSkillTools(tools, { store: skills })
 
+  // T2-a：知识库只读工具。外部文献命中会经 Authority 打会话污点，
+  // 之后出境网络/工作区外写/高权变更升级为逐次审批（capability × taint）。
+  const kbTools = kb === undefined ? undefined : createKbTools(tools, { store: kb, authority })
+
   // ⑥ 子任务上下文：模型侧 prts_subtask。派生闸与深度上限在工具内；
   // 子会话的 roots 注册、dispose、释放都由 spawnSubtask 负责。
   const subtaskTool = createSubtaskTool(tools, {
@@ -1151,6 +1169,7 @@ async function wireBootedRuntime(params: {
     ...sessionTools.names,
     ...(webTools?.names ?? []),
     ...(skillTools?.names ?? []),
+    ...(kbTools?.names ?? []),
     ...subtaskTool.names,
   ].length
 
@@ -1716,6 +1735,8 @@ async function wireBootedRuntime(params: {
     persona,
     skills,
     emotion,
+    /** 外部文献库句柄（T2-a；打不开时为 undefined）。 */
+    kb,
     /** Authority/Ledger 共用的 core.sqlite 路径——chat 的 forgetFlow 用它在同库记 K4 删除。 */
     dbPath,
     /**
@@ -1732,6 +1753,7 @@ async function wireBootedRuntime(params: {
       ...sessionTools.names,
       ...(webTools?.names ?? []),
       ...(skillTools?.names ?? []),
+      ...(kbTools?.names ?? []),
       ...subtaskTool.names,
     ],
     /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
@@ -1789,10 +1811,12 @@ async function wireBootedRuntime(params: {
       webTools?.dispose()
       await webSearchOff?.()
       skillTools?.dispose()
+      kbTools?.dispose()
       subtaskTool.dispose()
       skillInjection?.dispose()
       metaAssets?.close()
       skills?.close()
+      kb?.close()
       emotionInjection?.dispose()
       emotion?.close()
       persona?.close()

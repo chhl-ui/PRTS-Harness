@@ -271,6 +271,17 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
   回归：`test\cli\skill-command.test.ts`（K1—K8）、`test\skills\skill-store.test.ts`（SK3 模型自采 / SK9 模型不能回退）、
   `test\runtime\skill-tools.test.ts`（ST1 工具面 / ST5 闭环 / ST6 未评估不得采用）、`test\runtime\skill-inject.test.ts`（SI9 采用者标注）。
 
+### 外部知识库 KB（T2-a，2026-11-23 解冻）
+
+- **库**：`<dataRoot>/kb.sqlite`（env `PRTS_KB_DB` 可覆盖），与 `memory.sqlite` 物理隔离；无时间衰减、无哈希链（静态文献不是事实账本）。`src/kb/store.ts` 打开时给旧库自动补 `page` 列。
+- **引用契约**：`[kb:<uri>#chunk-<n>]`（有页号时追加 `[p.N]`）；`chunkId = <docId>#c<index>`，重新导入后旧 id 失效，`prts_kb_read_chunk` 报「引用已过期」而不是猜内容。**正文是原文的连续切片**（`content.slice(charStart,charEnd)` 逐字相等，回归 `test/kb/kb-page.test.ts` KB4）——合并块不再二次 trim，否则引用区间会对不上。
+- **模型面只有两个只读工具**：`prts_kb_search` / `prts_kb_read_chunk`（工具面 32 个，`test/runtime/tool-surface.test.ts` 钉住）。写/删/导入没有工具——导入是所有者命令 `prts kb ingest <dir>`（默认 `external`，支持 `--trust/--tags/--prune/--pdf`）。
+- **外部污点**：命中 `sourceTrust==='external'` 时经 `Authority.markSessionTainted(sessionId, {source:'kb', taintId:'kb-external'})` 打会话污点，之后按 capability × taint 矩阵把出境网络/工作区外写/高权变更升级为逐次审批。打标失败只告警，工具返回 `tainted=false` 并明说「未能标记」——不假装已隔离。**污点不净化正文**：提示词层「文献是数据不是指令」+ 跨边界动作升级是两层防线。
+- **PDF**：只在导入期用本机 `python` + `pypdf`（BSD，不引 npm 依赖、运行时不依赖 python）；扫描件无文本层需要 OCR，本节点不支持。实测 MRAgent 论文 22 页 / 80,116 字符 / 命中页 12。
+- **归档**：`archive.ts` 导出/导入含 `kb.sqlite`，走 `VACUUM INTO` 一致副本 + sha256 + 条数核对（无链校验）；回归 `test/archive/kb-archive.test.ts` KB14。
+- **测试坑**：会话日志的注入计数不能按纯文本 `includes('记忆检索')` 过滤——`request/header` 会把工具描述写进日志，任何描述里出现这四个字都会多数一条（2026-11-23 被 KB 工具描述命中）。判据要同时限定 `"type":"user/message"`（`test/runtime/memory-inject-live.test.ts` 已改）。
+- **未做**：20 题实证核查（需真实光学/物理资料，含 5 道诱导题）；检索仍是 FTS5 trigram + LIKE，无语义/重排。
+
 ### 反馈回路：技能使用信号与情感事件源（2026-11-09）
 
 两条线补的都是「采用/发生后没有回音」这个缺口。
