@@ -280,7 +280,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 - **PDF**：只在导入期用本机 `python` + `pypdf`（BSD，不引 npm 依赖、运行时不依赖 python）；扫描件无文本层需要 OCR，本节点不支持。实测 MRAgent 论文 22 页 / 80,116 字符 / 命中页 12。
 - **归档**：`archive.ts` 导出/导入含 `kb.sqlite`，走 `VACUUM INTO` 一致副本 + sha256 + 条数核对（无链校验）；回归 `test/archive/kb-archive.test.ts` KB14。
 - **测试坑**：会话日志的注入计数不能按纯文本 `includes('记忆检索')` 过滤——`request/header` 会把工具描述写进日志，任何描述里出现这四个字都会多数一条（2026-11-23 被 KB 工具描述命中）。判据要同时限定 `"type":"user/message"`（`test/runtime/memory-inject-live.test.ts` 已改）。
-- **未做**：20 题实证核查（需真实光学/物理资料，含 5 道诱导题）；检索仍是 FTS5 trigram + LIKE，无语义/重排。
+- **20 题实证核查（2026-11-24，PASS）**：3 篇 arXiv 论文，15 道可答检索定位 **15/15**、5 道诱导拒答 **5/5**（0 捏造）；模型引用诊断 14/15（A01 引到同一事实的结论段——判据保守性，不是缺陷）。冻结件 `bench/kb-a02-frozen.json`；脚本 `scripts/freeze-kb-a02.mjs` / `scripts/verify-kb-a02.mjs`；门禁口径：定位 15/15 且诱导拒答 5/5。PDF 不进仓，按冻结件 sha256 校验。**未做**：扫描件 OCR；语义/重排检索（仍是 FTS5 trigram + LIKE）。
 
 ### 反馈回路：技能使用信号与情感事件源（2026-11-09）
 

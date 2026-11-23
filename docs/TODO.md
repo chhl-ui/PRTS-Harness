@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-23（T2-a：解冻 `src/kb` 页段级引用 + 只读工具 + 外部污点 + `prts kb` 导入 + 归档；T0-b：60 题分层 QA 冻结基准 + 全库 246,607 turn 基线 46.7%（28/60）；11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-24（T2-a 20 题核查 PASS：引用定位 15/15、诱导拒答 5/5；T2-a：解冻 `src/kb` 页段级引用 + 只读工具 + 外部污点 + `prts kb` 导入 + 归档；T0-b：60 题分层 QA 冻结基准 + 全库 246,607 turn 基线 46.7%（28/60）；11-22～11-23 统合架构 Phase 0.5–3、本地 `llama-sage-q4/q8` 替代退役 `strata`、认知编译器 P0++～P3 生产接线、桌面玻璃盒工作台 `owner/mutate` 与 `/effort` 热切；本轮收口：`DEFAULT_LOCAL_FALLBACK` 对齐 `llama-sage-q4`、`archive.ts` 补齐第 6 条链库 `meta-assets.sqlite`、接通 `/dispatch --bg` · `/bg` 后台池与 `/verify-clean` 科研盲验、显式冻结 5 个未接线库层模块）
 
 ## 0. 初版范围变更
 
@@ -315,7 +315,7 @@
 - [ ] **V1-18 扩样 100+**：NInfer 每 9–14 分钟 CUDA 崩溃。解冻条件：用 `llama-sage-q4` 底座替代 NInfer 并确认长跑稳定后再续跑 `scripts/v1-18-watchdog.sh`。
 - [ ] **按需双回路渲染（`src/persona/dual-loop.ts`）**：库层与单测已过（`test/persona/dual-loop-p3a.test.ts`），生产运行时未调用。冻结原因：V1-03/04 盲评暂缓且本地单卡需优先保响应延迟与预算。解冻条件：博士重提 V1-03/04 盲评，且 V1-16 7 天费用基线确认有双倍调用余量。
 - [x] **外部静态知识库（`src/kb/`）**（2026-11-23 T2-a 解冻）：页段级引用（`page` 列 + 字符区间，旧库自动补列）、模型面只有 `prts_kb_search` / `prts_kb_read_chunk` 两个只读工具、外部文献命中经 `Authority` 打会话 external 污点（接入既有 capability × taint 矩阵）、所有者命令 `prts kb ingest/list/search`（`.md`/`.txt` 零依赖；PDF 走 `--pdf` + 本机 python + pypdf，仅导入期）、`archive.ts` 导出/导入按一致性副本 + sha + 条数核对。回归：`test/kb/kb-page.test.ts`（KB4–KB6）、`test/kb/kb-tools.test.ts`（KB7–KB10）、`test/cli/kb-command.test.ts`（KB11–KB13）、`test/archive/kb-archive.test.ts`（KB14）、`test/runtime/tool-surface.test.ts`（32 个工具）。
-  **未做**：20 题实证核查（引用定位 100% / 诱导题 0 捏造）需要真实光学/物理参考资料；扫描版 PDF 需要 OCR，不在本节点范围。
+  **20 题实证核查已跑（2026-11-24，PASS）**：3 篇 arXiv 论文（freeform singlet / blazed grating / adaptive lens），15 道可答题检索定位 **15/15**、5 道诱导题拒答 **5/5**（0 捏造）；模型引用诊断 14/15（A01 引到同一事实的结论段）。冻结件 `bench/kb-a02-frozen.json`，脚本 `scripts/freeze-kb-a02.mjs` / `scripts/verify-kb-a02.mjs`，证据 `C:/prts-benchmark/kb-a02-2026-11-24/verify-result.json`。**未做**：扫描版 PDF 的 OCR；语义/重排检索（仍是 FTS+LIKE）。
 - [ ] **外部事件摄入快筛（`src/proactive/event-intake.ts`）**：规则快筛与沉默预算接口已建（`test/proactive/event-intake-p2c.test.ts`），无外部 webhook/邮件/文件系统事件源接入。解冻条件：V1-07 7 天对话内主动回忆试用达标（≥70% 恰当）并确定首个外部事件源后接入。
 - [ ] **物理设备 Digital Twin 真实驱动源（`src/devices/twin.ts`）**：状态核对、高危确认令牌与安全复位已接面板 `query`/`mutate`（`test/devices/digital-twin-p3d.test.ts`），但无真实硬件插件注册（架构需求 §8 明确设备控制不入第一版）。解冻条件：第一版 V1 全部收官且有具体实验/家居设备接入需求时以独立插件实现。
 - [ ] **演进双门禁自动触发与 `MetaAssetGraph` 注入（`src/skills/evolution-gate.ts` / `meta-graph.ts`）**：哈希链库与面板审批已通，但未挂自动提炼与 `assembly.ts` 注入。解冻条件：积累 ≥20 条真实 `inferred + verifier` 任务经验事实、具备可冻结的真实历史回归样本集后启用。

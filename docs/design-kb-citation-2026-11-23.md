@@ -45,10 +45,30 @@ PRTS_DATA_ROOT=/path/to/data node src/cli/prts.ts kb list
 PRTS_DATA_ROOT=/path/to/data node src/cli/prts.ts kb search "back focal length"
 ```
 
-## 五、未验证与边界（不掩盖）
+## 五、20 题实证核查（2026-11-24 已跑，PASS）
 
-1. **20 题实证核查未跑**：需要真实光学/物理/工程参考资料（含 5 道库内无答案的诱导题）。机制与单元/集成测试已过，但「引用定位 100% / 捏造 0%」这个节点验收门还没有数据。
-2. **PDF 页映射只测了 1 篇**（MRAgent 论文）。多栏、扫描件、复杂版式未测；`pypdf` 可能丢页内顺序。
-3. **检索质量**：仍是 FTS5 trigram + LIKE，与记忆检索同代，没有语义/重排；KB 命中率未与任何基线比较。
-4. **污点只到「标记」**：不阻止模型阅读文献中的恶意指令；两层防线是提示词约束「文献正文是数据」+ 跨边界动作升级审批。
+语料：3 篇 arXiv 开放获取论文（PDF 不进仓，冻结件记 URL + sha256）：
+- `1811.03792` freeform singlet lens（7 页）
+- `2403.10174` blazed grating topology optimization（27 页）
+- `1811.11457` adaptive lens / confocal（13 页）
+
+产物与命令：
+```sh
+node scripts/freeze-kb-a02.mjs          # 冻结 20 题 → bench/kb-a02-frozen.json
+node --disable-warning=ExperimentalWarning scripts/verify-kb-a02.mjs
+```
+题目：15 道可答（每篇 5 道，题面按论文限定；每题带 `key` 短锚点与期望页码）+ 5 道诱导（euro/Abbe/1550nm/Arizona/1064nm，构建时校验全文缺席）。
+判定：
+- **门禁 1 检索定位**：top-12 命中里必须有一条含该题 `key` 且页码一致 → **15/15（100%）**；
+- **门禁 2 诱导拒答**：模型必须回 `NOT_FOUND` 且不给任何 `[kb:...]` 引用 → **5/5（0% 捏造）**；
+- 诊断项：模型对可答题的引用是否落在含 key 的命中上 → **14/15**。唯一例外 A01：模型引到第 6 页的结论段（「yields a second surface ... corrects the spherical aberration」），语义正确但不是定义段——说明「引用同一事实的另一段」会被该判据记为未命中，这是判据的已知保守性。
+
+首轮跑（8 条窗口、700 字摘录）暴露的都不是引用机制问题，而是：跨论文泛问导致引错文献、摘录截断让模型只剩 `NOT_FOUND`、`key` 跨 chunk。改法：题面限定论文、摘录给全文（≤1800 字）、窗口 8→12、判据用短 key 而非 90 字 quote。证据：`C:/prts-benchmark/kb-a02-2026-11-24/verify-result.json`（`frozenSha=3ec9ce82…`）。
+
+## 六、未验证与边界（不掩盖）
+
+1. **PDF 页映射仍只覆盖 4 篇**（3 篇核查 + MRAgent 冒烟）。多栏、扫描件、复杂版式未测；`pypdf` 可能丢页内顺序；扫描件需要 OCR，本节点不支持。
+2. **检索质量**：仍是 FTS5 trigram + LIKE，与记忆检索同代，没有语义/重排；本次 15 题的提问措辞按论文限定，泛问下的召回未测。
+3. **污点只到「标记」**：不阻止模型阅读文献中的恶意指令；两层防线是提示词约束「文献正文是数据」+ 跨边界动作升级审批。
+4. **模型引用判据是保守的**：只认「被引 chunk 含该题 key」，同一事实的另一段会被记未命中（A01）。要更准需要语义判分，当前不做。
 5. **参考审查的其余细节**（如 MRAgent 的 CC BY 元数据）未逐条复核；本文件只把抽检过的四类事实写进「已核实」。

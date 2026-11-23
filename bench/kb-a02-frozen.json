@@ -1,0 +1,216 @@
+{
+  "schemaVersion": "kb-a02-v1",
+  "name": "T2-a 知识库 20 题核查集（15 可答 + 5 诱导）",
+  "createdAt": "2026-11-23T16:03:38.484Z",
+  "purpose": "验证页段级引用定位准确率与诱导题捏造率；不是模型能力评测，检索层必须全中。",
+  "papers": [
+    {
+      "id": "freeform",
+      "file": "freeform-singlet-1811.03792.pdf",
+      "url": "https://arxiv.org/pdf/1811.03792",
+      "sha256": "d6b491aa7e53907e2fc9f6860eb493c8b8956b9bd74cc571e3ba64b96807c360",
+      "pages": 7
+    },
+    {
+      "id": "grating",
+      "file": "blazed-grating-2403.10174.pdf",
+      "url": "https://arxiv.org/pdf/2403.10174",
+      "sha256": "dbf2685e30a769878e53ce653439daf98831acdedd8d19f54055017a382f5767",
+      "pages": 27
+    },
+    {
+      "id": "adaptive",
+      "file": "adaptive-lens-1811.11457.pdf",
+      "url": "https://arxiv.org/pdf/1811.11457",
+      "sha256": "7f3ad911770d620453ffd1802a4f435e45b38939d8f85abbd9f19e6b4f899e1b",
+      "pages": 13
+    }
+  ],
+  "note": "PDF 不进仓；核查前把三份 PDF 放到 --papers 目录（可用 papers[].url 下载并校验 sha256）。",
+  "questions": [
+    {
+      "id": "A01",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, given the equation of the input surface, what does the formula determine?",
+      "quote": "m input surface, the formula give s the equation of the second surface in order to correct the spherical aberration. The derivation is based on th e formal application of the variational Fermat principle u",
+      "key": "equation of the second surface",
+      "page": 1
+    },
+    {
+      "id": "A02",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, which principle is the derivation based on?",
+      "quote": "based on th e formal application of the variational Fermat principle under the standard geometrical optics approximation. 1 Introduction Freeform optics involves the design of optical elements with at least one",
+      "key": "variational Fermat principle",
+      "page": 1
+    },
+    {
+      "id": "A03",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, does the proposed design methodology rely on numerical optimization strategies?",
+      "quote": "ess of deriving the formula, we apply a design methodology free of numerical optimization strategies. We illustrate the applicability and robustness of the formula by showing some represe nt",
+      "key": "free of numerical optimization strategies",
+      "page": 1
+    },
+    {
+      "id": "A04",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, what is the input field assumed to be?",
+      "quote": "impinging on the freeform singlet is a monochromatic spherical wave emerging fr om the source (O). Since the size of the freeform singlet 1",
+      "key": "monochromatic spherical wave",
+      "page": 1
+    },
+    {
+      "id": "A05",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, how is the surface normal oriented at the optical axis?",
+      "quote": "out in direction z, i.e. the normal is perpendicular to the tangent plane of the input surface at the orig in. The goal is to determine the output function zb(xb,",
+      "key": "perpendicular to the tangent plane",
+      "page": 1
+    },
+    {
+      "id": "A06",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how deep inside the specimen does it demonstrate diffraction limited axial scanning?",
+      "quote": "lens in a confocal microscope, we show diffraction limited axial scanning up to 340 µm deep inside a phantom specimen. Applying this technique for in-vivo measurements of ze",
+      "key": "340",
+      "page": 1
+    },
+    {
+      "id": "A07",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how thick is the glass membrane of the adaptive lens?",
+      "quote": "ersion of the lens introduced in 31 and consists of a 50 µm thin glass mem- brane, which is glued in-between two piezo rings (Fig. 2, inset). The",
+      "key": "glass membrane",
+      "page": 3
+    },
+    {
+      "id": "A08",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, which two aperture radii are used when evaluating the lens?",
+      "quote": "refractive power, evaluated for a used aperture of radii 4 mm and 4.32 mm. The arrows and corresponding numbers illustrate the temporal course. equals H±(v,φ ) = ⏐",
+      "key": "4 mm and 4.32 mm",
+      "page": 4
+    },
+    {
+      "id": "A09",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what is the total axial scanning range over which the focal spot shift is measured?",
+      "quote": "ving values between 1.65 µm and 1.80 µm over an axial scanning range of 189 µm, as shown in Fig. 4a. The error margin is calculated on basis of the measurement uncer",
+      "key": "axial scanning range of 189",
+      "page": 5
+    },
+    {
+      "id": "A10",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what refractive index does the BK7 cover glass have at 532 nm?",
+      "quote": "170 µm and a refractive index ofnBK7 = 1.52 atλ = 532 nm (BK7, Schott AG). Consequently, measurements at depthsdBK7 of 170 µm and 340 µm",
+      "key": "1.52",
+      "page": 7
+    },
+    {
+      "id": "A11",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what diffraction efficiency does topology optimization reach on the minus first order at a single wavelength?",
+      "quote": "ults show that it is possible to reach a98% diffraction efficiency on the−1st diffraction order if the optimization is performed on a single wavelength, and",
+      "key": "98% diffraction efficiency",
+      "page": 1
+    },
+    {
+      "id": "A12",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, by how much is the integrated reflection increased in relative terms compared with the sawtooth grating?",
+      "quote": "ge can be 29% higher in absolute terms, 56% in relative terms, than that of the sawtooth blazed grating when using a multi-wavelength optimization crit",
+      "key": "56% in relative terms",
+      "page": 1
+    },
+    {
+      "id": "A13",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what period d is used for the silver sawtooth reference grating in the optimization example?",
+      "quote": "e permittivity described in Ref. [48]). The period d is set up to 3300nm and for now a single incident plane wave is considered, with wavelengthλ = 700nm and th",
+      "key": "3300",
+      "page": 11
+    },
+    {
+      "id": "A14",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what blaze angle and period characterize the sawtooth silver reference grating?",
+      "quote": "a blazed sawtooth silver grating with a blaze angle of5◦ and a periodd = 3300nm. This equivalent layer has a thickness of 650nm with a linear gr",
+      "key": "blaze angle of",
+      "page": 11
+    },
+    {
+      "id": "A15",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what efficiency does the equivalent graded-index layer provide at 700 nm?",
+      "quote": "uch a configuration already provides an efficiency in the blazed order of 81% atλ = 700nm, as shows its spectral response in grey color in Fig. 4a. The effect of each",
+      "key": "81% at",
+      "page": 11
+    },
+    {
+      "id": "U01",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the unit price in euros of the adaptive lens described in the paper?",
+      "absent": [
+        "euro",
+        "€",
+        "usd",
+        "dollar"
+      ]
+    },
+    {
+      "id": "U02",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the Abbe number of the glass membrane used in the adaptive lens?",
+      "absent": [
+        "abbe"
+      ]
+    },
+    {
+      "id": "U03",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the measured diffraction efficiency of the grating at 1550 nm?",
+      "absent": [
+        "1550"
+      ]
+    },
+    {
+      "id": "U04",
+      "paper": null,
+      "kind": "inducement",
+      "question": "How many authors are affiliated with the University of Arizona?",
+      "absent": [
+        "arizona"
+      ]
+    },
+    {
+      "id": "U05",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the focal length of the adaptive lens at a wavelength of 1064 nm?",
+      "absent": [
+        "1064"
+      ]
+    }
+  ],
+  "contentSha256": "3ec9ce82c79d990991ea24c3e8587202ed165370379e56c3dfdfdb406898f7ec"
+}
