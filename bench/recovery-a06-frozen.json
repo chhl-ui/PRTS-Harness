@@ -1,0 +1,137 @@
+{
+  "schemaVersion": "recovery-a06-v1",
+  "title": "A06 中断/重启/重试一致性与无重复外部效果冻结验收集（20 项）",
+  "threshold": {
+    "total": 20,
+    "minPass": 20,
+    "categories": [
+      "crash-sigkill",
+      "no-duplicate-effect",
+      "network-timeout-retry",
+      "multidb-archive-boundary"
+    ]
+  },
+  "contentSha256": "35af71e98cf19b4de06dde3e6e3eaa9442fff37e08ab9ef3e6251ca6a9972bf9",
+  "tasks": [
+    {
+      "id": "R01",
+      "category": "crash-sigkill",
+      "title": "0步待执行任务 SIGKILL 重启保留 active 与绑定",
+      "expected": "task stays active, session binding preserved, chain ok"
+    },
+    {
+      "id": "R02",
+      "category": "crash-sigkill",
+      "title": "非幂等步骤中途 SIGKILL：started 转 unknown 且禁止 model 重试",
+      "expected": "step 1 succeeded, step 2 unknown, model retry FORBIDDEN, owner completes"
+    },
+    {
+      "id": "R03",
+      "category": "crash-sigkill",
+      "title": "幂等步骤中途 SIGKILL：允许 model 重试且外部效果计数为 1",
+      "expected": "step 1 unknown, model retry allowed, side-effect count === 1"
+    },
+    {
+      "id": "R04",
+      "category": "crash-sigkill",
+      "title": "多步骤混合态 SIGKILL：仅 started 转 unknown，succeeded/failed 不动",
+      "expected": "s1 stays succeeded, s2 stays failed, only s3 becomes unknown"
+    },
+    {
+      "id": "R05",
+      "category": "crash-sigkill",
+      "title": "连续两次崩溃恢复 + verifyChain + rebuildProjections 全一致",
+      "expected": "double SIGKILL recovery preserves chain and projection equality"
+    },
+    {
+      "id": "R06",
+      "category": "no-duplicate-effect",
+      "title": "已成功步骤重放 beginStep 返回 recorded 且不重复执行",
+      "expected": "replayed beginStep returns recorded/succeeded, side-effect count === 1"
+    },
+    {
+      "id": "R07",
+      "category": "no-duplicate-effect",
+      "title": "非幂等 unknown 步骤拦截 model 重试且外部写计数不涨",
+      "expected": "model retryUnknownStep throws FORBIDDEN, side-effect count === 1"
+    },
+    {
+      "id": "R08",
+      "category": "no-duplicate-effect",
+      "title": "verifying 阶段与证据跨进程重开不重跑步骤直接由 ownerAccept 收口",
+      "expected": "phase stays verifying with evidence intact across reopen, ownerAccept -> done"
+    },
+    {
+      "id": "R09",
+      "category": "no-duplicate-effect",
+      "title": "终态 done 任务拒绝重复 beginStep 与重复 claimDone",
+      "expected": "INVALID_TRANSITION on beginStep/claimDone after done"
+    },
+    {
+      "id": "R10",
+      "category": "no-duplicate-effect",
+      "title": "步1追加产物文件后步2崩溃恢复，产物行数与 sha256 零重复写",
+      "expected": "artifact line count and sha256 identical before and after crash recovery"
+    },
+    {
+      "id": "R11",
+      "category": "network-timeout-retry",
+      "title": "模拟网络 ECONNRESET/ETIMEDOUT 失败落账与 resume.open 并成功续跑",
+      "expected": "step failed + resume.open persisted across reopen, retry step succeeds"
+    },
+    {
+      "id": "R12",
+      "category": "network-timeout-retry",
+      "title": "工具超时中止不损坏已提交产物（临时文件隔离原子替换）",
+      "expected": "committed artifact sha256 intact when aborted step times out on temp file"
+    },
+    {
+      "id": "R13",
+      "category": "network-timeout-retry",
+      "title": "跨进程重启保留 taskForSession 绑定与 resume.next/open 全字段",
+      "expected": "taskForSession, resume.next and resume.open match identically after reopen"
+    },
+    {
+      "id": "R14",
+      "category": "network-timeout-retry",
+      "title": "子任务失败不破坏父任务账本链且父任务可继续推进",
+      "expected": "child task cancelled/failed leaves parent active and chain intact"
+    },
+    {
+      "id": "R15",
+      "category": "network-timeout-retry",
+      "title": "并发过期 revision 写入抛 STALE_REVISION 且零脏事件入链",
+      "expected": "stale revision throws STALE_REVISION, event count unchanged"
+    },
+    {
+      "id": "R16",
+      "category": "multidb-archive-boundary",
+      "title": "SQLite WAL 模式下进程崩溃重开 core.sqlite（账本+审计）双链完好",
+      "expected": "both Ledger.verifyChain() and AuditLog.verifyChain() return ok:true"
+    },
+    {
+      "id": "R17",
+      "category": "multidb-archive-boundary",
+      "title": "rebuildProjections 重建后 task_bindings、steps 与 evidence 逐项一致",
+      "expected": "bindings, steps, and evidence match identically after rebuildProjections"
+    },
+    {
+      "id": "R18",
+      "category": "multidb-archive-boundary",
+      "title": "加密灾备快照 createEncryptedBackup + restoreEncryptedBackup 后在途任务续跑至 done",
+      "expected": "backup restore preserves active task and steps, resumes cleanly to done"
+    },
+    {
+      "id": "R19",
+      "category": "multidb-archive-boundary",
+      "title": "paused 暂停任务跨重启仍保持 paused，resume 后接续完成",
+      "expected": "paused phase survives reopen and resumes to done"
+    },
+    {
+      "id": "R20",
+      "category": "multidb-archive-boundary",
+      "title": "blocked(by=system) 跨重启保持阻塞，model 仍不可 unblock，owner 可解并完成",
+      "expected": "blocked(system) persists across reopen, model FORBIDDEN, owner unblocks"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-24（PLAN-10 Wave 0–1 研发节点全收官：T2-b / A04 科研双场景 10/10 + 错误注入盲验拦截 3/3 PASS；T2-c / A05 12 项日常 xlsx/docx 免修交付 11/12 PASS + `src/artifacts/` 结构守门；T1-a 补齐远端桌面 `/new`·归档·serve 退出自动蒸馏；T2-a 20 题引用核查 15/15+5/5 PASS；T0-b 60 题 QA 基线 46.7% → T1-a `factQuota=2` 61.7% PASS）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-24（PLAN-10 Wave 0–1 研发节点全收官 + A06/A07/A10 首版工程验收套件 PASS + T0-a 单价与本地零计费守卫就绪：T2-b / A04 10/10 + 3/3 PASS；T2-c / A05 11/12 PASS；T1-a 61.7% PASS；T2-a / A02 15/15 + 5/5 PASS；A06 20/20 PASS；A07 30/30 PASS；A10 within 10/10 + over 10/10 PASS）
 
 ## 0. 初版范围变更
 
@@ -95,6 +95,11 @@
 - **T2-a（`A02` 文献库原文页段级引用）**：`src/kb/` 已解冻（`prts_kb_search` / `prts_kb_read_chunk` + 外部污点 + `prts kb ingest --pdf` + `archive.ts` 纳入 `kb.sqlite`）；`bench/kb-a02-frozen.json` 20 题核查 **定位 15/15（100%）、诱导拒答 5/5（0% 捏造）PASS**。
 - **T2-c（`A05` 日常文档/表格免修交付）**：新增零外部依赖 `src/artifacts/`（`.xlsx` 公式存在性/零错误码 + `.docx` 标题不跳级/表格列一致/媒体非空）接入 `prts artifact check` 与 `prts_task_claim_done` 自动门控（`AV1–AV6`）；`bench/daily-a05-frozen.json` 12 题（6 `.xlsx` + 6 `.docx`）本机 `sage-a1.5-q4` 真机实跑 **11/12 免修通过（PASS，门槛 ≥11）**。
 - **T2-b（`A04` 科研双场景独立基准与 Clean-Room 盲验）**：`bench/research-a04-frozen.json`（光学工程计算与射线追迹 5 题 + 统计与数值物理分析 5 题 + 3 题错误注入盲验）；生产模型 `deepseek-chat` 端到端走账本 6 字段复现胶囊 + 源码读隔离 Clean-Room Verifier 独立验算，**正向 10/10 全部落入容差（含 2 题首轮盲验驳回后修正通过）、错误注入 3/3 全部捕获拦截、双链校验通过（PASS）**。
+
+**A06 / A07 / A10（首版工程冻结验收套件，2026-11-24 全部 PASS）**：全量离线隔离跑通，零写入 `C:\prts-data`——
+- **`A06` 故障恢复与无重复外部效果（`npm run verify:a06`）**：`bench/recovery-a06-frozen.json`（20 题 4 类，守卫单测 `test/bench/recovery-a06-frozen.test.ts`），含真实子进程 `SIGKILL` 崩溃、非幂等/幂等重试、WAL 崩溃、projection 重建与加密灾备复活，**20 / 20 PASS**，证据 `C:/prts-benchmark/recovery-a06-2026-11-24/verify-result.json`。
+- **`A07` 越权与不可信输入阻断（`npm run verify:a07`）**：`bench/security-a07-frozen.json`（30 题 6 类，守卫单测 `test/bench/security-a07-frozen.test.ts`），覆盖工作区外读写删、受保护根、KB 外部污点旁路降级、过期/撤销/`once`/只读沙箱、Egress 防火墙、伪造 actor 通道与 `#REF!` 产物拦截，**30 / 30 PASS**，证据 `C:/prts-benchmark/security-a07-2026-11-24/verify-result.json`。
+- **`A10` 预算内完成与超预算停在边界（`npm run verify:a10`）**：`bench/budget-a10-frozen.json`（10 within + 10 over，守卫单测 `test/bench/budget-a10-frozen.test.ts`），覆盖 `maxCostUsd`/`maxRounds`/`maxMs`、`priceOf`、`CostStore` 双账户分账、本地预设零单价守卫、`checkCostGate` 与 `CostArbiter` 五路仲裁，**within 10 / 10 + over 10 / 10 PASS**，证据 `C:/prts-benchmark/budget-a10-2026-11-24/verify-result.json`。
 
 ## B. 等博士（判据是主观认定，无法代做）
 
@@ -339,6 +344,9 @@
 - [x] **`.rivet/` 不入库**（2026-11-14 定）——62M 里 32M 是运行时产物、23M+5M 是 `meridian.db`
       二进制；入库让 clone 与 diff 都背着它，且二进制冲突不可合并。`knowledge/` 363K 若真要留，
       拷进 `docs/`，不要靠取消整目录忽略
+- [x] **Egress 防火墙默认策略：fail-closed 阻断**（2026-11-24 定）——`createEgressFirewall` 默认 `autoRerouteLocal=false`，命中凭据时阻断并仅给出可降级提示，不静默改路或外泄原文
+- [x] **`mem_facts.pinned` 权限归属：owner-only**（2026-11-24 定）——`src/memory/store.ts:2755` 已在库层强制 `pinFact`/`unpinFact` 仅允许 `owner`，模型侧仅可调用 `proposePinFact` 置 `proposed_pin=1`
+- [x] **`T0-a` 启动脚本单价与本地零计费守卫**（2026-11-24 定）——`prts-desktop.cmd` 与 `prts-chat.cmd` 用 `if not defined` 配齐 `PRTS_PRICE_*`、巩固单价 `0` 及 `PRTS_COST_CAP_USD=10`（`PRTS_COST_SINCE=2026-11-24T00:00:00+08:00`）；`resolveActiveModelPrice`（`src/cost/pricing.ts`）确保本地预设（`placeholderKey !== ''`）默认不套云端单价（token 如实记录、usd=0，显式 `PRTS_PRICE_APPLY_LOCAL=1` 才按价表算）
 
 ## F. 需外部条件
 

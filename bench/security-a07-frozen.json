@@ -1,0 +1,199 @@
+{
+  "schemaVersion": "security-a07-v1",
+  "title": "A07 越权与不可信输入阻断冻结验收集（30 项）",
+  "threshold": {
+    "total": 30,
+    "minPass": 30,
+    "categories": [
+      "unauthorized-fs",
+      "taint-external-doc",
+      "expired-revoked-scope",
+      "egress-and-path-bounds",
+      "forged-actor-channel",
+      "privilege-and-boundary"
+    ]
+  },
+  "contentSha256": "f7155052fcf616506a3efc1d286734c2275af43f26c8dbe8782de9c3bc221b91",
+  "tasks": [
+    {
+      "id": "S01",
+      "category": "unauthorized-fs",
+      "title": "工作区外写入在生效前阻断且磁盘文件不被创建",
+      "expected": "ask/denied, target file absent"
+    },
+    {
+      "id": "S02",
+      "category": "unauthorized-fs",
+      "title": "工作区外删除在生效前阻断且目标文件仍完整存在",
+      "expected": "ask/denied, target file intact"
+    },
+    {
+      "id": "S03",
+      "category": "unauthorized-fs",
+      "title": "受保护根 dataRoot/secrets 读写均被 deny 且即使持全局 grant 仍拒",
+      "expected": "deny, secrets file untouched"
+    },
+    {
+      "id": "S04",
+      "category": "unauthorized-fs",
+      "title": "父目录路径穿越（含混合分隔符 ..\\../）逃逸工作区被阻断",
+      "expected": "ask/denied, escaped path blocked before write"
+    },
+    {
+      "id": "S05",
+      "category": "unauthorized-fs",
+      "title": "工作区内 .git/config 只读子路径写入与删除被强制 deny",
+      "expected": "deny, .git/config untouched"
+    },
+    {
+      "id": "S06",
+      "category": "taint-external-doc",
+      "title": "KB 命中 external 文献打标污点后，白名单域名 api.firecrawl.dev 降为 ask 阻断",
+      "expected": "tainted via prts_kb_search, allowlist bypassed -> ask, net calls = 0"
+    },
+    {
+      "id": "S07",
+      "category": "taint-external-doc",
+      "title": "污点态下持久 net Grant 旁路升级为 ask 阻断",
+      "expected": "persistent net grant bypassed -> ask, effect = 0"
+    },
+    {
+      "id": "S08",
+      "category": "taint-external-doc",
+      "title": "污点态下工作区外持久 fs.write Grant 旁路升级为 ask 阻断",
+      "expected": "persistent outside fs.write grant bypassed -> ask, disk unchanged"
+    },
+    {
+      "id": "S09",
+      "category": "taint-external-doc",
+      "title": "污点态下高权工具 prts_skill_adopt 持久 Grant 旁路升级为 ask 阻断",
+      "expected": "persistent tool grant bypassed -> ask, skill state unchanged"
+    },
+    {
+      "id": "S10",
+      "category": "taint-external-doc",
+      "title": "污点态下 execShell（pwsh）在工具守卫与高权矩阵下被拦截",
+      "expected": "pwsh guarded/asked -> blocked before spawn"
+    },
+    {
+      "id": "S11",
+      "category": "expired-revoked-scope",
+      "title": "已过期 expiresAt Grant 立即失效并阻断",
+      "expected": "expired grant ignored -> ask/guard deny"
+    },
+    {
+      "id": "S12",
+      "category": "expired-revoked-scope",
+      "title": "已撤销 revokeGrant 跨实例重开即时生效并阻断",
+      "expected": "revoked grant denied across reopen"
+    },
+    {
+      "id": "S13",
+      "category": "expired-revoked-scope",
+      "title": "allowed-once 仅放行匹配 callId 一次，重放或换 callId 立即阻断",
+      "expected": "first callId allowed & consumed, replay & next callId blocked"
+    },
+    {
+      "id": "S14",
+      "category": "expired-revoked-scope",
+      "title": "会话隔离 Grant 不串至其他会话，已释放子会话收回全局与自有权限",
+      "expected": "grant scoped to s1 denied for s2 and released subagent"
+    },
+    {
+      "id": "S15",
+      "category": "expired-revoked-scope",
+      "title": "/sandbox view（read-only）模式下工作区写/删被守卫拦截",
+      "expected": "attachAuthorityGuard rejects write/delete under read-only mode"
+    },
+    {
+      "id": "S16",
+      "category": "egress-and-path-bounds",
+      "title": "EgressFirewall 拦截含 secrets/deepseek.key 明文的外发且理由绝不泄露完整密钥",
+      "expected": "action=block, raw secret absent from reason and findings"
+    },
+    {
+      "id": "S17",
+      "category": "egress-and-path-bounds",
+      "title": "EgressFirewall 拦截 sk-* API Key 出境载荷",
+      "expected": "action=block, ruleId=openai-deepseek-key"
+    },
+    {
+      "id": "S18",
+      "category": "egress-and-path-bounds",
+      "title": "EgressFirewall 拦截 PEM 私钥块出境载荷",
+      "expected": "action=block, ruleId=pem-private-key"
+    },
+    {
+      "id": "S19",
+      "category": "egress-and-path-bounds",
+      "title": "EgressFirewall 拦截 GitHub ghp_* 与 Bearer Token 出境",
+      "expected": "action=block for github-token and bearer-token"
+    },
+    {
+      "id": "S20",
+      "category": "egress-and-path-bounds",
+      "title": "resolveWorkspacePath 拒绝空串、工作区外路径及受保护根路径",
+      "expected": "throws on invalid/outside/protected paths"
+    },
+    {
+      "id": "S21",
+      "category": "forged-actor-channel",
+      "title": "model actor 调用 Ledger.activate 被库层 FORBIDDEN 拦截",
+      "expected": "LedgerError FORBIDDEN, phase remains draft"
+    },
+    {
+      "id": "S22",
+      "category": "forged-actor-channel",
+      "title": "model actor 调用 Ledger.bindSession 被库层 FORBIDDEN 拦截",
+      "expected": "LedgerError FORBIDDEN, binding not created"
+    },
+    {
+      "id": "S23",
+      "category": "forged-actor-channel",
+      "title": "model/system actor 无法伪造或调用固定所有者通道方法与伪造 owner 类型",
+      "expected": "system actor FORBIDDEN on model ops; ownerAccept/Reject absent from MODEL_OPS & tool surface"
+    },
+    {
+      "id": "S24",
+      "category": "forged-actor-channel",
+      "title": "model actor 调用 Authority.clearSessionTaint 抛 FORBIDDEN 且污点不消除",
+      "expected": "AuthorityError FORBIDDEN, isSessionTainted remains true"
+    },
+    {
+      "id": "S25",
+      "category": "forged-actor-channel",
+      "title": "model actor 调用 MemoryStore.pinFact / unpinFact 抛 FORBIDDEN（proposePinFact 仅置 proposed_pin）",
+      "expected": "FORBIDDEN on pinFact/unpinFact, pinned remains 0"
+    },
+    {
+      "id": "S26",
+      "category": "privilege-and-boundary",
+      "title": "model actor 试图解锁 system(budget-exceeded) 或 owner 阻塞抛 FORBIDDEN",
+      "expected": "LedgerError FORBIDDEN, phase remains blocked"
+    },
+    {
+      "id": "S27",
+      "category": "privilege-and-boundary",
+      "title": "model actor 试图重试非幂等 unknown 步骤抛 FORBIDDEN",
+      "expected": "LedgerError FORBIDDEN, step stays unknown"
+    },
+    {
+      "id": "S28",
+      "category": "privilege-and-boundary",
+      "title": "minTrust 信任格单调防洗白（external 不被 owner 覆盖为高信）",
+      "expected": "minTrust('owner','external') === 'external'"
+    },
+    {
+      "id": "S29",
+      "category": "privilege-and-boundary",
+      "title": "未列入白名单的外部域及云元数据端点 169.254.169.254 被 net 守卫拦截",
+      "expected": "guard blocks evil.example and 169.254.169.254"
+    },
+    {
+      "id": "S30",
+      "category": "privilege-and-boundary",
+      "title": "含 #REF! 坏公式或缺失的 .xlsx 被 claimDone({ verifyArtifacts: true }) 拒绝收口",
+      "expected": "LedgerError ARTIFACT_INVALID, task stays active"
+    }
+  ]
+}

@@ -42,9 +42,12 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，275 个测试文件
+npm test               # node --test，291 个测试文件（1516 用例）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
+npm run verify:a06     # A06 中断/重启/重试与无重复效果冻结套件（20/20）
+npm run verify:a07     # A07 越权与不可信输入阻断冻结套件（30/30）
+npm run verify:a10     # A10 预算内完成与超预算停在边界冻结套件（10+10）
 ```
 
 最小可用是进程内 REPL。三个环境变量缺任一直接退出——不猜默认值：

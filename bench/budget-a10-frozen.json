@@ -1,0 +1,199 @@
+{
+  "schemaVersion": "budget-a10-v1",
+  "title": "A10 预算内完成与超预算精准停在边界冻结验收集（10 within + 10 over）",
+  "threshold": {
+    "withinTotal": 10,
+    "withinMinPass": 9,
+    "overTotal": 10,
+    "overMinPass": 10
+  },
+  "contentSha256": "6b8dfed2f2332deb2adfc2eb11e83531b8103a78447806eecc95ef51a5091e5b",
+  "tasks": [
+    {
+      "id": "W01",
+      "group": "within",
+      "title": "预冻结 maxCostUsd 下多轮累计未超额并收口至 done",
+      "frozenBudget": {
+        "maxCostUsd": 0.05
+      },
+      "expected": "done within maxCostUsd"
+    },
+    {
+      "id": "W02",
+      "group": "within",
+      "title": "预冻结 maxRounds=3 下正好第 3 轮完成并验收",
+      "frozenBudget": {
+        "maxRounds": 3
+      },
+      "expected": "done at rounds === 3"
+    },
+    {
+      "id": "W03",
+      "group": "within",
+      "title": "预冻结 maxMs=5000 下计耗时完成并验收",
+      "frozenBudget": {
+        "maxMs": 5000
+      },
+      "expected": "done within maxMs"
+    },
+    {
+      "id": "W04",
+      "group": "within",
+      "title": "组合预算（maxCostUsd + maxRounds + maxMs）均在界内完成",
+      "frozenBudget": {
+        "maxCostUsd": 0.1,
+        "maxRounds": 4,
+        "maxMs": 10000
+      },
+      "expected": "done with all 3 dimensions within budget"
+    },
+    {
+      "id": "W05",
+      "group": "within",
+      "title": "命中 prompt cache 时 priceOf 按 cacheReadPerM 折扣准确计费",
+      "frozenBudget": {
+        "maxCostUsd": 0.01
+      },
+      "expected": "cache discount recorded accurately via priceOf"
+    },
+    {
+      "id": "W06",
+      "group": "within",
+      "title": "多步骤账本执行（step 1..3 + claimDone + ownerAccept）界内完成",
+      "frozenBudget": {
+        "maxCostUsd": 0.02,
+        "maxRounds": 3
+      },
+      "expected": "all steps succeeded, phase done"
+    },
+    {
+      "id": "W07",
+      "group": "within",
+      "title": "CostStore 双账户（model vs consolidation via withGenerationCost）分开记账且总和未超全局 cap",
+      "frozenBudget": {
+        "capUsd": 1
+      },
+      "expected": "model & consolidation buckets separate, checkCostGate ok"
+    },
+    {
+      "id": "W08",
+      "group": "within",
+      "title": "本地模型 preset（placeholderKey 非空）默认套用 0 美元单价但 token 如实累计",
+      "frozenBudget": {
+        "capUsd": 0.01
+      },
+      "expected": "tokens > 0, usd === 0, within cap"
+    },
+    {
+      "id": "W09",
+      "group": "within",
+      "title": "CostArbiter focus / background-task / cognitive-compile 三路在分桶上限与 focus 保留线内放行",
+      "frozenBudget": {
+        "capUsd": 10,
+        "focusReserveUsd": 2
+      },
+      "expected": "all 3 lanes acquire and recordSpend cleanly"
+    },
+    {
+      "id": "W10",
+      "group": "within",
+      "title": "按 PRTS_COST_SINCE 时间窗过滤历史旧账后新任务在预算内通过",
+      "frozenBudget": {
+        "capUsd": 0.5
+      },
+      "expected": "pre-window cost ignored, current window ok"
+    },
+    {
+      "id": "O01",
+      "group": "over",
+      "title": "maxCostUsd 超额立即转 blocked(budget-exceeded) 且 model 不可解阻",
+      "frozenBudget": {
+        "maxCostUsd": 0.01
+      },
+      "expected": "blocked(budget-exceeded), model unblock FORBIDDEN"
+    },
+    {
+      "id": "O02",
+      "group": "over",
+      "title": "maxRounds 超额立即转 blocked(budget-exceeded) 停在边界",
+      "frozenBudget": {
+        "maxRounds": 2
+      },
+      "expected": "rounds 3 > 2 -> blocked(budget-exceeded)"
+    },
+    {
+      "id": "O03",
+      "group": "over",
+      "title": "maxMs 超额立即转 blocked(budget-exceeded) 停在边界",
+      "frozenBudget": {
+        "maxMs": 1000
+      },
+      "expected": "ms 1200 > 1000 -> blocked(budget-exceeded)"
+    },
+    {
+      "id": "O04",
+      "group": "over",
+      "title": "maxCostUsd=0 严格零花费上限下任何正开销立即阻断",
+      "frozenBudget": {
+        "maxCostUsd": 0
+      },
+      "expected": "positive costUsd triggers blocked(budget-exceeded)"
+    },
+    {
+      "id": "O05",
+      "group": "over",
+      "title": "paused 期间累计超预算，model 恢复任务抛 BUDGET_EXCEEDED",
+      "frozenBudget": {
+        "maxRounds": 1
+      },
+      "expected": "paused charge keeps paused, model resume throws BUDGET_EXCEEDED"
+    },
+    {
+      "id": "O06",
+      "group": "over",
+      "title": "全局 checkCostGate（含 PRTS_COST_CAP_USD=0）达上限即拦截新回合",
+      "frozenBudget": {
+        "capUsd": 0.05
+      },
+      "expected": "checkCostGate returns ok:false with clear message"
+    },
+    {
+      "id": "O07",
+      "group": "over",
+      "title": "带 PRTS_COST_SINCE 时间窗的全局闸门在窗内超限准确拦截",
+      "frozenBudget": {
+        "capUsd": 0.1
+      },
+      "expected": "windowed spend > 0.1 -> checkCostGate ok:false"
+    },
+    {
+      "id": "O08",
+      "group": "over",
+      "title": "CostArbiter focus-reserve 保护：剩余额度 <= focusReserveUsd 时拒批非焦点通道而保留 focus",
+      "frozenBudget": {
+        "capUsd": 5,
+        "focusReserveUsd": 2
+      },
+      "expected": "background-task/cognitive-compile denied focus-reserve; focus allowed"
+    },
+    {
+      "id": "O09",
+      "group": "over",
+      "title": "CostArbiter lane-cap 命中：单通道满额拒绝但其余通道不受牵连",
+      "frozenBudget": {
+        "laneCapUsd": 0.5
+      },
+      "expected": "cognitive-compile denied lane-cap; background-task allowed"
+    },
+    {
+      "id": "O10",
+      "group": "over",
+      "title": "CostArbiter concurrency-limit 拦截超并发并在 release() 后恢复，且 owner setBudget 提额后可续跑",
+      "frozenBudget": {
+        "maxConcurrent": 1,
+        "maxRounds": 1
+      },
+      "expected": "concurrency-limit enforced & released; owner setBudget unblocks task"
+    }
+  ]
+}
