@@ -1159,6 +1159,9 @@ async function wireBootedRuntime(params: {
   // 非法值（NaN / ≤0 / 非数字）回落到 5，不静默变成 0——0 等于关掉注入。
   const injectLimitRaw = Number(process.env.PRTS_MEMORY_INJECT_LIMIT ?? '5')
   const injectLimit = Number.isFinite(injectLimitRaw) && injectLimitRaw > 0 ? Math.floor(injectLimitRaw) : 5
+  // 事实卡独立名额（T1-a）：默认 0 = 旧行为；qa-60 实验用 2 验证「卡不挤 turn」。
+  const factQuotaRaw = Number(process.env.PRTS_FACT_QUOTA ?? '0')
+  const factQuota = Number.isFinite(factQuotaRaw) && factQuotaRaw > 0 ? Math.floor(factQuotaRaw) : 0
   // V1-14 前瞻记忆的模型侧工具：只注册 create / list。取消是所有者动作，
   // 与记忆的 forget/correct 同一纪律（模型面零破坏性工具）。
   const intentTools = memory === undefined ? undefined : createIntentTools(tools, { store: memory })
@@ -1196,7 +1199,7 @@ async function wireBootedRuntime(params: {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
     },
     {
-      store: memory, limit: injectLimit,
+      store: memory, limit: injectLimit, factQuota,
       budget: { maxTokens: injectBudgetTokens },
       includeOwnSession: (sessionId: string) => compactedSessions.has(sessionId),
       ...cognitiveRecallOpts,

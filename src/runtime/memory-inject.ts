@@ -33,6 +33,17 @@ export interface MemoryInjectionDeps {
   /** 注入条数上限，默认 5。 */
   limit?: number
   /**
+   * 事实卡独立名额（默认 0 = 旧行为不变）。
+   *
+   * >0 时事实（`kind:'fact'`，T1-a 会话卡也走这里）**不占 `limit` 内名额**，
+   * 最多另取 N 条追加。原因是 2026-11-24 qa-60 实测：卡与 turn 抢同一批名额，
+   * gold turn 覆盖从 22/60 掉到 1/60，5 题因此退化；给卡独立名额后
+   * turn 的注入面回到基线，卡只做增量。
+   *
+   * 生产由 `PRTS_FACT_QUOTA` 打开（默认 0）。
+   */
+  factQuota?: number
+  /**
    * 交叉编码器精排器（`PRTS_RERANK=1` 时由 start.ts 传入）。
    *
    * 只重排候选、不新增命中：候选池内召回是硬上限，它解决的是「答案在池里、
@@ -266,6 +277,7 @@ function buildCognitiveContextBlock(
 
 export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectionDeps): MemoryInjection {
   const limit = deps.limit ?? 5
+  const factQuota = deps.factQuota ?? 0
   const minQueryChars = deps.minQueryChars ?? 4
   const semanticMinSim = deps.semanticMinSim ?? 0.25
   const policyQuota = deps.policyQuota ?? 0
@@ -389,7 +401,15 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         .recentCorrections({ sinceMs: Date.now() - correctionWindowMs, limit: correctionPins, excludeSessionId: sessionId })
         .filter((h) => !seen.has(h.id))
       const pinnedIds = new Set(pinned.map((h) => h.id))
-      const selected = [...pinned, ...ordered.filter((h) => !pinnedIds.has(h.id))].slice(0, limit)
+      const base = [...pinned, ...ordered.filter((h) => !pinnedIds.has(h.id))]
+      // 事实独立名额：turn 照旧占 limit，事实另取 factQuota 条。
+      // 默认 0 时走原路径（事实与 turn 同池竞争），旧行为一字不变。
+      const selected = factQuota <= 0
+        ? base.slice(0, limit)
+        : [
+          ...base.filter((h) => h.kind !== 'fact').slice(0, limit),
+          ...base.filter((h) => h.kind === 'fact').slice(0, factQuota),
+        ]
       const estimateTokens = deps.budget?.estimateTokens ?? ((text: string) => Math.ceil(text.length / 2))
       const cogMaxTokens = deps.budget === undefined
         ? undefined

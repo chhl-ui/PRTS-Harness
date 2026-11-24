@@ -75,3 +75,12 @@
 - **退化嫌疑**：gold turn 覆盖从 22/60 掉到 1/60——卡片以事实身份参与注入并挤掉 turn；5 处退化集中在 multi-session 3、assistant 1、user 1。
 - **479 检索门禁**：any@8 45.1 / all@8 27.1 / MRR 0.2806 / p95 875ms，与基线逐位一致（检索评测只计 turn 命中，卡不改变该口径）。
 - **下一步**：实现 `cardQuota`（卡片占预留名额、不挤 turn）后重跑 qa-60 配对；未过门前不合入检索改动。证据目录 `C:/prts-benchmark/qa60-cards-iso-2026-11-24/`（蒸馏）与 `C:/prts-benchmark/qa60-cards-run-2026-11-24/`（评测）。
+
+## 八、cardQuota 复跑（2026-11-24，PASS）
+
+- **改动**：`attachMemoryInjection` 加 `factQuota`（默认 0 = 旧行为）；`>0` 时事实不占 `limit` 内名额，turn 照旧占满 5 条，事实另取 N 条追加。接线 `PRTS_FACT_QUOTA`（`start.ts`）；回归 `test/runtime/memory-inject-fact-quota.test.ts` FQ1/FQ2。
+- **qa-60（`PRTS_FACT_QUOTA=2`）**：**61.7%（37/60）** 对基线 46.7%；both 27 / 仅基线对 **1** / 仅卡版对 **10** / 双错 22，**净胜 +9**，McNemar p<0.0001 → **门禁 PASS（净胜 ≥6 且退化 ≤1）**。
+- **对照无 quota 版**：60.0%、gold 覆盖 1/60、仅基线对 5；quota=2 把覆盖恢复到 **22/60（与基线相同）**，退化从 5 降到 1，净胜从 +8 升到 +9——证明「卡挤掉 turn」就是退化主因。
+- **479 检索**：该口径只计 turn 命中，factQuota 只改注入选择、不改检索层；上一轮已在同库逐位一致（45.1 / 27.1 / 0.2806 / p95 875ms），不重复跑。
+- **默认值仍为 0**：生产启用前还差第三道门（`verify-v1-06-extract` 提炼 100% + 卡随 turn 删除级联）；通过后再决定是否把默认提到 2。
+- 证据：`C:/prts-benchmark/qa60-cards-quota2-2026-11-24/`（含 `compare-vs-baseline.json`）。
