@@ -20,7 +20,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { openCostStore } from '../../src/cost/index.ts'
-import { priceOf, priceFromEnv } from '../../src/cost/index.ts'
+import { priceOf, priceFromEnv, resolveActiveModelPrice } from '../../src/cost/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const NOW = 1_700_000_000_000
@@ -160,4 +160,31 @@ test('CS7 按时间窗过滤：sinceMs 之前的不计入', () => {
     assert.ok(near(store.summary({ sinceMs: NOW }).model.usd, 0.02), '时间窗内只有第二笔')
     assert.ok(near(store.summary().model.usd, 0.03), '全量两笔')
   } finally { store.close(); t.cleanup() }
+})
+
+test('CP5 本地预设默认免套用云端单价，除非 PRTS_PRICE_APPLY_LOCAL=1', () => {
+  const env = {
+    PRTS_PRICE_INPUT_PER_M: '0.28',
+    PRTS_PRICE_OUTPUT_PER_M: '0.42',
+    PRTS_PRICE_CACHE_READ_PER_M: '0.028',
+    PRTS_PRICE_CACHE_WRITE_PER_M: '0.28',
+  }
+  assert.deepEqual(resolveActiveModelPrice(false, env), {
+    inputPerM: 0.28,
+    outputPerM: 0.42,
+    cacheReadPerM: 0.028,
+    cacheWritePerM: 0.28,
+  })
+  assert.deepEqual(resolveActiveModelPrice(true, env), {
+    inputPerM: 0,
+    outputPerM: 0,
+    cacheReadPerM: 0,
+    cacheWritePerM: 0,
+  })
+  assert.deepEqual(resolveActiveModelPrice(true, { ...env, PRTS_PRICE_APPLY_LOCAL: '1' }), {
+    inputPerM: 0.28,
+    outputPerM: 0.42,
+    cacheReadPerM: 0.028,
+    cacheWritePerM: 0.28,
+  })
 })

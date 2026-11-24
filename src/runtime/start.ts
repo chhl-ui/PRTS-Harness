@@ -81,12 +81,13 @@ import {
 } from '../proactive/index.ts'
 import { openReminderStore, type ReminderStore } from '../reminders/index.ts'
 import {
-  openCostStore, consolidationPriceFromEnv, priceFromEnv, withGenerationCost,
+  openCostStore, consolidationPriceFromEnv, priceFromEnv, resolveActiveModelPrice, withGenerationCost,
   createCostArbiter, resolveArbiterConfigFromEnv,
   type CostArbiter, type CostStore,
 } from '../cost/index.ts'
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
+import { readProfileIfPresent } from './model-profile.ts'
 import { installAnthropicSseCompat } from './anthropic-sse-compat.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
@@ -728,7 +729,8 @@ async function wireBootedRuntime(params: {
   const events = (ctx as unknown as {
     events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
   }).events
-  const costPrice = priceFromEnv()
+  const activeProfile = readProfileIfPresent(o.dataRoot)
+  const costPrice = resolveActiveModelPrice(Boolean(activeProfile && activeProfile.placeholderKey !== ''))
   const lastCacheReadBySession = new Map<string, number>()
   // K1 自动记账 + 工具循环检测 + 沙箱拒绝审计补写 + D5 回合边界计费（实现见 src/runtime/ledger-wiring.ts）。
   const ledgerHooks = attachLedgerHooks({

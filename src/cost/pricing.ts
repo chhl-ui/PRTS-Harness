@@ -73,3 +73,18 @@ function readPrice(env: Record<string, string | undefined>, name: string): numbe
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : 0
 }
+
+/**
+ * 解析当前生效的模型单价表：
+ * 本地模型（`placeholderKey !== ''`）默认不套用云端 API 单价（usd 记 0，token 照记），
+ * 除非显式设 `PRTS_PRICE_APPLY_LOCAL=1`。
+ */
+export function resolveActiveModelPrice(
+  isLocalProfile: boolean,
+  env: Record<string, string | undefined> = process.env,
+): PriceTable {
+  if (isLocalProfile && env.PRTS_PRICE_APPLY_LOCAL !== '1') {
+    return { inputPerM: 0, outputPerM: 0, cacheReadPerM: 0, cacheWritePerM: 0 }
+  }
+  return priceFromEnv(env)
+}
