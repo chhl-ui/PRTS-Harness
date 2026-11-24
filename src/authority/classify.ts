@@ -38,6 +38,14 @@ const PROXY_NET_HOSTS: Record<string, string> = {
   prts_web_fetch: 'api.firecrawl.dev',
 }
 
+/**
+ * 已知纯本地只读工具，名称恰好命中 NET_TOOL 的 `search` 词根但绝无网络出站。
+ * 命中 external 文献后的污点隔离由 `src/runtime/kb-tools.ts` 通过 `markSessionTainted` 负责。
+ */
+const LOCAL_NON_NET_TOOLS: ReadonlySet<string> = new Set([
+  'prts_kb_search',
+])
+
 /** 从参数里尽力取 host；取不到返回 `*`（表示「任意域名」，仍会走授权判定）。 */
 function netHost(args: unknown): string {
   if (args !== null && typeof args === 'object') {
@@ -86,6 +94,7 @@ export function classify(tool: string, args: unknown): Capability[] {
         ? PROXY_NET_HOSTS[tool]
         : undefined
       if (proxyHost !== undefined) return [cap.net(proxyHost)]
+      if (LOCAL_NON_NET_TOOLS.has(tool)) return [cap.tool(tool)]
       if (NET_TOOL.test(tool)) return [cap.net(netHost(args))]
       return [cap.tool(tool)]
   }

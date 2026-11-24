@@ -54,6 +54,12 @@ test('K1c 白名单配 api.firecrawl.dev 后，两个联网工具都直接放行
   } finally { a.close(); t.cleanup() }
 })
 
+test('K1d 本地只读工具 prts_kb_search 不误判为 net:*，未知 *_search 仍走 net:*', () => {
+  assert.deepEqual(classify('prts_kb_search', { query: 'singlet' }), [cap.tool('prts_kb_search')])
+  assert.deepEqual(classify('prts_kb_read_chunk', { chunkId: 'kbdoc-1#c0' }), [cap.tool('prts_kb_read_chunk')])
+  assert.deepEqual(classify('mcp_doc_search', { query: 'x' }), [cap.net('*')])
+})
+
 test('K2 非网络工具分类一个字节都不变（fs / pwsh / 普通工具）', () => {
   // 路径会被 normalizePath 补成盘符绝对路径（Windows 下 /tmp/x → C:\tmp\x），
   // 所以只断言能力类别，不硬比路径字符串。
