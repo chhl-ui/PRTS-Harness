@@ -104,7 +104,8 @@ const hits = (rows, mark) => rows.filter((r) => `${r.subject}|${r.predicate}|${r
 
 const dir = mkdtempSync(join(tmpdir(), 'prts-v106-'))
 const dbPath = join(dir, 'memory.sqlite')
-const generator = new OpenAIGenerator({ baseUrl: BASE, model: MODEL })
+// maxTokens：本地 llama 不设上限时曾生成到 1.6 万 token（2026-11-24）；提炼输出约数百 token。
+const generator = new OpenAIGenerator({ baseUrl: BASE, model: MODEL, timeoutMs: 120_000, maxTokens: 2048 })
 
 try {
   // ---------- A：10 件被告知 → 真模型抽取 ----------
@@ -169,9 +170,17 @@ try {
     check('V106-C1', '删除 3 条后：active facts 与 search 均不再出现', gone === 3, `消失 ${gone}/3（目标行 ${targets.length} 条）`)
     m.close()
   }
+} catch (error) {
+  // 不吞原始错误：此前 finally 的 rmSync 在库未关时抛 EPERM，把真正的失败盖掉了。
+  console.error(`[V1-06] 运行失败：${error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error)}`)
+  throw error
 } finally {
   const failed = results.filter((r) => !r.ok)
   console.log(`\n== V1-06 提炼质量验收：${results.length - failed.length}/${results.length} 项通过 ==`)
-  rmSync(dir, { recursive: true, force: true })
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  } catch (error) {
+    console.warn(`[V1-06] 临时目录清理失败（不影响结论）：${error instanceof Error ? error.message : String(error)}`)
+  }
   if (failed.length > 0) process.exit(1)
 }

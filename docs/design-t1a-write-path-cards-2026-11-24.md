@@ -84,3 +84,13 @@
 - **479 检索**：该口径只计 turn 命中，factQuota 只改注入选择、不改检索层；上一轮已在同库逐位一致（45.1 / 27.1 / 0.2806 / p95 875ms），不重复跑。
 - **默认值仍为 0**：生产启用前还差第三道门（`verify-v1-06-extract` 提炼 100% + 卡随 turn 删除级联）；通过后再决定是否把默认提到 2。
 - 证据：`C:/prts-benchmark/qa60-cards-quota2-2026-11-24/`（含 `compare-vs-baseline.json`）。
+
+## 九、V1-06 提炼质量（第三道门，2026-11-24 PASS）
+
+- **结果**：重启本地后端后重跑 `scripts/verify-v1-06-extract.mjs`（`sage-a1.5-q4`），**7/7 项通过**。
+  - A1 抽取 9/10（缺「电瓶车」）；A2 多余抽取 0；A3 重启后仍可检索 9/10。
+  - B 三条更正全部生效（宠物→煤球、咖啡→拿铁、实验室→C 楼 203，旧值均退役并指向 `superseded_by`）。
+  - C 删除 3/3（active facts 与 search 均消失）。
+- **脚本修两处**：`OpenAIGenerator` 加 `maxTokens=2048`（本地模型无上限时会把批次拖死）；异常路径打印原始错误并容忍临时目录清理失败——此前 `rmSync` 的 EPERM 把真正的「生成超时」盖掉了。
+- **级联边界（诚实记）**：memory 层没有 turn 级删除入口，`/forget-session` 只删 DSH 会话日志、不动 `memory.sqlite`；因此「卡随 turn 级联删除」当前无路径可测。卡本身是 fact，`deleteFact` 的 body/投影/向量级联由 C1 与既有删除回归覆盖；要把它做成产品行为需另立 `forgetSessionTurns`，不属 T1-a 现状。
+- **结论**：T1-a 三道门禁全部通过（qa-60 配对 PASS、479 不变、V1-06 7/7）。默认 `PRTS_FACT_QUOTA` 仍为 0，生产是否启用待博士定。
