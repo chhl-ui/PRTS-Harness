@@ -1137,6 +1137,23 @@ export class MemoryStore {
   }
 
   /**
+   * 按 `identity_key` 找在役事实（T1-a 会话卡去重）。
+   *
+   * `assertFact` 本身不做跨行去重：同一句话重复抽取会插两条事件。会话卡是
+   * 周期性重跑的蒸馏产物，必须在写入前自己判重——否则每跑一次就多一份「偏好」，
+   * 注入名额被自己复制品挤满。
+   */
+  factIdByIdentity(subject: string, predicate: string, object: string): string | undefined {
+    const key = `${subject.trim().toLowerCase()}|${predicate.trim().toLowerCase()}|${sha256hex(object)}`
+    const row = this.db.prepare(
+      `SELECT fact_id FROM mem_facts
+        WHERE scope = ? AND identity_key = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
+        LIMIT 1`,
+    ).get(SCOPE, key) as { fact_id: string } | undefined
+    return row?.fact_id
+  }
+
+  /**
    * turn 命中的实体提及（`mem_mentions` × `mem_entities`）。
    * 阅读阶段拿它做主题卡聚合键；`mentionCount` 供消费方过滤枢纽实体。
    *

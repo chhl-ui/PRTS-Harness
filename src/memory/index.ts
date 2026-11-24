@@ -23,6 +23,11 @@ export {
   buildFactPrompt, parseFacts, extractFacts,
   type ExtractedFact, type FactPromptTurn,
 } from './consolidate-facts.ts'
+export {
+  buildSessionCardsPrompt, parseSessionCards, applySessionCards, distillSessions,
+  type ParsedSessionCards, type SessionPreference, type SessionState,
+  type ApplyCardsResult, type SessionDistillRow, type SessionDistillTotals,
+} from './session-cards.ts'
 export { writeProfile, writeSummary, type WriteProfileInput, type WriteSummaryInput } from './write.ts'
 export {
   decayedImportance, shouldRetire,

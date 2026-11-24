@@ -128,6 +128,11 @@ export interface OpenAIGeneratorOptions {
   timeoutMs?: number
   fetchImpl?: typeof fetch
   apiKey?: string
+  /**
+   * 输出上限。**不传时后端默认无限**——本地 llama 上曾出现一次请求生成到 1.6 万 token
+   * 仍未停（2026-11-24 会话卡蒸馏），把整批任务拖死。结构化输出场景应显式给上限。
+   */
+  maxTokens?: number
 }
 
 /**
@@ -146,6 +151,7 @@ export class OpenAIGenerator implements TextGenerator {
   private readonly timeoutMs: number
   private readonly fetchImpl: typeof fetch
   private readonly apiKey: string | undefined
+  private readonly maxTokens: number | undefined
 
   constructor(opts: OpenAIGeneratorOptions = {}) {
     // 不用参数属性：项目只允许可擦除语法（AGENTS.md「语法约束」）。
@@ -154,6 +160,7 @@ export class OpenAIGenerator implements TextGenerator {
     this.timeoutMs = opts.timeoutMs ?? 300_000
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.apiKey = opts.apiKey
+    this.maxTokens = opts.maxTokens
   }
 
   async generate(prompt: string): Promise<string> {
@@ -177,6 +184,7 @@ export class OpenAIGenerator implements TextGenerator {
             messages: [{ role: 'user', content: prompt }],
             stream: false,
             temperature: 0,
+            ...(this.maxTokens === undefined ? {} : { max_tokens: this.maxTokens }),
             // llama.cpp 系（Strata 实测支持）：关掉 qwen3 的 thinking——
             // 与 OllamaGenerator 的 think:false 同一原因（2026-11-12 现场：
             // 事实抽取 prompt 烧了 8006 token 全在 reasoning_content，

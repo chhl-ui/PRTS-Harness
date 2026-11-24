@@ -39,7 +39,7 @@ import { runChat } from 'file:///C:/prts-system/src/cli/chat.ts'
 const PROJECT = 'C:/prts-system'
 const FROZEN = `${PROJECT}/bench/qa-60-frozen.json`
 const SRC = 'C:/prts-benchmark/longmemeval/longmemeval_s_cleaned.json'
-const FULL_DB = 'C:/prts-benchmark/memory-s.sqlite'
+const FULL_DB = process.env.SOURCE_DB ?? 'C:/prts-benchmark/memory-s.sqlite'
 const CONFIG = `${PROJECT}/config/prts.yml`
 const KEY_FILE = 'C:/prts-data/secrets/deepseek.key'
 
