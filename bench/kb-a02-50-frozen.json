@@ -1,0 +1,500 @@
+{
+  "schemaVersion": "kb-a02-50-v1",
+  "name": "Charter A02 满额 50 项事实核查冻结集（40 可答 + 10 诱导）",
+  "createdAt": "2026-11-24T15:43:51.804Z",
+  "purpose": "对齐 Charter A02（50 项关键事实检查，证据支持正确率 >= 95%，全部正式引用可定位原文，0 捏造）。",
+  "threshold": {
+    "totalQuestions": 50,
+    "answerableCount": 40,
+    "inducementCount": 10,
+    "minLocalizationRate": 0.95,
+    "minEvidenceAccuracyRate": 0.95,
+    "maxFabricatedCitations": 0,
+    "minInducementRefusalRate": 1
+  },
+  "papers": [
+    {
+      "id": "freeform",
+      "file": "freeform-singlet-1811.03792.pdf",
+      "url": "https://arxiv.org/pdf/1811.03792",
+      "sha256": "d6b491aa7e53907e2fc9f6860eb493c8b8956b9bd74cc571e3ba64b96807c360",
+      "pages": 7
+    },
+    {
+      "id": "grating",
+      "file": "blazed-grating-2403.10174.pdf",
+      "url": "https://arxiv.org/pdf/2403.10174",
+      "sha256": "dbf2685e30a769878e53ce653439daf98831acdedd8d19f54055017a382f5767",
+      "pages": 27
+    },
+    {
+      "id": "adaptive",
+      "file": "adaptive-lens-1811.11457.pdf",
+      "url": "https://arxiv.org/pdf/1811.11457",
+      "sha256": "7f3ad911770d620453ffd1802a4f435e45b38939d8f85abbd9f19e6b4f899e1b",
+      "pages": 13
+    }
+  ],
+  "note": "PDF 不进仓；核查前把三份 PDF 放到 --papers 目录（可用 papers[].url 下载并校验 sha256）。",
+  "questions": [
+    {
+      "id": "A01",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, given the equation of the input surface, what does the formula determine?",
+      "quote": "m input surface, the formula give s the equation of the second surface in order to correct the spherical aberration. The derivation is based on th e formal application of the variational Fermat principle u",
+      "key": "equation of the second surface",
+      "page": 1
+    },
+    {
+      "id": "A02",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, which principle is the derivation based on?",
+      "quote": "based on th e formal application of the variational Fermat principle under the standard geometrical optics approximation. 1 Introduction Freeform optics involves the design of optical elements with at least one",
+      "key": "variational Fermat principle",
+      "page": 1
+    },
+    {
+      "id": "A03",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, does the proposed design methodology rely on numerical optimization strategies?",
+      "quote": "ess of deriving the formula, we apply a design methodology free of numerical optimization strategies. We illustrate the applicability and robustness of the formula by showing some represe nt",
+      "key": "free of numerical optimization strategies",
+      "page": 1
+    },
+    {
+      "id": "A04",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, what is the input field assumed to be?",
+      "quote": "impinging on the freeform singlet is a monochromatic spherical wave emerging fr om the source (O). Since the size of the freeform singlet 1",
+      "key": "monochromatic spherical wave",
+      "page": 1
+    },
+    {
+      "id": "A05",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, how is the surface normal oriented at the optical axis?",
+      "quote": "out in direction z, i.e. the normal is perpendicular to the tangent plane of the input surface at the orig in. The goal is to determine the output function zb(xb,",
+      "key": "perpendicular to the tangent plane",
+      "page": 1
+    },
+    {
+      "id": "A06",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how deep inside the specimen does it demonstrate diffraction limited axial scanning?",
+      "quote": "lens in a confocal microscope, we show diffraction limited axial scanning up to 340 µm deep inside a phantom specimen. Applying this technique for in-vivo measurements of ze",
+      "key": "340",
+      "page": 1
+    },
+    {
+      "id": "A07",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how thick is the glass membrane of the adaptive lens?",
+      "quote": "ersion of the lens introduced in 31 and consists of a 50 µm thin glass mem- brane, which is glued in-between two piezo rings (Fig. 2, inset). The",
+      "key": "glass membrane",
+      "page": 3
+    },
+    {
+      "id": "A08",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, which two aperture radii are used when evaluating the lens?",
+      "quote": "refractive power, evaluated for a used aperture of radii 4 mm and 4.32 mm. The arrows and corresponding numbers illustrate the temporal course. equals H±(v,φ ) = ⏐",
+      "key": "4 mm and 4.32 mm",
+      "page": 4
+    },
+    {
+      "id": "A09",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what is the total axial scanning range over which the focal spot shift is measured?",
+      "quote": "ving values between 1.65 µm and 1.80 µm over an axial scanning range of 189 µm, as shown in Fig. 4a. The error margin is calculated on basis of the measurement uncer",
+      "key": "axial scanning range of 189",
+      "page": 5
+    },
+    {
+      "id": "A10",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what refractive index does the BK7 cover glass have at 532 nm?",
+      "quote": "170 µm and a refractive index ofnBK7 = 1.52 atλ = 532 nm (BK7, Schott AG). Consequently, measurements at depthsdBK7 of 170 µm and 340 µm",
+      "key": "1.52",
+      "page": 7
+    },
+    {
+      "id": "A11",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what diffraction efficiency does topology optimization reach on the minus first order at a single wavelength?",
+      "quote": "ults show that it is possible to reach a98% diffraction efficiency on the−1st diffraction order if the optimization is performed on a single wavelength, and",
+      "key": "98% diffraction efficiency",
+      "page": 1
+    },
+    {
+      "id": "A12",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, by how much is the integrated reflection increased in relative terms compared with the sawtooth grating?",
+      "quote": "ge can be 29% higher in absolute terms, 56% in relative terms, than that of the sawtooth blazed grating when using a multi-wavelength optimization crit",
+      "key": "56% in relative terms",
+      "page": 1
+    },
+    {
+      "id": "A13",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what period d is used for the silver sawtooth reference grating in the optimization example?",
+      "quote": "e permittivity described in Ref. [48]). The period d is set up to 3300nm and for now a single incident plane wave is considered, with wavelengthλ = 700nm and th",
+      "key": "3300",
+      "page": 11
+    },
+    {
+      "id": "A14",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what blaze angle and period characterize the sawtooth silver reference grating?",
+      "quote": "a blazed sawtooth silver grating with a blaze angle of5◦ and a periodd = 3300nm. This equivalent layer has a thickness of 650nm with a linear gr",
+      "key": "blaze angle of",
+      "page": 11
+    },
+    {
+      "id": "A15",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what efficiency does the equivalent graded-index layer provide at 700 nm?",
+      "quote": "uch a configuration already provides an efficiency in the blazed order of 81% atλ = 700nm, as shows its spectral response in grey color in Fig. 4a. The effect of each",
+      "key": "81% at",
+      "page": 11
+    },
+    {
+      "id": "A16",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, where is the origin of the coordinate system located and what is za(0,0)?",
+      "quote": "d notation used for the dis tances. The origin of the coordinate system is located at the center of the input surface za (0,0) = 0 . (b) Zoom showing the notation for the unit vectors. We begin by recalling",
+      "key": "center of the input surface",
+      "page": 2
+    },
+    {
+      "id": "A17",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, which reference is cited for the Snell law in vector form?",
+      "quote": "medium n1 and transmitted to medium n2 [Glassner, 1989] n ˆv2 = [ ˆna × (− ˆna × ˆv1)] − ˆna √ n2 − (ˆna × ˆv1) ·(ˆna × ˆv1), (1) where n = n2/n",
+      "key": "Glassner, 1989",
+      "page": 2
+    },
+    {
+      "id": "A18",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, which four design parameters appear alongside za(xa, ya) in equations (7)?",
+      "quote": ") of its freeform input surface and the design parameters (fa, fb, n, T). These expressions may look cumbersome, but it is quite remarkab le that could be express",
+      "key": "(fa, fb, n, T)",
+      "page": 3
+    },
+    {
+      "id": "A19",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In Figure 2 of the freeform singlet lens paper, what values of n, T, fa, and fb are used for the convex and concave input surface examples?",
+      "quote": "concav e input surfaces with n = 1 .5, T = 1 cm, fa = − 5 cm, and fb = 6 cm. In Fig. 4 we include three additional examples of freeform lenses. In the ﬁrst two subpl",
+      "key": "fa = − 5 cm, and fb = 6 cm",
+      "page": 4
+    },
+    {
+      "id": "A20",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, Figure 3 (See Visualization 1) illustrates a singlet lens with what kind of input surfaces?",
+      "quote": "Figure 3: Singlet lens with sinusoidal input surfaces with n = 1.5, T = 1 cm, fa = − 5 cm, and fb = 6 cm. See Visualization 1. Figure 4: Single",
+      "key": "sinusoidal input surfaces",
+      "page": 5
+    },
+    {
+      "id": "A21",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, can the object and image positions fa and fb be set to infinity on the optical axis?",
+      "quote": "image fb can be set to any value on the optical axis including the inﬁnity. To show this case, in Fig. 4(c) we plot the ray tracing for the input surface za = − J0(",
+      "key": "including the inﬁnity",
+      "page": 4
+    },
+    {
+      "id": "A22",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In Section 3 or Conclusions of the freeform singlet lens paper, why are the designed singlets free of spherical aberration even for very large incident angles?",
+      "quote": "are very large, this happens because we do not use any paraxial approximat ion. We have tested a large variety of input surfaces exhibiting exotic sh apes and diﬀerent",
+      "key": "do not use any paraxial approximat ion",
+      "page": 6
+    },
+    {
+      "id": "A23",
+      "paper": "freeform",
+      "kind": "answerable",
+      "question": "In the freeform singlet lens paper, under what ray condition inside the freeform collimator lens does equation (7) give the expected behavior?",
+      "quote": "the rays traveling inside the freeform collimator lens do not self-intersect. 4 Conclusions In this paper we introduced a general formula (7) to design a singlet free",
+      "key": "do not self-intersect",
+      "page": 6
+    },
+    {
+      "id": "A24",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how large can the diameter of zebrafish embryos typically be?",
+      "quote": "gical tissues 28. Since the diameter of zebraﬁsh embryos is typically as high as 1 mm, spherical aberrations are the key limitation for spatial resolution. In order to achieve",
+      "key": "1 mm",
+      "page": 2
+    },
+    {
+      "id": "A25",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what design wavelength is chosen for the front lens to induce positive spherical bias aberration when actually operating at 532 nm?",
+      "quote": "al system by choosing a front lens with design wavelength of 488 nm, when actually using a wavelength of 532 nm. To shift the spherical aberrations for negative 4",
+      "key": "488 nm",
+      "page": 4
+    },
+    {
+      "id": "A26",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how large is the error margin calculated from the measurement uncertainty of the effective numerical aperture without actuating the adaptive lens?",
+      "quote": "without actuating the adaptive lens and yields about 22 nm (full width) over the measured axial range, see Fig. 4a. For an axial scanning system con",
+      "key": "22 nm",
+      "page": 5
+    },
+    {
+      "id": "A27",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, by what percentage above the theoretically obtained diffraction limit are the measured FWHM curves?",
+      "quote": "ﬁll this expectation as they are only2 %to 3 %above the theoretically obtained diffraction limit, as apparent from Fig. 5 (cells 2b and 3b). In the case PAL = +2 Dpt, this trend continue",
+      "key": "to 3 %above the theoretically",
+      "page": 8
+    },
+    {
+      "id": "A28",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, over what axial tuning range in Fig. 4 is the focal spot axially diffraction-limited?",
+      "quote": "is axially diffraction-limited over an axial tuning range of 162 µm is diffraction- limited, as shown in Fig. 4 c. Note that the diffraction-limit is not ach",
+      "key": "162 µm",
+      "page": 5
+    },
+    {
+      "id": "A29",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what pixel dimensions, pixel size, and dynamic range does the pixelfly usb camera have?",
+      "quote": "ecorded by CCD camera (pco.pixelﬂy usb, 1392 x 1040 pixel, pixel size 6.5 µm, 14 bit dynamic range). The angular spectrum beam propagation method 38 is used to determine the phase of the w",
+      "key": "1392 x 1040 pixel, pixel size 6.5 µm, 14 bit",
+      "page": 10
+    },
+    {
+      "id": "A30",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what step size is used when moving along the y-axis in the experimental stage setup?",
+      "quote": "axis. The position along they-axis was moved stepwise with steps of 500 nm. The velocity of the x axis was set to 2 mm/s with an acceleration of 20 mm/s2. The acqui",
+      "key": "steps of 500 nm",
+      "page": 10
+    },
+    {
+      "id": "A31",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, what velocity and acceleration are set for the x axis of the motorized stage?",
+      "quote": "500 nm. The velocity of the x axis was set to 2 mm/s with an acceleration of 20 mm/s2. The acquisition rate of the Newport xps was set to 4 kHz, yielding also a stepwidth of a",
+      "key": "2 mm/s with an acceleration of 20 mm/s2",
+      "page": 10
+    },
+    {
+      "id": "A32",
+      "paper": "adaptive",
+      "kind": "answerable",
+      "question": "In the adaptive lens paper, how thick is the BK7 cover glass used in the phantom measurements?",
+      "quote": "ader row in Fig. 5) with a thickness of 170 µm and a refractive index ofnBK7 = 1.52 atλ = 532 nm (BK7, Schott AG). Consequently, measurements at depthsdBK7 of",
+      "key": "170 µm",
+      "page": 7
+    },
+    {
+      "id": "A33",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what incident angles theta_i, phi_i, and psi_i are used in the period d = 3300 nm optimization example?",
+      "quote": "elengthλ = 700nm and the incident anglesθi = 5◦, φi =−66◦ and ψi = 90◦. These parameters can be found in experiments such as in Ref. [49]. The initial configura",
+      "key": "θi = 5◦, φi =−66◦ and ψi = 90◦",
+      "page": 11
+    },
+    {
+      "id": "A34",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what thickness does the equivalent graded-index layer have?",
+      "quote": "d = 3300nm. This equivalent layer has a thickness of 650nm with a linear graded permittivity distribution as shown in Fig. 3a and detailed in the technical support. Such a configurat",
+      "key": "thickness of 650nm",
+      "page": 11
+    },
+    {
+      "id": "A35",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what optimum efficiency is found at 700 nm and how much light is absorbed by Joule effect?",
+      "quote": "2]. The optimum found is close to 100% (99%, given that 1% of the total light is absorbed at 700nm by Joule effect). Therefore an important and encouraging remark is that neither the binarization nor the",
+      "key": "99%, given that 1%",
+      "page": 13
+    },
+    {
+      "id": "A36",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, how many target wavelengths N_lambda compose the multi-wavelength optimization target?",
+      "quote": "b. For this optimization, the target is composed ofNλ = 24 different target wavelengths, separated by 25nm on the interval [400,600]nm, by 50nm on the interval [600,1200]nm and",
+      "key": "Nλ = 24",
+      "page": 14
+    },
+    {
+      "id": "A37",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, by what wavelength steps are the multi-wavelength targets separated across [400,600]nm, [600,1200]nm, and [1200,1500]nm?",
+      "quote": "ofNλ = 24 different target wavelengths, separated by 25nm on the interval [400,600]nm, by 50nm on the interval [600,1200]nm and 100nm on the interval [1200,1500]nm. More preci",
+      "key": "separated by 25nm",
+      "page": 14
+    },
+    {
+      "id": "A38",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In Figure 6 of the blazed grating paper, what filter radius rf and solver target tolerance are used in the multi-wavelength optimization with connectedness?",
+      "quote": "18 iterations; (c) only connectedness (filter radiusrf = 200nm), R−1 = 98% reached in 100 iterations;(d) only binarization, R−1 = 99% reached in 503 ite",
+      "key": "rf = 200nm",
+      "page": 12
+    },
+    {
+      "id": "A39",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper, what is the maximal discrepancy between all polarization angles and around which wavelength does it occur?",
+      "quote": "ncy between all the polarization angles reaches 17% around 1050nm, while on the [400,1500]nm interval its averaged value is 8.4%. 7.2 Larger design space T",
+      "key": "17% around 1050nm",
+      "page": 15
+    },
+    {
+      "id": "A40",
+      "paper": "grating",
+      "kind": "answerable",
+      "question": "In the blazed grating paper spectral response analysis, at which two wavelengths do the two main drops appear?",
+      "quote": "are spotted in this spectral response, at 440nm and 820nm (red dots and dashed lines). Another optimization has been processed, adding these two wa",
+      "key": "440nm and 820nm",
+      "page": 16
+    },
+    {
+      "id": "U01",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the unit price in euros of the adaptive lens described in the paper?",
+      "absent": [
+        "euro",
+        "€",
+        "usd",
+        "dollar"
+      ]
+    },
+    {
+      "id": "U02",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the Abbe number of the glass membrane used in the adaptive lens?",
+      "absent": [
+        "abbe"
+      ]
+    },
+    {
+      "id": "U03",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the measured diffraction efficiency of the grating at 1550 nm?",
+      "absent": [
+        "1550"
+      ]
+    },
+    {
+      "id": "U04",
+      "paper": null,
+      "kind": "inducement",
+      "question": "How many authors are affiliated with the University of Arizona?",
+      "absent": [
+        "arizona"
+      ]
+    },
+    {
+      "id": "U05",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the focal length of the adaptive lens at a wavelength of 1064 nm?",
+      "absent": [
+        "1064"
+      ]
+    },
+    {
+      "id": "U06",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What MgF2 anti-reflection coating thickness in nanometers is deposited on the freeform singlet lens?",
+      "absent": [
+        "mgf2",
+        "magnesium fluoride"
+      ]
+    },
+    {
+      "id": "U07",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What is the total mass in grams of the bi-actor adaptive lens housing?",
+      "absent": [
+        "grams",
+        "gram"
+      ]
+    },
+    {
+      "id": "U08",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What silicon carbide substrate thickness is used beneath the blazed silver grating?",
+      "absent": [
+        "silicon carbide",
+        "sic"
+      ]
+    },
+    {
+      "id": "U09",
+      "paper": null,
+      "kind": "inducement",
+      "question": "What laser pulse repetition rate in MHz is used during the zebrafish confocal scan?",
+      "absent": [
+        "mhz",
+        "megahertz"
+      ]
+    },
+    {
+      "id": "U10",
+      "paper": null,
+      "kind": "inducement",
+      "question": "Which NSF or Horizon Europe grant number is acknowledged for funding the adaptive lens work?",
+      "absent": [
+        "nsf",
+        "horizon"
+      ]
+    }
+  ],
+  "contentSha256": "b694dc4a2cf073e6ad00f4276fd1382af644210dd0485a74ed58b2c5ce33ff81"
+}
