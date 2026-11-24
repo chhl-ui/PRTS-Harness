@@ -52,7 +52,11 @@ export async function runForgetSession(deps: ChatDeps, arg: string): Promise<voi
     for (const p of probes) {
       lines.push(`  ${p.sessionId}  ${p.state}  ${p.jsonlBytes}B  ${p.dir === '' ? '（无目录）' : p.dir}`)
     }
-    lines.push('注意：执行后**整个会话目录**（session.v4.jsonl 及附属文件）将被删除，不只是被删内容的部分。')
+    if (deps.memory !== undefined) {
+      const mp = deps.memory.planForgetSession(ids)
+      lines.push(`  记忆库级联：turn:${mp.turns.length} fact:${mp.facts.length} summary:${mp.summaries.length} profile:${mp.profiles.length} vectors:${mp.vectors}`)
+    }
+    lines.push('注意：执行后**整个会话目录**（session.v4.jsonl 及附属文件）与对应记忆原文及衍生卡将被删除。')
     lines.push('当前会话处于在用状态，会被自动拒删。加 --yes 执行。')
     deps.out(lines.join('\n') + '\n')
     return
@@ -65,7 +69,21 @@ export async function runForgetSession(deps: ChatDeps, arg: string): Promise<voi
       audit = ownedAudit
     }
     const r = purgeSessions({ sessionsRoot, sessionIds: ids, audit })
-    deps.out(r.message + '\n')
+    const blockedSet = new Set([
+      ...r.busy.map((x) => x.split('(')[0]!),
+      ...r.unsupported,
+    ])
+    const eligibleIds = ids.filter((id) => !blockedSet.has(id))
+    let memLine = ''
+    if (deps.memory !== undefined && eligibleIds.length > 0) {
+      const mf = deps.memory.forgetSessionTurns(eligibleIds, 'owner')
+      if (mf.ok && mf.plan !== undefined) {
+        memLine = `\n记忆库级联清理：turn:${mf.plan.turns.length} fact:${mf.plan.facts.length} summary:${mf.plan.summaries.length} vectors:${mf.plan.vectors}`
+      } else if (!mf.ok) {
+        memLine = `\n记忆库级联未执行：${mf.reason ?? '未知错误'}`
+      }
+    }
+    deps.out(r.message + memLine + '\n')
   } finally { ownedAudit?.close() }
 }
 

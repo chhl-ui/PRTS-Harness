@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "migration-a11-v1",
+  "title": "A11 完整备份恢复与核心组件替换演练冻结验收集（10 项）",
+  "threshold": {
+    "total": 10,
+    "minPass": 10,
+    "groups": [
+      "backup-restore",
+      "component-swap"
+    ]
+  },
+  "contentSha256": "fb252d3e1caf7b50bff16a314511f697c9dd761b71c9b51abe2d54f24e13a725",
+  "tasks": [
+    {
+      "id": "B01",
+      "group": "backup-restore",
+      "title": "构造全 10 库生产形态数据根（6 链库 + kb + proactive + reminders + cost）含 6 字段 repro 证据"
+    },
+    {
+      "id": "B02",
+      "group": "backup-restore",
+      "title": "加密增量灾备 createEncryptedBackup 去重 + 错口令与密文篡改 fail-closed 拒绝"
+    },
+    {
+      "id": "B03",
+      "group": "backup-restore",
+      "title": "runDisasterRecoveryDrill 在隔离目录还原全部库、核对全表条数与 6 条哈希链 ok 且符合 RTO"
+    },
+    {
+      "id": "B04",
+      "group": "backup-restore",
+      "title": "exportArchive + importArchive 明文归档往返后全库条数、repro 证据与 KB 引用零静默丢失"
+    },
+    {
+      "id": "B05",
+      "group": "backup-restore",
+      "title": "灾备还原目录中在途任务可接续 claimDone -> ownerAccept -> done 且链继续完好"
+    },
+    {
+      "id": "C01",
+      "group": "component-swap",
+      "title": "模型提供方切换 deepseek -> llama-sage-q4：endpoint/model/window/零美元守卫联动正确"
+    },
+    {
+      "id": "C02",
+      "group": "component-swap",
+      "title": "模型提供方切回 llama-sage-q4 -> llama-sage-q8 -> deepseek：旧本地 URL/model 清空且云端计价恢复"
+    },
+    {
+      "id": "C03",
+      "group": "component-swap",
+      "title": "模型提供方连续切换后，既有任务历史、6 字段科研 repro、记忆卡与 KB 引用 100% 完好可查"
+    },
+    {
+      "id": "C04",
+      "group": "component-swap",
+      "title": "模型提供方切换后，Authority 授权、受保护根与只读子路径约束保持一致不退化"
+    },
+    {
+      "id": "C05",
+      "group": "component-swap",
+      "title": "执行适配器 TextGenerator 从云端替身切换为本地替身（withGenerationCost 独立账户），CostStore 连续一致"
+    }
+  ]
+}

@@ -47,6 +47,19 @@ export function resolveForgetTarget(
   return undefined
 }
 
+export function collectSessionForgetIds(db: DatabaseSync, sessionIds: readonly string[]): string[] {
+  const clean = [...new Set(sessionIds.map((s) => s.trim()).filter((s) => s !== ''))]
+  if (clean.length === 0) return []
+  const slots = clean.map(() => '?').join(',')
+  const turns = (db.prepare(
+    `SELECT turn_id FROM mem_turns WHERE session_id IN (${slots}) AND deleted_at_ms IS NULL`,
+  ).all(...clean) as { turn_id: string }[]).map((r) => r.turn_id)
+  const summaries = (db.prepare(
+    `SELECT summary_id FROM mem_summaries WHERE subject_kind IN ('session', 'compaction') AND subject_id IN (${slots}) AND deleted_at_ms IS NULL`,
+  ).all(...clean) as { summary_id: string }[]).map((r) => r.summary_id)
+  return [...new Set([...turns, ...summaries])]
+}
+
 /** planForget 与 forget 共用：只读，事务内重算以兜住 plan→forget 间的写入。 */
 export function buildForgetPlan(db: DatabaseSync, ids: string[]): ForgetPlan {
   const plan: ForgetPlan = {

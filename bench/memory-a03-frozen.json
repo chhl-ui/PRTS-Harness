@@ -1,0 +1,313 @@
+{
+  "schemaVersion": "memory-a03-v1",
+  "title": "A03 记忆准确性（40 项 >=90%）与纠错/删除（10 项 100%）冻结验收集",
+  "threshold": {
+    "memoryTotal": 40,
+    "memoryMinPass": 36,
+    "mutationTotal": 10,
+    "mutationMinPass": 10
+  },
+  "contentSha256": "ebb22e2bccb6be93376ea042d54f23c4b54219ea3f9ffef06ccdc46dc9e53996",
+  "tasks": [
+    {
+      "id": "M01",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "写入单条中文 turn 后精确关键词检索命中"
+    },
+    {
+      "id": "M02",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "写入多会话 turn 后按关键词跨会话精准找回对应会话"
+    },
+    {
+      "id": "M03",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "关闭并重新打开 SQLite 后历史 turn 与事实仍可检索"
+    },
+    {
+      "id": "M04",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "recordTurn 幂等 dedupeKey 重复写入不产生重复条目"
+    },
+    {
+      "id": "M05",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "assertFact 写入结构化事实后以 kind=fact 命中"
+    },
+    {
+      "id": "M06",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "factQuota=2 下事实卡不挤掉 turn 命中位"
+    },
+    {
+      "id": "M07",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "sessionId 隔离检索与跨会话汇总均表现正确"
+    },
+    {
+      "id": "M08",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "无关查询（abstain）返回 0 命中，不硬凑结果"
+    },
+    {
+      "id": "M09",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "turn occurredAtMs 与 occurredRaw 在命中结果中完整保留"
+    },
+    {
+      "id": "M10",
+      "group": "memory",
+      "sub": "persistence",
+      "title": "向量索引 upsert + warmVectorIndex 后语义路可用且重开可预热"
+    },
+    {
+      "id": "M11",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "supersedeSameSlot 同槽新事实退役旧事实并建立 superseded_by"
+    },
+    {
+      "id": "M12",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "已退役旧事实默认不混入常规检索结果"
+    },
+    {
+      "id": "M13",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "includeRetired=true 可追溯同槽历史演进轨迹"
+    },
+    {
+      "id": "M14",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "owner-stated 事实受保护不被 model-inferred 同槽取代"
+    },
+    {
+      "id": "M15",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "owner pinned=1 事实受保护不被 model-inferred 同槽取代"
+    },
+    {
+      "id": "M16",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "同槽两次连续更新后仅最新值保持在役且历史链有序"
+    },
+    {
+      "id": "M17",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "不同 slotPrefix 跨人格/跨题状态卡互不误伤退役"
+    },
+    {
+      "id": "M18",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "时间窗过滤与最新 validFromMs 优先排序准确"
+    },
+    {
+      "id": "M19",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "相同 identity_key 重复 assertFact 幂等去重不膨胀"
+    },
+    {
+      "id": "M20",
+      "group": "memory",
+      "sub": "conflict-temporal",
+      "title": "assertFact 拒绝非 owner 写入 sourceTrust=owner（防伪造高信）"
+    },
+    {
+      "id": "M21",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "assertFact 保留 confidence 与 applicableWhen 并经重开投影一致"
+    },
+    {
+      "id": "M22",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "applySessionCards 解析偏好与状态卡并写入 source_turn_ids"
+    },
+    {
+      "id": "M23",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "applySessionCards 对低置信度（< minConfidence）卡片自动跳过"
+    },
+    {
+      "id": "M24",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "model-inferred 卡片不冒充 owner-stated（confirmationBasis 保留）"
+    },
+    {
+      "id": "M25",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "model 调用 proposePinFact 仅置 proposed_pin=1 而不越权置 pinned=1"
+    },
+    {
+      "id": "M26",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "owner 调用 pinFact / unpinFact 正常切换并入哈希链"
+    },
+    {
+      "id": "M27",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "外部污点来源 sourceTrust=external 记入事实并在投影保留"
+    },
+    {
+      "id": "M28",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "parseSessionCards 严格 JSON 过滤非法结构与超限条目"
+    },
+    {
+      "id": "M29",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "distillSessionOnEnd 在 turn<2 时短路跳过不调生成模型"
+    },
+    {
+      "id": "M30",
+      "group": "memory",
+      "sub": "provenance-cards",
+      "title": "distillSessionOnEnd 正常完成双路卡片入库且二次执行幂等"
+    },
+    {
+      "id": "M31",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "createIntent 持久化未来前瞻意图并在重启后仍为 pending"
+    },
+    {
+      "id": "M32",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "dueIntents 准确筛出已到点 pending 意图"
+    },
+    {
+      "id": "M33",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "cancelIntent 取消后状态置 cancelled 且不再出现在 dueIntents"
+    },
+    {
+      "id": "M34",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "markFired 标记投递后不可倒退取消（状态机单调）"
+    },
+    {
+      "id": "M35",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "putSummary + summaryQuota>0 命中摘要并回表展开 source_turn_ids 原文"
+    },
+    {
+      "id": "M36",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "summaryQuota=0 时保持纯 turn/fact 检索，摘要不干扰基线"
+    },
+    {
+      "id": "M37",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "putProfile + profileQuota>0 准确召回用户画像"
+    },
+    {
+      "id": "M38",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "认知编译器三投影（PolicyMem/Timeline/WorldModel）在记忆库正常编译与查询"
+    },
+    {
+      "id": "M39",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "rebuildProjections 完整重放事件链后 turns/facts/intents/profiles 一致"
+    },
+    {
+      "id": "M40",
+      "group": "memory",
+      "sub": "meta-intent-integrity",
+      "title": "全流程结束 memory_events 哈希链 verifyChain().ok === true"
+    },
+    {
+      "id": "D01",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "correctFact 用新值取代旧值，旧值退役并记 superseded_by"
+    },
+    {
+      "id": "D02",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "correctFlow 纠正后常规检索只返回新值，旧值彻底退出活跃检索"
+    },
+    {
+      "id": "D03",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "correctFact 拒绝直接篡改对话原文 turn-*（历史不可改写）"
+    },
+    {
+      "id": "D04",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forget([factId]) 彻底清空 mem_bodies 正文与 FTS 命中"
+    },
+    {
+      "id": "D05",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forget([factId]) 同步清理 mem_vectors 向量索引并使语义路也不再命中"
+    },
+    {
+      "id": "D06",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forget([factId]) 删除后哈希链 verifyChain().ok === true 且重开不复活"
+    },
+    {
+      "id": "D07",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forget([turnId]) 级联清理关联事实/会话卡/摘要/实体提及/向量"
+    },
+    {
+      "id": "D08",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forget([turnId]) 级联删除经 rebuildProjections 重放后仍全量消失"
+    },
+    {
+      "id": "D09",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forgetSessionTurns([sessionId]) 原子级联清除整段会话及派生卡且保留其他会话"
+    },
+    {
+      "id": "D10",
+      "group": "mutation",
+      "sub": "correct-delete",
+      "title": "forgetFlow 全程写入 K4 deletion.requested 与 derivative-done 审计链闭环"
+    }
+  ]
+}

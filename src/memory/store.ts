@@ -34,6 +34,7 @@ import { tokenize } from './tokenize.ts'
 import { looksLikeCorrection, normalizeSlotKey } from './correction.ts'
 import {
   buildForgetPlan,
+  collectSessionForgetIds,
   executeCorrectFact,
   executeForget,
   readBodyForForget,
@@ -2716,6 +2717,43 @@ export class MemoryStore {
    */
   forget(ids: string[], actor: ActorKind = 'owner'): ForgetResult {
     return executeForget(this.db, this.vecIndex, (e) => this.appendEvent(e), ids, actor)
+  }
+
+  /** 只读规划会话级记忆库级联删除（turn + 衍生事实/会话卡/摘要/投影/向量）。 */
+  planForgetSession(sessionIds: string[]): ForgetPlan {
+    return this.planForget(collectSessionForgetIds(this.db, sessionIds))
+  }
+
+  /**
+   * 所有者按会话删除记忆库原文并级联清理衍生心智卡/事实/摘要/投影/向量（仅 owner）。
+   * 对应会话在库中无任何活跃 turn/summary 时返回空计划（ok: true）。
+   */
+  forgetSessionTurns(sessionIds: string[], actor: ActorKind = 'owner'): ForgetResult {
+    if (actor !== 'owner') {
+      throw new Error('FORBIDDEN: only owner can forget session turns')
+    }
+    const ids = collectSessionForgetIds(this.db, sessionIds)
+    if (ids.length === 0) {
+      return {
+        ok: true,
+        plan: {
+          turns: [],
+          facts: [],
+          profiles: [],
+          summaries: [],
+          policyRules: [],
+          timelineEvents: [],
+          worldStates: [],
+          vectors: 0,
+          mentions: 0,
+          orphanEntities: 0,
+          sessionsToRebuild: [],
+          notFound: [],
+          causeOf: {},
+        },
+      }
+    }
+    return this.forget(ids, actor)
   }
 
   /** 所有者纠正：新 fact 顶替旧值；旧行退役且记 superseded_by（可逆）。turn 只能删不能改。 */

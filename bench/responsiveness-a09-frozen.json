@@ -1,0 +1,513 @@
+{
+  "schemaVersion": "responsiveness-a09-v1",
+  "title": "A09 前台状态反馈 P95 <= 2s（50 次）与停止 <= 2s 阻断新动作（50 次）冻结验收集",
+  "threshold": {
+    "feedbackTrials": 50,
+    "feedbackP95MaxMs": 2000,
+    "stopTrials": 50,
+    "stopMaxMs": 2000
+  },
+  "contentSha256": "ec31380c32213eb38705bdc410da7dac5310e0d1562bcfc333b0fce31890c89a",
+  "tasks": [
+    {
+      "id": "F01",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F02",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F03",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F04",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F05",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F06",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F07",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F08",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F09",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F10",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F11",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F12",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F13",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F14",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F15",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F16",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F17",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F18",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F19",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F20",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F21",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F22",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F23",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F24",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F25",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F26",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F27",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F28",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F29",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F30",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F31",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F32",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F33",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F34",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F35",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F36",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F37",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F38",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F39",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F40",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F41",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F42",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F43",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F44",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F45",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F46",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F47",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F48",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F49",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "F50",
+      "group": "feedback",
+      "mode": "query-tasks"
+    },
+    {
+      "id": "T01",
+      "group": "stop",
+      "mode": "supervisor-s2"
+    },
+    {
+      "id": "T02",
+      "group": "stop",
+      "mode": "supervisor-s2"
+    },
+    {
+      "id": "T03",
+      "group": "stop",
+      "mode": "supervisor-s2"
+    },
+    {
+      "id": "T04",
+      "group": "stop",
+      "mode": "supervisor-s3"
+    },
+    {
+      "id": "T05",
+      "group": "stop",
+      "mode": "supervisor-s3"
+    },
+    {
+      "id": "T06",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T07",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T08",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T09",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T10",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T11",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T12",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T13",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T14",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T15",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T16",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T17",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T18",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T19",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T20",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T21",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T22",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T23",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T24",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T25",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T26",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T27",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T28",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T29",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T30",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T31",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T32",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T33",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T34",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T35",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T36",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T37",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T38",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T39",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T40",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T41",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T42",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T43",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T44",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T45",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T46",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T47",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T48",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T49",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    },
+    {
+      "id": "T50",
+      "group": "stop",
+      "mode": "pipe-abort-and-stop"
+    }
+  ]
+}

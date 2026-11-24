@@ -14,6 +14,7 @@
  *
  * 库路径优先级与运行时一致：`--db` > `PRTS_MEMORY_DB` > `<PRTS_DATA_ROOT>/memory.sqlite`。
  */
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   MemoryStore, findForOwner, forgetFlow, correctFlow, distillSessions, type VectorOwnerKind,
@@ -457,21 +458,45 @@ function forgetSessionCmd(args: string[]): number {
     return 2
   }
   const sessionsRoot = join(dataRoot, 'dsh-home', 'sessions')
+  const memDbPath = process.env.PRTS_MEMORY_DB ?? join(dataRoot, 'memory.sqlite')
   const yes = args.includes('--yes')
   if (!yes) {
     for (const p of probeSessions(sessionsRoot, ids)) {
       console.log(`${p.sessionId}\t${p.state}\t${p.jsonlBytes}B\t${p.dir === '' ? '（无目录）' : p.dir}`)
     }
-    console.log('加 --yes 执行：删除的是整个会话目录，不只是被删内容的部分；在用会话会被自动拒删。')
+    if (existsSync(memDbPath)) {
+      const store = MemoryStore.open(memDbPath)
+      try {
+        const mp = store.planForgetSession(ids)
+        console.log(`记忆库级联：turn:${mp.turns.length} fact:${mp.facts.length} summary:${mp.summaries.length} profile:${mp.profiles.length} vectors:${mp.vectors}`)
+      } finally { store.close() }
+    }
+    console.log('加 --yes 执行：删除的是整个会话目录及记忆库对应原文/衍生卡；在用会话会被自动拒删。')
     return 2
   }
   let audit: AuditLog | undefined
+  let store: MemoryStore | undefined
   try {
     audit = AuditLog.open(process.env.PRTS_DB ?? join(dataRoot, 'core.sqlite'))
     const r = purgeSessions({ sessionsRoot, sessionIds: ids, audit })
     console.log(r.message)
+    const blockedSet = new Set([
+      ...r.busy.map((x) => x.split('(')[0]!),
+      ...r.unsupported,
+    ])
+    const eligibleIds = ids.filter((id) => !blockedSet.has(id))
+    if (eligibleIds.length > 0 && existsSync(memDbPath)) {
+      store = MemoryStore.open(memDbPath)
+      const mf = store.forgetSessionTurns(eligibleIds, 'owner')
+      if (mf.ok && mf.plan !== undefined) {
+        console.log(`记忆库级联清理：turn:${mf.plan.turns.length} fact:${mf.plan.facts.length} summary:${mf.plan.summaries.length} vectors:${mf.plan.vectors}`)
+      }
+    }
     return r.ok ? 0 : 2
-  } finally { audit?.close() }
+  } finally {
+    store?.close()
+    audit?.close()
+  }
 }
 
 /** 所有者纠正：新值顶替旧值，旧值可逆找回。 */
