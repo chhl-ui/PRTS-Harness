@@ -86,12 +86,17 @@ export type QueryWhat =
   | 'health'
   | 'persona'
   | 'model'
+  | 'kb'
+  | 'cost'
+  | 'trial'
 
 export interface QueryArgs {
-  /** `what='memory'` 必填：检索词。 */
+  /** `what='memory'` 必填、`what='kb'` 可选：检索词。 */
   query?: string
   /** `what='intents'`：true = 含已触发 / 已取消（缺省只看 pending）。 */
   all?: boolean
+  /** `what='kb'`：检索返回条数上限（1..20）。 */
+  limit?: number
 }
 
 export type OwnerMutateOp =
@@ -417,6 +422,9 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
       const args: QueryArgs = {}
       if (typeof rawArgs?.query === 'string') args.query = rawArgs.query
       if (typeof rawArgs?.all === 'boolean') args.all = rawArgs.all
+      if (typeof rawArgs?.limit === 'number' && Number.isFinite(rawArgs.limit)) {
+        args.limit = Math.floor(rawArgs.limit)
+      }
       // `what` 只校验「是非空字符串」，合法性交给服务端处理器回 `bad-request`——
       // 解码层返回 null 会让调用方回无 id 的 `error`，客户端据此判成
       // 「服务端不支持 query」并永久停用（见 QueryResultPush 注释）。

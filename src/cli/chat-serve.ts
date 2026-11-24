@@ -128,6 +128,9 @@ handleQuery = createOwnerQuery({
   closureSentinel: app.closureSentinel,
   persona: app.persona,
   dataRoot,
+  kb: app.kb,
+  cost: app.cost,
+  costCap: app.costCap,
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,

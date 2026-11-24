@@ -16,6 +16,8 @@ import { createClosureSentinel, evaluateClosureHealth } from '../../src/runtime/
 import { createOwnerMutate } from '../../src/runtime/owner-mutate.ts'
 import { createOwnerQuery } from '../../src/runtime/owner-query.ts'
 import { MetaAssetGraph } from '../../src/skills/index.ts'
+import { openCostStore } from '../../src/cost/index.ts'
+import { KbStore } from '../../src/kb/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const OWNER = { kind: 'owner' } as const
@@ -421,4 +423,120 @@ test('CS6 排除无 chain 的单链 memory-inject skipped 记录防假告警，�
   )
   assert.ok(requestedLimit >= 20, `双记账下采样上限应至少为 20，实得 ${requestedLimit}`)
   assert.equal(rep2.metrics.assemblyDropRate, 0.4, '10 轮中 4 轮裁剪，退化率应精确为 0.4')
+})
+
+test('CS7 owner-query kb / cost / trial：未配置回 unavailable，已配置返回真实文献、分账与试用报告', async () => {
+  const t = makeTmp('prts-q-kb-cost-trial-')
+  const bare = createOwnerQuery({ sessionsRoot: join(t.dir, 'sessions'), currentSessionId: () => 's' })
+  for (const what of ['kb', 'cost', 'trial'] as const) {
+    const res = await bare({ type: 'query', id: `q-${what}-none`, what })
+    assert.equal(res.ok, false)
+    if (!res.ok) assert.equal(res.error.code, 'unavailable')
+  }
+
+  const kb = KbStore.open(t.db('kb.sqlite'))
+  const cost = openCostStore(t.db('cost.sqlite'))
+  try {
+    const page1 = 'Page one covers paraxial ray tracing.'
+    const page2 = 'Back focal length is 42.5 mm for singlet A.'
+    const fullOptics = `${page1}\n\n${page2}`
+    kb.ingest({
+      uri: 'kb://manual/optics.md',
+      title: 'Optics Manual',
+      content: fullOptics,
+      pageStarts: [0, page1.length + 2],
+      maxChunkChars: 50,
+      overlapChars: 0,
+      sourceTrust: 'local',
+      tags: ['optics'],
+    })
+    kb.ingest({
+      uri: 'kb://papers/grating.md',
+      title: 'Grating Note',
+      content: 'Blazed grating diffraction efficiency reaches 82 percent.',
+      pageStarts: [0],
+      sourceTrust: 'external',
+      tags: ['grating'],
+    })
+
+    const now = Date.now()
+    cost.record({
+      kind: 'model',
+      inputTokens: 1000,
+      outputTokens: 200,
+      cacheReadTokens: 500,
+      cacheWriteTokens: 100,
+      usd: 0.25,
+      recordedAtMs: now,
+    })
+    cost.record({
+      kind: 'consolidation',
+      inputTokens: 400,
+      outputTokens: 80,
+      usd: 0.05,
+      recordedAtMs: now,
+    })
+
+    const query = createOwnerQuery({
+      sessionsRoot: join(t.dir, 'sessions'),
+      currentSessionId: () => 's',
+      dataRoot: t.dir,
+      kb,
+      cost,
+      costCap: { capUsd: 10, sinceMs: now - 3600_000 },
+    })
+
+    const qKbList = await query({ type: 'query', id: 'q-kb-list', what: 'kb' })
+    assert.equal(qKbList.ok, true)
+    if (qKbList.ok) {
+      const d = qKbList.data as { docs: Array<{ docId: string }>; totalChunks: number; query: string; hits: unknown[] }
+      assert.equal(d.docs.length, 2)
+      assert.ok(d.totalChunks >= 2)
+      assert.equal(d.query, '')
+      assert.equal(d.hits.length, 0)
+    }
+
+    const qKbSearch = await query({ type: 'query', id: 'q-kb-hit', what: 'kb', args: { query: 'focal length', limit: 5 } })
+    assert.equal(qKbSearch.ok, true)
+    if (qKbSearch.ok) {
+      const d = qKbSearch.data as { hits: Array<{ citation: string; page: number | null; sourceTrust: string }> }
+      assert.ok(d.hits.length >= 1)
+      assert.match(d.hits[0]!.citation, /^\[kb:kb:\/\/manual\/optics\.md#chunk-\d+\]$/)
+      assert.equal(d.hits[0]!.page, 2)
+      assert.equal(d.hits[0]!.sourceTrust, 'local')
+    }
+
+    const qCost = await query({ type: 'query', id: 'q-cost', what: 'cost' })
+    assert.equal(qCost.ok, true)
+    if (qCost.ok) {
+      const d = qCost.data as {
+        model: { usd: number; inputTokens: number }
+        consolidation: { usd: number; inputTokens: number }
+        totalUsd: number
+        todayUsd: number
+        capUsd: number | null
+        gate: { ok: boolean }
+      }
+      assert.equal(d.model.inputTokens, 1000)
+      assert.equal(d.consolidation.inputTokens, 400)
+      assert.ok(Math.abs(d.model.usd - 0.25) < 1e-9)
+      assert.ok(Math.abs(d.consolidation.usd - 0.05) < 1e-9)
+      assert.ok(Math.abs(d.totalUsd - 0.30) < 1e-9)
+      assert.ok(Math.abs(d.todayUsd - 0.30) < 1e-9)
+      assert.equal(d.capUsd, 10)
+      assert.equal(d.gate.ok, true)
+    }
+
+    const qTrial = await query({ type: 'query', id: 'q-trial', what: 'trial' })
+    assert.equal(qTrial.ok, true)
+    if (qTrial.ok) {
+      const d = qTrial.data as { kb: { docs: number; chunks: number }; cost: { model: { entries: number }; consolidation: { entries: number } } }
+      assert.equal(d.kb.docs, 2)
+      assert.ok(d.kb.chunks >= 2)
+      assert.equal(d.cost.model.entries, 1)
+      assert.equal(d.cost.consolidation.entries, 1)
+    }
+  } finally {
+    t.cleanup(kb, cost)
+  }
 })

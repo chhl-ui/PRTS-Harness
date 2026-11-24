@@ -35,6 +35,10 @@ import type { MetaAssetGraph } from '../skills/index.ts'
 import type { DeviceTwinRegistry } from '../devices/index.ts'
 import { listSelectableProfiles, readProfile, resolveProfile } from './model-profile.ts'
 import type { ClosureSentinel } from './closure-sentinel.ts'
+import { checkCostGate, startOfLocalDay, type CostCapConfig } from '../cost/gate.ts'
+import type { CostStore } from '../cost/types.ts'
+import type { KbStore } from '../kb/index.ts'
+import { buildTrialReport } from '../cli/trial.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
@@ -68,8 +72,13 @@ export interface OwnerQueryDeps {
   closureSentinel?: ClosureSentinel
   /** 人格库（桌面工作台的人格胶囊：当前预设 + 可切换列表）；只读 `activePreset()` / `listPresets()`。 */
   persona?: Pick<PersonaStore, 'activePreset' | 'listPresets'>
-  /** 数据根路径（读 `model-profile.json` 用；缺省时回落默认预设）。 */
+  /** 数据根路径（读 `model-profile.json` 与 `trial` 只读核销报表用；缺省时回落默认预设）。 */
   dataRoot?: string
+  /** 外部静态文献库（T2-a / A02）：只读列表与检索。 */
+  kb?: Pick<KbStore, 'listDocuments' | 'search'>
+  /** V1-16 费用留痕库与冻结额度配置。 */
+  cost?: CostStore
+  costCap?: CostCapConfig
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -183,6 +192,52 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           reasoningEffort: currentSel?.reasoningEffort ?? 'high',
           efforts: ['off', 'low', 'high', 'max'],
         }))
+      }
+      case 'kb': {
+        if (deps.kb === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '知识库未配置'))
+        }
+        const docs = deps.kb.listDocuments()
+        const totalChunks = docs.reduce((sum, d) => sum + d.chunkCount, 0)
+        const rawQuery = req.args?.query
+        const q = typeof rawQuery === 'string' ? rawQuery.trim() : ''
+        const rawLimit = req.args?.limit
+        const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+          ? Math.min(20, Math.max(1, Math.floor(rawLimit)))
+          : 10
+        const hits = q === '' ? [] : deps.kb.search({ query: q, limit })
+        return Promise.resolve(queryResultPush(id, req.what, { docs, totalChunks, query: q, hits }))
+      }
+      case 'cost': {
+        if (deps.cost === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '费用库未配置'))
+        }
+        const cfg = deps.costCap ?? {}
+        const win = deps.cost.summary({
+          ...(cfg.capUsd === undefined ? {} : { capUsd: cfg.capUsd }),
+          ...(cfg.sinceMs === undefined ? {} : { sinceMs: cfg.sinceMs }),
+        })
+        const today = deps.cost.summary({ sinceMs: startOfLocalDay(Date.now()) })
+        const gate = checkCostGate(deps.cost, cfg)
+        return Promise.resolve(queryResultPush(id, req.what, {
+          model: win.model,
+          consolidation: win.consolidation,
+          totalUsd: win.totalUsd,
+          todayUsd: today.totalUsd,
+          capUsd: cfg.capUsd ?? null,
+          sinceMs: cfg.sinceMs ?? null,
+          gate,
+        }))
+      }
+      case 'trial': {
+        if (deps.dataRoot === undefined || deps.dataRoot === '') {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '未配置数据根目录'))
+        }
+        const report = buildTrialReport(
+          deps.dataRoot,
+          deps.costCap?.sinceMs === undefined ? {} : { sinceMs: deps.costCap.sinceMs },
+        )
+        return Promise.resolve(queryResultPush(id, req.what, report))
       }
       default:
         return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', `未知的查询类别：${String(req.what)}`))

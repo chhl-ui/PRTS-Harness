@@ -78,3 +78,46 @@ test('KB13 参数错误返回 2：缺目录、坏 trust、未知子命令', () =
   assert.equal(kbCommand(['bogus']), 2)
   t.cleanup()
 })
+
+test('KB14 单文件 ingest：与目录导入同 URI 不重复、--prune 不误删同目录、不支持扩展名返回 2', () => {
+  const t = makeTmp('prts-kb-cli-file-')
+  const docs = join(t.dir, 'papers')
+  mkdirSync(docs, { recursive: true })
+  const aPath = join(docs, 'a.md')
+  const bPath = join(docs, 'b.txt')
+  const imgPath = join(docs, 'c.png')
+  writeFileSync(aPath, '# Note A\n\nWavefront aberration is 0.05 waves.', 'utf8')
+  writeFileSync(bPath, 'Exit pupil diameter is 12 mm.', 'utf8')
+  writeFileSync(imgPath, 'not-an-image', 'utf8')
+  const db = join(t.dir, 'kb.sqlite')
+
+  try {
+    // 1) 单文件导入 a.md
+    assert.equal(kbCommand(['ingest', aPath, '--db', db, '--trust', 'local', '--tags', 'single']), 0)
+    // 2) 再按整个目录导入，a.md 同 URI 应覆盖/不变而不是产生重复文档
+    assert.equal(kbCommand(['ingest', docs, '--db', db, '--trust', 'local', '--tags', 'single']), 0)
+    let kb = KbStore.open(db)
+    try {
+      const list1 = kb.listDocuments()
+      assert.equal(list1.length, 2, '同 URI 不应生成重复文档')
+      assert.equal(kb.search({ query: 'aberration' }).length, 1)
+    } finally {
+      kb.close()
+    }
+
+    // 3) 单文件导入带 --prune 不能删掉同目录下的 b.txt
+    writeFileSync(aPath, '# Note A\n\nWavefront aberration is 0.04 waves.', 'utf8')
+    assert.equal(kbCommand(['ingest', aPath, '--db', db, '--trust', 'local', '--prune']), 0)
+    kb = KbStore.open(db)
+    try {
+      assert.equal(kb.listDocuments().length, 2, '单文件 --prune 不应清理同目录其他文档')
+    } finally {
+      kb.close()
+    }
+
+    // 4) 不支持的文件扩展名返回 2
+    assert.equal(kbCommand(['ingest', imgPath, '--db', db]), 2)
+  } finally {
+    t.cleanup()
+  }
+})

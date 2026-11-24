@@ -72,6 +72,10 @@ async function rig(dataRoot: string, ws: string, script: ScriptedStep[]): Promis
     agents: app.ctx.get('agents') as QueryAgentRegistry | undefined,
     currentSessionId: () => currentSessionId.value,
     sandboxModeFor: app.sandboxModeFor,
+    dataRoot,
+    kb: app.kb,
+    cost: app.cost,
+    costCap: app.costCap,
   })
   // 与 chat-serve.ts 同构：工具活动推送经 attachToolFeed 上通道。
   const detachFeed = attachToolFeed(app.ctx, term)

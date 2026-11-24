@@ -9,12 +9,12 @@
  * 库路径优先级：`--db` > `PRTS_KB_DB` > `<PRTS_DATA_ROOT>/kb.sqlite`。
  *
  * 用法：
- *   prts kb ingest <目录> [--db 路径] [--trust external|local|owner] [--tags a,b] [--prune] [--pdf]
+ *   prts kb ingest <目录或文件> [--db 路径] [--trust external|local|owner] [--tags a,b] [--prune] [--pdf]
  *   prts kb list   [--db 路径]
  *   prts kb search <查询> [--db 路径] [--limit 8]
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { KbStore, type KbSourceTrust } from '../kb/index.ts'
 import { extractPdfText } from '../kb/pdf.ts'
 
@@ -69,18 +69,66 @@ function resolveDbPath(explicit?: string): string {
 }
 
 function ingestCommand(rest: string[], flags: Flags): number {
-  const dir = rest[0]
-  if (dir === undefined || dir === '') {
-    console.error('用法：prts kb ingest <目录> [--db 路径] [--trust external|local|owner] [--tags a,b] [--prune] [--pdf]')
+  const target = rest[0]
+  if (target === undefined || target === '') {
+    console.error('用法：prts kb ingest <目录或文件> [--db 路径] [--trust external|local|owner] [--tags a,b] [--prune] [--pdf]')
     return 2
   }
-  const root = resolve(dir)
-  if (!existsSync(root) || !statSync(root).isDirectory()) {
-    console.error(`prts kb ingest: 目录不存在 ${root}`)
+  const root = resolve(target)
+  if (!existsSync(root)) {
+    console.error(`prts kb ingest: 路径不存在 ${root}`)
     return 2
   }
+  const st = statSync(root)
   const dbPath = resolveDbPath(flags.db)
   const trust = flags.trust ?? 'external'
+
+  if (st.isFile()) {
+    const ext = extname(root).toLowerCase()
+    const allowed = ['.md', '.txt', '.pdf']
+    if (!allowed.includes(ext)) {
+      console.error(`prts kb ingest: 不支持的文件类型 ${ext || '(无扩展名)'}（仅支持 .md / .txt / .pdf）`)
+      return 2
+    }
+    const kb = KbStore.open(dbPath)
+    try {
+      const dirPosix = resolve(dirname(root)).replace(/\\/g, '/').replace(/\/+$/, '')
+      const name = basename(root)
+      const uri = `kb-dir://${dirPosix}/${name}`
+      let content: string
+      let pageStarts: number[] | undefined
+      if (ext === '.pdf') {
+        const pdf = extractPdfText(root)
+        content = pdf.text
+        pageStarts = pdf.pageStarts
+      } else {
+        content = readFileSync(root, 'utf8')
+      }
+      if (flags.prune) {
+        console.log('提示：单文件导入模式不执行 --prune，不会清理同目录其他已入库文档。')
+      }
+      const out = kb.ingest({
+        uri,
+        title: name,
+        content,
+        ...(pageStarts === undefined ? {} : { pageStarts }),
+        sourceTrust: trust,
+        tags: flags.tags,
+      })
+      const statusLabel = out.status === 'inserted' ? '新增' : out.status === 'updated' ? '更新' : '未变'
+      console.log(`导入完成（单文件 · ${statusLabel}，trust=${trust}）：${out.doc.chunkCount} 块 → ${dbPath}`)
+      if (ext === '.pdf') console.log('PDF 文本层由本机 python + pypdf 提取（页号已写入分块）。')
+      return 0
+    } finally {
+      kb.close()
+    }
+  }
+
+  if (!st.isDirectory()) {
+    console.error(`prts kb ingest: 不是文件或目录 ${root}`)
+    return 2
+  }
+
   const kb = KbStore.open(dbPath)
   try {
     const extensions = flags.pdf ? ['.md', '.txt', '.pdf'] : ['.md', '.txt']
@@ -171,6 +219,6 @@ export function kbCommand(argv: string[]): number {
   if (sub === 'ingest') return ingestCommand(rest, flags)
   if (sub === 'list') return listCommand(flags)
   if (sub === 'search') return searchCommand(rest, flags)
-  console.error('usage: prts kb <ingest <dir>|list|search <query>> [--db 路径] [--trust ...] [--tags a,b] [--prune] [--pdf]')
+  console.error('usage: prts kb <ingest <dir-or-file>|list|search <query>> [--db 路径] [--trust ...] [--tags a,b] [--prune] [--pdf]')
   return 2
 }
