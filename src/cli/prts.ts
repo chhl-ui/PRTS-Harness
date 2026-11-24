@@ -12,7 +12,7 @@ import { emotionCommand } from './emotion.ts'
 import { kbCommand } from './kb.ts'
 import { startupCheck } from '../core/startup-check.ts'
 import { AuditLog } from '../audit/index.ts'
-import { memoryCommand, memoryEmbedVectors, memoryExtractFacts, memorySummarize } from './memory.ts'
+import { memoryCommand, memoryDistillCards, memoryEmbedVectors, memoryExtractFacts, memorySummarize } from './memory.ts'
 import { exportArchive, importArchive } from './archive.ts'
 import {
   createEncryptedBackup,
@@ -227,7 +227,9 @@ try {
     // 两条路径都返回退出码，process.exit 仍只在本函数末尾调用一次。
     code = args[1] === 'extract-facts'
       ? await memoryExtractFacts(args.slice(1))
-      : args[1] === 'embed'
+      : args[1] === 'distill-cards'
+        ? await memoryDistillCards(args.slice(1))
+        : args[1] === 'embed'
         ? await memoryEmbedVectors(args.slice(1))
         : args[1] === 'summarize'
           ? await memorySummarize(args.slice(1))

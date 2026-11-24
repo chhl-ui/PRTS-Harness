@@ -15,7 +15,9 @@
  * 库路径优先级与运行时一致：`--db` > `PRTS_MEMORY_DB` > `<PRTS_DATA_ROOT>/memory.sqlite`。
  */
 import { join } from 'node:path'
-import { MemoryStore, findForOwner, forgetFlow, correctFlow, type VectorOwnerKind } from '../memory/index.ts'
+import {
+  MemoryStore, findForOwner, forgetFlow, correctFlow, distillSessions, type VectorOwnerKind,
+} from '../memory/index.ts'
 import { probeSessions, purgeSessions } from '../memory/session-purge.ts'
 import { AuditLog } from '../audit/audit.ts'
 import { OllamaEmbedder, resolveEmbedGpuLayers } from '../memory/embedding.ts'
@@ -32,6 +34,7 @@ const USAGE = `usage:
   prts memory forget-session --id <sessionId,...> [--yes]
   prts memory correct --fact <id> --object <text> [--db <path>]
   prts memory extract-facts [--db <path>] [--limit N] [--batch N] [--model M] [--ollama URL] --apply
+  prts memory distill-cards [--db <path>] [--session <id,...>] [--limit N] [--model M] [--base URL] --apply
   prts memory embed        [--db <path>] [--kinds turn,fact,profile] [--limit N] [--model M] [--ollama URL] --apply`
 
 /** 与 `prts.ts` 同构的最小参数解析：带值 flag 取下一个元素，不做 `--k=v` 形式。 */
@@ -179,6 +182,69 @@ export async function memoryExtractFacts(args: string[]): Promise<number> {
     return 0
   } catch (e) {
     console.error(`prts memory extract-facts 失败: ${e instanceof Error ? e.message : String(e)}`)
+    return 1
+  } finally {
+    store?.close()
+  }
+}
+
+/**
+ * `prts memory distill-cards`：T1-a 会话卡的生产入口。
+ *
+ * 与 `extract-facts` 同构：默认干跑，加 `--apply` 才调模型并写库。区别是它按**会话**
+ * 蒸馏（隐式偏好 + 状态变更），而不是按 turn 抽事实；卡写进事实层（复用 `distillSessions`）。
+ *
+ * 选会话：`--session a,b` 指定；否则取 `sessionsWithTurns(limit)` 的最近会话。
+ * 端点/模型：`--base` > `PRTS_DISTILL_BASE` > 本机 llama；`--model` 默认 `sage-a1.5-q4`。
+ * 不在 `memoryCommand` 的同步 switch 里——它要 await 模型，由 `prts.ts` 按子命令名分流。
+ */
+export async function memoryDistillCards(args: string[]): Promise<number> {
+  const dbPath = resolveDbPath(args)
+  if (dbPath === undefined) {
+    console.error('prts memory: 无法确定记忆库路径——传 --db，或设置 PRTS_MEMORY_DB / PRTS_DATA_ROOT')
+    return 2
+  }
+  const apply = args.includes('--apply')
+  const limit = numArg(args, '--limit') ?? 20
+  const sessionArg = arg(args, '--session')
+  const model = arg(args, '--model') ?? 'sage-a1.5-q4'
+  const baseUrl = arg(args, '--base') ?? process.env.PRTS_DISTILL_BASE ?? 'http://127.0.0.1:18080/v1'
+
+  let store: MemoryStore | undefined
+  try {
+    store = MemoryStore.open(dbPath)
+    const sessionIds = sessionArg === undefined
+      ? store.sessionsWithTurns(limit).map((s) => s.sessionId)
+      : sessionArg.split(',').map((s) => s.trim()).filter((s) => s !== '')
+    if (sessionIds.length === 0) {
+      console.log('没有可蒸馏的会话（库里没有 turn）')
+      return 0
+    }
+    console.log(`会话 ${sessionIds.length} 段，模型 ${model}，端点 ${baseUrl}`)
+    if (!apply) {
+      console.log('干跑：加 --apply 才调模型并写卡。')
+      return 0
+    }
+    const generator = new OpenAIGenerator({ baseUrl, model, timeoutMs: 120_000, maxTokens: 640 })
+    let done = 0
+    const { totals } = await distillSessions(store, {
+      generator,
+      sessionIds,
+      maxTurns: 60,
+      actor: 'system',
+      onProgress: (row) => {
+        done += 1
+        const err = row.error === undefined ? '' : ` error=${row.error}`
+        console.log(
+          `[${done}/${sessionIds.length}] ${row.sessionId} turns=${row.turns}`
+          + ` pref=${row.preferencesAdded} state=${row.statesAdded} dropped=${row.dropped} skipped=${row.skipped}${err}`,
+        )
+      },
+    })
+    console.log(JSON.stringify(totals))
+    return totals.errors > 0 ? 1 : 0
+  } catch (e) {
+    console.error(`prts memory distill-cards 失败: ${e instanceof Error ? e.message : String(e)}`)
     return 1
   } finally {
     store?.close()

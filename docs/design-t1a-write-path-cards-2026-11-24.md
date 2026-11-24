@@ -94,3 +94,11 @@
 - **脚本修两处**：`OpenAIGenerator` 加 `maxTokens=2048`（本地模型无上限时会把批次拖死）；异常路径打印原始错误并容忍临时目录清理失败——此前 `rmSync` 的 EPERM 把真正的「生成超时」盖掉了。
 - **级联边界（诚实记）**：memory 层没有 turn 级删除入口，`/forget-session` 只删 DSH 会话日志、不动 `memory.sqlite`；因此「卡随 turn 级联删除」当前无路径可测。卡本身是 fact，`deleteFact` 的 body/投影/向量级联由 C1 与既有删除回归覆盖；要把它做成产品行为需另立 `forgetSessionTurns`，不属 T1-a 现状。
 - **结论**：T1-a 三道门禁全部通过（qa-60 配对 PASS、479 不变、V1-06 7/7）。默认 `PRTS_FACT_QUOTA` 仍为 0，生产是否启用待博士定。
+
+## 十、生产入口（2026-11-24）
+
+- `prts memory distill-cards [--db] [--session a,b] [--limit N] [--model M] [--base URL] --apply`：T1-a 卡的生产命令，形态与 `extract-facts` / `summarize` 一致——**默认干跑，加 `--apply` 才调模型写库**。
+- 选会话：`--session` 指定；否则取 `sessionsWithTurns(limit)` 的最近会话（默认 20）。
+- 端点/模型：`--base` > `PRTS_DISTILL_BASE` > 本机 llama 18080；`--model` 默认 `sage-a1.5-q4`；生成器固定 `maxTokens=640`。
+- 冒烟（2026-11-24）：隔离基准库干跑列 3 段；单会话 `--apply` 幂等（`skipped=5`，0 新增），确认接线与去重都生效。
+- **仍无后台调度**：何时跑由人决定；会话结束自动蒸馏与夜间批处理是另一个决策（涉及模型成本与后台失败面）。`PRTS_FACT_QUOTA` 默认仍 0。
