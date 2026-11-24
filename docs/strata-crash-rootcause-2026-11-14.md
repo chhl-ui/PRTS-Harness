@@ -122,3 +122,30 @@ prefill 大段读入（GPU 执行）
 - **基准批测默认移出本机 GPU**：`scripts/verify-kb-a02-50.mjs`（`npm run verify:a02`）默认后端改为 `deepseek`（实测 49/50 PASS、0 GPU 负载），`--backend local` 仅保留显式触发。
 - **桌面自启批大小调保守**：`c:\prts-desktop\local-llm.cjs` 将 `llama-server` 默认参数由 `-b 2048 -ub 512` 调保守为 `-b 512 -ub 256`（支持 `PRTS_LLAMA_BATCH` / `PRTS_LLAMA_UBATCH` 覆盖，仍保持不传裸 `-np 1` 以保留 `kv_unified='true'`）。该改动仅缩短单次 CUDA 提交耗时以远离 2s TDR 线，**不能证明解决 `nvlddmkm` 复位失败 `0xc000009a`**。
 - **剩余判别实验（同 §五）**：仍需本机管理员权验证 80% 功耗上限（`nvidia-smi -pl 288`）或 DDU 回退驱动至 WHQL 57x/58x 分支，方能区分 `621.24` 驱动复位缺陷与 RTX 5080 硬件/供电瞬态。
+
+## 九、2026-11-25 01:03–01:38 PCIe 5.0 × ITX Riser 链路定位与 Gen4 压测核验
+
+> 口径同前：并入 `C:\prts-ops`（11-15 / 11-21）已跑过的受控实测与今日硬件遥测对照，区分**已核实（附来源）**与**尚未覆盖边界**，不超越实测边界做外推。
+
+### 补充并入的既有实测（11-15 / 11-21，来源 `C:\prts-ops`）
+
+| # | 事实 | 来源 |
+|---|---|---|
+| 1 | 纯光栅 `FurMark 2.3 GL @4K`（~360W）在 RMA 原卡维修返厂前后 **5/5 次于 6–13 分钟内必发 `nvlddmkm 153`**：RMA 前 2/2（~9 min / ~6 min，可恢复 TDR），RMA 原卡维修返厂后 `621.24` 下 3/3（~7 / ~9 / ~13 min） | `C:\prts-ops\gputest\FURMARK-TDR-REPRO.md` |
+| 2 | 驱动降级至 7 月 Game Ready `610.88`（11-21）未根治：FurMark 4K ~360W 在 ~40 min 双 `153` 后系统硬重启，Strata 262144 在 ~35 min 随机 prefill（30,275）硬重启（耗时拉长 2–3× 仍挂）；同期间 MPO 关（`OverlayTestMode=5`）、HAGS 关（`HwSchMode=1`）仍挂 | `C:\prts-ops\gputest\FURMARK-TDR-REPRO.md`、`C:\prts-ops\repro-116w-step3\` |
+| 3 | 系统 `nvlddmkm` 自 `2026-08-26` 起累计 524 条报错（AMD 核显 `amdkmdag` 0 条），且 **RMA 前（`11-15 01:54:50`）与 RMA 后（`11-24 00:35:25`）** 的 `nvlddmkm Id=14` 打出逐字一致的 8 组 32 位故障字（`32575b7c 0002aa50 00000000 2067c21c 206acf50 206ad66e 206bbb5c 206d4316`）→ `UCodeReset` → `PF FLR`（`0x1`） | 系统日志 `nvlddmkm`（Id=13/14/153） |
+
+### 本轮新发现与 Gen4 + ASPM Off 对照实测（2026-11-25）
+
+| # | 事实 | 来源 |
+|---|---|---|
+| 1 | 物理拓扑确认：Mini-ITX 主板 `Gigabyte X870I AORUS PRO ICE`（BIOS `FA9`，`2026-05-21`）+ `Ryzen 7 9800X3D` + `RTX 5080`（`SUBSYS_209510DE`，VBIOS `98.03.3b.00.01`，`Min Power Limit=300.00 W` / `Default=360.00 W`）**经 ITX PCIe Riser 延长线连接** | 本机 WMI/PnP + 用户确认 |
+| 2 | Gen 5 + ASPM=`0x1` 下开机零 GPU 负载即产生大量 PCIe 重传：`00:32` 测得 **`Replays Since Reset = 338`**，`01:03` 重启后测得 **`215`**（`Host Max=5`，空载在 `Gen 1 ↔ Gen 5` 间切换） | `nvidia-smi -q` |
+| 3 | BIOS 锁定 **`PCIe Gen 4 ×16`**（`Host Max=4`、`DEVPKEY_PciDevice_CurrentLinkSpeed=4`、`Link Width=16x`）后重启，空载 `Replays Since Reset` 立即降为 **`0`**；随后执行 `powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0` 与 `/setactive SCHEME_CURRENT` 关掉交流 ASPM（`0x00000000`），`Current/Device Current` 稳定锁定在 `4` | `nvidia-smi -q` + `powercfg /q`（`01:13–01:15`） |
+| 4 | `Gen4 + ASPM Off` 下按与 `run6` 同口径跑 **20 分钟 `FurMark 2.3 GL @4K`（`--max-time 1200`）全过**：连续运行 **`1212s`（`procExitCode=0`）**，峰值功耗 **`362.71W` / 均值 `357.03W`**，峰值温度 `71.1°C`，`HW Thermal Slowdown = 0 us`、`HW Power Braking = 0 us`，**`Replays Since Reset` 全程 `0 → 0`（`delta=0`）**，期间 `nvlddmkm` / `WHEA` / `20261125` 新 `WATCHDOG` 全为 **`0`**（仅 `01:15:56` WER 例行补报 11-14~11-24 历史队列） | `C:\prts-ops\gputest\furmark-gen4_1-telemetry.log`、`C:\prts-ops\gputest\furmark-gen4_1.out` |
+
+### 结论更新与剩余边界
+
+1. **物理层主因基本实锤**：过去 3 个月跨引擎、跨驱动版本（`610.88` / `621.14` / `621.24`）及 RMA 返厂前后反复复现的 `nvlddmkm 153 / UCodeReset / PF FLR / 0x116`，直接物理诱因为 **RTX 5080 在 PCIe 5.0 下经 ITX Riser 延长线运行时的链路信号完整性失稳**（开机空载即触发数百次重传，满载丢包失联触发 TDR → `PF FLR` 复位失败）。仅改 `BIOS Gen4 + ASPM Off` 即让此前 5/5 必在 6–13 分钟挂死的 360W 4K FurMark 完整稳过 20 分钟且重传归 `0`，同时 **排除** 了 850W 电源 360W 带载不足与卡体在 360W 下的热/供电崩溃。
+2. **长期配置约束**：本机保持 `BIOS PCIe Gen4` + `Windows PCIe ASPM=0`（除非日后显卡直插主板或更换认证短距 Gen 5 Riser）。
+3. **尚未验证边界**：本轮仅验完 360W 光栅路径；**CUDA / `llama.cpp` 大显存 DMA 长上下文负载在 `Gen4 + ASPM Off` 下的复验尚未重新执行**，在未跑过本地模型连续压测前，暂不据此直接宣称 `llama-sage-q4` 长跑已完全结案。
