@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 
 import { ZERO_HASH, appendChained, canonicalJson, chainHash, eventHash, sha256hex, verifyChainRows } from '../chain/index.ts'
+import { isStructuredDeliverablePath, verifyArtifact } from '../artifacts/index.ts'
 import { raise } from './errors.ts'
 import { applyEvent, usageExceeded } from './fold.ts'
 import {
@@ -648,8 +649,12 @@ export class Ledger {
     })
   }
 
-  claimDone(actor: Actor, ref: TaskRef, opts?: { requireReproCapsule?: boolean }): TaskSnapshot {
-    if (!opts?.requireReproCapsule) {
+  claimDone(
+    actor: Actor,
+    ref: TaskRef,
+    opts?: { requireReproCapsule?: boolean; verifyArtifacts?: boolean },
+  ): TaskSnapshot {
+    if (!opts?.requireReproCapsule && !opts?.verifyArtifacts) {
       return this.transition(actor, ref, 'claimDone', ['active'], 'task.done-claimed', {})
     }
     return this.tx(() => {
@@ -658,19 +663,31 @@ export class Ledger {
       this.checkRevision(row, ref)
       this.checkPhase(row, ['active'], 'claimDone')
       const records = this.evidence(ref.id)
-      if (records.length === 0) {
-        raise(
-          'EVIDENCE_MISSING',
-          `claimDone: task ${row.task_id} requires complete repro capsule (no evidence attached; missing: ${REQUIRED_REPRO_FIELDS.join(', ')})`,
-        )
+      if (opts?.requireReproCapsule) {
+        if (records.length === 0) {
+          raise(
+            'EVIDENCE_MISSING',
+            `claimDone: task ${row.task_id} requires complete repro capsule (no evidence attached; missing: ${REQUIRED_REPRO_FIELDS.join(', ')})`,
+          )
+        }
+        const results = records.map((ev) => checkReproCompleteness(ev.repro))
+        if (!results.some((r) => r.ok)) {
+          const firstMissing = results[0]?.missing ?? [...REQUIRED_REPRO_FIELDS]
+          raise(
+            'EVIDENCE_MISSING',
+            `claimDone: task ${row.task_id} requires complete repro capsule (0/${records.length} complete; missing: ${firstMissing.join(', ')})`,
+          )
+        }
       }
-      const results = records.map((ev) => checkReproCompleteness(ev.repro))
-      if (!results.some((r) => r.ok)) {
-        const firstMissing = results[0]?.missing ?? [...REQUIRED_REPRO_FIELDS]
-        raise(
-          'EVIDENCE_MISSING',
-          `claimDone: task ${row.task_id} requires complete repro capsule (0/${records.length} complete; missing: ${firstMissing.join(', ')})`,
-        )
+      if (opts?.verifyArtifacts) {
+        const uniquePaths = [...new Set(records.map((ev) => ev.artifactPath).filter(isStructuredDeliverablePath))]
+        for (const p of uniquePaths) {
+          const check = verifyArtifact(p)
+          if (!check.ok) {
+            const detail = check.problems.map((pr) => `[${pr.code}] ${pr.detail}`).join('; ')
+            raise('ARTIFACT_INVALID', `claimDone: structured deliverable failed validation (${p}): ${detail}`)
+          }
+        }
       }
       this.appendEvent(row.task_id, row.revision + 1, 'task.done-claimed', actor, {})
       return this.snapshot(row.task_id)

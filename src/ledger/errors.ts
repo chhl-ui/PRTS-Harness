@@ -12,6 +12,7 @@ export type LedgerErrorCode =
   | 'TASK_LIMIT'
   | 'READ_ONLY'
   | 'INVALID_INPUT'
+  | 'ARTIFACT_INVALID'
 
 export class LedgerError extends Error {
   readonly code: LedgerErrorCode

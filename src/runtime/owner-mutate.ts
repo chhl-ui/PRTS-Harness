@@ -140,6 +140,7 @@ function classifyCaughtError(err: unknown): { code: MutateErrorCode; message: st
     || rawCode === 'STEP_NOT_STARTED'
     || rawCode === 'TASK_STOPPED'
     || rawCode === 'EVIDENCE_MISSING'
+    || rawCode === 'ARTIFACT_INVALID'
     || rawCode === 'BUDGET_EXCEEDED'
     || /不存在|已删除|已退役|must be|not found|Unknown|未知/i.test(msg)
   ) {

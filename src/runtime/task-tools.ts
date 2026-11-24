@@ -602,7 +602,7 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
     { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
     { task: { type: 'object' } },
     (c) => {
-      const snap = ledger.claimDone(c.model, refOf(taskIdOf(c)))
+      const snap = ledger.claimDone(c.model, refOf(taskIdOf(c)), { verifyArtifacts: true })
       return { message: `已声明完成（${snap.phase}），等待博士裁决`, task: summarize(snap) }
     },
   )
