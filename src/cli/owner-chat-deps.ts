@@ -92,10 +92,29 @@ export interface OwnerChatDepsInput {
   onSessionChange?: (sessionId: string) => void
   /** T1-a 会话结束钩子（本地 REPL 用于自动蒸馏；远端可不传）。 */
   onSessionEnd?: (sessionId: string) => Promise<void> | void
+  /** T1-a `/new` 或归档切走旧会话时的钩子；未传且 `app.distillSessionCards` 存在时自动绑定。 */
+  onSessionRollover?: (endedSessionId: string) => Promise<void> | void
 }
 
 export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
-  const { app, out, term, lines, sessionId, workspace, dataRoot, provider, model, onIdle, onSessionChange, onSessionEnd } = input
+  const {
+    app, out, term, lines, sessionId, workspace, dataRoot, provider, model,
+    onIdle, onSessionChange, onSessionEnd, onSessionRollover,
+  } = input
+  const resolvedRollover = onSessionRollover ?? (
+    app.distillSessionCards === undefined
+      ? undefined
+      : async (endedId: string) => {
+        if (process.env.PRTS_DISTILL_ON_EXIT === '0') return
+        const row = await app.distillSessionCards!(endedId)
+        if (row === undefined || row.error !== undefined) return
+        if (row.preferencesAdded + row.statesAdded > 0) {
+          out(
+            `[prts] 会话卡（${endedId}）：偏好 +${row.preferencesAdded}、状态 +${row.statesAdded}、跳过 ${row.skipped}\n`,
+          )
+        }
+      }
+  )
   const deps: ChatDeps = {
     ctx: app.ctx,
     lines,
@@ -125,6 +144,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     onIdle,
     onSessionChange,
     onSessionEnd,
+    onSessionRollover: resolvedRollover,
     dispatch: { workspace, provider, model },
   }
   // 远端形态才接的通道：本地缺省即「增量走 out、审批走 [y/N]」（见文件头）。

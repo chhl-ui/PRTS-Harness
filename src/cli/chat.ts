@@ -360,6 +360,11 @@ export interface ChatDeps {
    * 回调返回 `true` 表示确实中止了一个正在运行的回合，`false` 表示当前空闲。
    */
   onAbortRegister?: (abortFn: (() => boolean) | undefined) => void
+  /**
+   * T1-a 远端与桌面链路：`/new` 新开会话或 `archive/requested` 模型归档切走旧会话时，
+   * 对已完结的旧会话触发蒸馏钩子（普通 `/switch` 浏览切换不触发）。
+   */
+  onSessionRollover?: (endedSessionId: string) => Promise<void> | void
 }
 
 export interface ChatResult {
@@ -600,9 +605,15 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
                 model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
               },
             })
+            const prevSessionId = sessionId
             applySwitch(archived.agent, newId)
             archiveCursor = 0
             deps.out(`[prts] 已归档上一段，新会话 ${newId}\n`)
+            if (deps.onSessionRollover !== undefined) {
+              void Promise.resolve(deps.onSessionRollover(prevSessionId)).catch((err) => {
+                deps.out(`[prts] 旧会话蒸馏失败：${err instanceof Error ? err.message : String(err)}\n`)
+              })
+            }
           } catch (error) {
             // create 失败要释放刚注册的身份，不留幽灵会话；原会话保持不变。
             try { deps.authority?.releaseSession(newId) } catch { /* 释放失败不掩盖主错误 */ }
@@ -824,8 +835,14 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
           deps.onIdle?.()
           continue
         }
+        const prevSessionId = sessionId
         applySwitch(created.agent, newId)
         deps.out(`[prts] 已新建会话 ${newId}\n`)
+        if (deps.onSessionRollover !== undefined) {
+          void Promise.resolve(deps.onSessionRollover(prevSessionId)).catch((err) => {
+            deps.out(`[prts] 旧会话蒸馏失败：${err instanceof Error ? err.message : String(err)}\n`)
+          })
+        }
         deps.onIdle?.()
         continue
       }

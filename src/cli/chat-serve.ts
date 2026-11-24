@@ -175,7 +175,7 @@ try {
       // 宿主回显接到管道（显式传，不在 builder 里由 term 反推）。
       out: (text) => term.pushHostOutput(text),
       lines,
-      sessionId: serveSessionId,
+      sessionId: currentSessionId,
       workspace,
       dataRoot,
       // Wave 3 分派器与 start.ts 的 createSubtaskTool 同一取法：跟随
@@ -195,6 +195,18 @@ try {
   detachToolFeed()
   offActionCards()
   term.close()
+  if (process.env.PRTS_DISTILL_ON_EXIT !== '0') {
+    try {
+      const row = await app.distillSessionCards(currentSessionId)
+      if (row !== undefined && row.error === undefined && row.preferencesAdded + row.statesAdded > 0) {
+        console.error(
+          `prts chat:serve — 退出前蒸馏会话卡（${currentSessionId}）：偏好 +${row.preferencesAdded}、状态 +${row.statesAdded}、跳过 ${row.skipped}`,
+        )
+      }
+    } catch (error) {
+      console.error(`prts chat:serve — 退出蒸馏跳过：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   await app.dispose()
   serveLogger.dispose()
 }

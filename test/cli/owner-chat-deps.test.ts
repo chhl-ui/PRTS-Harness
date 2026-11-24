@@ -149,3 +149,29 @@ test('builder：onSessionEnd 原样透传（T1-a 自动蒸馏钩子）', () => {
   })
   assert.equal(deps.onSessionEnd, fn)
 })
+
+test('builder：提供 app.distillSessionCards 时自动组装 onSessionRollover（远端与本地同源）', async () => {
+  const distilled: string[] = []
+  const writes: string[] = []
+  const deps = buildOwnerChatDeps({
+    app: {
+      ctx: {} as never,
+      ledger: {} as never,
+      dbPath: 'C:/data/core.sqlite',
+      distillSessionCards: async (sid: string) => {
+        distilled.push(sid)
+        return { sessionId: sid, turns: 4, preferencesAdded: 1, statesAdded: 2, skipped: 0, dropped: 0 }
+      },
+    },
+    out: (text) => writes.push(text),
+    lines: (async function* (): AsyncGenerator<string> { /* 空 */ })(),
+    workspace: 'C:/ws',
+    dataRoot: 'C:/data',
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+  })
+  assert.equal(typeof deps.onSessionRollover, 'function', '应自动接线 onSessionRollover')
+  await deps.onSessionRollover?.('sess-old-1')
+  assert.deepEqual(distilled, ['sess-old-1'])
+  assert.match(writes.join(''), /偏好 \+1.*状态 \+2/)
+})

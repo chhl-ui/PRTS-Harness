@@ -411,3 +411,48 @@ test('SN3 /new create 失败：释放身份、报错、不切换', async () => {
     t.cleanup()
   }
 })
+
+test('SN4 T1-a 远端/桌面链路补齐：/new 与 archive/requested 触发旧会话 onSessionRollover，而 /switch 不误触发', async () => {
+  const t = makeTmp('prts-switch-rollover-')
+  const dataRoot = join(t.dir, 'data')
+  try {
+    const record: Followup[] = []
+    const agents = new Map([
+      ['sess-a', makeAgent('sess-a', record)],
+      ['sess-b', makeAgent('sess-b', record)],
+    ])
+    const rolledOver: string[] = []
+
+    // 1) /switch 只是切换浏览，不触发 rollover；随后 /new 完结 sess-b 并触发 rollover('sess-b')
+    const r1 = await runChat({
+      ctx: fakeCtx({ agents, record }),
+      lines: lines('/switch sess-b', '/new', '/exit'),
+      out: () => {},
+      cwd: t.dir,
+      dataRoot,
+      sessionId: 'sess-a',
+      onSessionRollover: async (endedId) => { rolledOver.push(endedId) },
+    })
+    assert.deepEqual(rolledOver, ['sess-b'], '/switch 不应触发 rollover，/new 必须对旧会话 sess-b 触发 rollover')
+    assert.notEqual(r1.sessionId, 'sess-b')
+
+    // 2) archive/requested 事件触发归档切换时，同样对旧会话触发 rollover
+    const dirArch = join(dataRoot, 'dsh-home', 'sessions', 'sess-arch')
+    mkdirSync(dirArch, { recursive: true })
+    writeFileSync(join(dirArch, 'session.v4.jsonl'), `${JSON.stringify({ type: 'archive/requested', seq: 3 })}\n`, 'utf8')
+    agents.set('sess-arch', makeAgent('sess-arch', record))
+    const rolledArch: string[] = []
+    await runChat({
+      ctx: fakeCtx({ agents, record }),
+      lines: lines('/exit'),
+      out: () => {},
+      cwd: t.dir,
+      dataRoot,
+      sessionId: 'sess-arch',
+      onSessionRollover: async (endedId) => { rolledArch.push(endedId) },
+    })
+    assert.deepEqual(rolledArch, ['sess-arch'], 'archive/requested 归档切换必须对旧会话触发 rollover')
+  } finally {
+    t.cleanup()
+  }
+})
