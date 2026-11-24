@@ -498,13 +498,35 @@ test('CS7 owner-query kb / cost / trial：未配置回 unavailable，已配置�
 
     const qKbSearch = await query({ type: 'query', id: 'q-kb-hit', what: 'kb', args: { query: 'focal length', limit: 5 } })
     assert.equal(qKbSearch.ok, true)
+    let firstChunkId = ''
     if (qKbSearch.ok) {
-      const d = qKbSearch.data as { hits: Array<{ citation: string; page: number | null; sourceTrust: string }> }
+      const d = qKbSearch.data as { hits: Array<{ chunkId: string; citation: string; page: number | null; sourceTrust: string }> }
       assert.ok(d.hits.length >= 1)
+      firstChunkId = d.hits[0]!.chunkId
       assert.match(d.hits[0]!.citation, /^\[kb:kb:\/\/manual\/optics\.md#chunk-\d+\]$/)
       assert.equal(d.hits[0]!.page, 2)
       assert.equal(d.hits[0]!.sourceTrust, 'local')
     }
+
+    const qKbChunk = await query({ type: 'query', id: 'q-kb-chunk', what: 'kb', args: { chunkId: firstChunkId } })
+    assert.equal(qKbChunk.ok, true)
+    if (qKbChunk.ok) {
+      const d = qKbChunk.data as {
+        citation: string
+        chunk: { chunkId: string; page: number | null; text: string; charStart: number; charEnd: number }
+        document: { uri: string; sourceTrust: string }
+      }
+      assert.equal(d.chunk.chunkId, firstChunkId)
+      assert.equal(d.chunk.page, 2)
+      assert.ok(d.chunk.text.includes('Back focal length is 42.5 mm'))
+      assert.ok(d.chunk.charEnd > d.chunk.charStart)
+      assert.equal(d.document.sourceTrust, 'local')
+      assert.match(d.citation, /^\[kb:kb:\/\/manual\/optics\.md#chunk-\d+\]$/)
+    }
+
+    const qKbMissingChunk = await query({ type: 'query', id: 'q-kb-chunk-miss', what: 'kb', args: { chunkId: 'missing#c0' } })
+    assert.equal(qKbMissingChunk.ok, false)
+    if (!qKbMissingChunk.ok) assert.equal(qKbMissingChunk.error.code, 'bad-request')
 
     const qCost = await query({ type: 'query', id: 'q-cost', what: 'cost' })
     assert.equal(qCost.ok, true)

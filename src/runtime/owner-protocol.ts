@@ -97,6 +97,8 @@ export interface QueryArgs {
   all?: boolean
   /** `what='kb'`：检索返回条数上限（1..20）。 */
   limit?: number
+  /** `what='kb'`：按 chunkId 精确读回原文全块。 */
+  chunkId?: string
 }
 
 export type OwnerMutateOp =
@@ -424,6 +426,9 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
       if (typeof rawArgs?.all === 'boolean') args.all = rawArgs.all
       if (typeof rawArgs?.limit === 'number' && Number.isFinite(rawArgs.limit)) {
         args.limit = Math.floor(rawArgs.limit)
+      }
+      if (typeof rawArgs?.chunkId === 'string' && rawArgs.chunkId.trim() !== '') {
+        args.chunkId = rawArgs.chunkId.trim()
       }
       // `what` 只校验「是非空字符串」，合法性交给服务端处理器回 `bad-request`——
       // 解码层返回 null 会让调用方回无 id 的 `error`，客户端据此判成

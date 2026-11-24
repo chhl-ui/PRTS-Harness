@@ -74,8 +74,8 @@ export interface OwnerQueryDeps {
   persona?: Pick<PersonaStore, 'activePreset' | 'listPresets'>
   /** 数据根路径（读 `model-profile.json` 与 `trial` 只读核销报表用；缺省时回落默认预设）。 */
   dataRoot?: string
-  /** 外部静态文献库（T2-a / A02）：只读列表与检索。 */
-  kb?: Pick<KbStore, 'listDocuments' | 'search'>
+  /** 外部静态文献库（T2-a / A02）：只读列表、检索与单块原文读取。 */
+  kb?: Pick<KbStore, 'listDocuments' | 'search' | 'getChunk'>
   /** V1-16 费用留痕库与冻结额度配置。 */
   cost?: CostStore
   costCap?: CostCapConfig
@@ -196,6 +196,19 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
       case 'kb': {
         if (deps.kb === undefined) {
           return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '知识库未配置'))
+        }
+        const chunkId = typeof req.args?.chunkId === 'string' ? req.args.chunkId.trim() : ''
+        if (chunkId !== '') {
+          const ref = deps.kb.getChunk(chunkId)
+          if (ref === null) {
+            return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', '分块不存在或已过期'))
+          }
+          const citation = `[kb:${ref.document.uri}#chunk-${ref.chunk.chunkIndex}]`
+          return Promise.resolve(queryResultPush(id, req.what, {
+            chunk: ref.chunk,
+            document: ref.document,
+            citation,
+          }))
         }
         const docs = deps.kb.listDocuments()
         const totalChunks = docs.reduce((sum, d) => sum + d.chunkCount, 0)
