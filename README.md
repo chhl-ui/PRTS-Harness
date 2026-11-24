@@ -130,13 +130,14 @@ src\
   persona\      人格预设      emotion\  情感状态      skills\  进化：候选 / 评估 / 采用 / 回退
   proactive\    前瞻回忆      reminders\ 任务提醒        cost\    费用计量
   spill\        工具输出卸载：超阈值落文件与多尺度视觉卸载，read 可回读
+  artifacts\    交付物确定性结构校验器（.xlsx 公式/错误码、.docx 标题层级/表格列宽/媒体完整性）
   archive\      加密增量备份与冷热分层（`prts backup`）
   devices\      物理设备 Digital Twin 核对与安全联锁（面板协议已接，真实驱动源冻结）
   kb\           外部静态知识库：页段级引用 + 只读工具 + 外部污点（T2-a）
   runtime\      start.ts（boot + 接线）、assembly.ts（注入链）、task-tools、subtask、
                 background-actors、clean-room-verifier、terminal-server、owner-protocol、
                 owner-query、owner-mutate、各 *-tools、tool-loop-guard
-  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup）
+  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
 test\           275 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
