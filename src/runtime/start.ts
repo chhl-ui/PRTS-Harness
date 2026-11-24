@@ -92,8 +92,8 @@ import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { openCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
-import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
-import type { TextGenerator } from '../memory/index.ts'
+import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, distillSessionOnEnd, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
+import type { SessionDistillRow, TextGenerator } from '../memory/index.ts'
 import { MetaAssetGraph, SkillStore } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
@@ -219,6 +219,8 @@ function unrunnablePlugins(configPath: string): string[] {
 export async function startRuntime(o: StartRuntimeOptions): Promise<{
   /** 记忆库句柄（打不开时为 undefined）。 */
   memory?: MemoryStore
+  /** T1-a 会话结束自动蒸馏（`PRTS_DISTILL_ON_EXIT=0` 或记忆库不可用时返回 undefined）。 */
+  distillSessionCards(sessionId: string): Promise<SessionDistillRow | undefined>
   /** 外部文献库句柄（T2-a；打不开时为 undefined，模型侧 KB 工具随之缺席）。 */
   kb?: KbStore
   /** 人格、技能、情绪库共享单句柄（打不开或链断时为 undefined）。 */
@@ -1726,6 +1728,25 @@ async function wireBootedRuntime(params: {
       console.error('[prts] systemPrompt service 不可用——人格 section 未注册，/persona 切换不会影响系统提示')
     }
   }
+  /**
+   * 会话结束自动蒸馏（T1-a）：`prts chat` 退出时把本会话提成卡。
+   *
+   * 默认开（`PRTS_DISTILL_ON_EXIT=0` 关）。生成器复用巩固后端配置
+   * （`PRTS_CONSOLIDATE_*` → 本机 llama）；后端不可达时调用方只打印一行警告，
+   * 不阻断退出。返回 undefined = 未开/无记忆库；返回 error 行 = turn 太少或模型失败。
+   */
+  async function distillSessionCards(sessionId: string): Promise<SessionDistillRow | undefined> {
+    if (process.env.PRTS_DISTILL_ON_EXIT === '0' || memory === undefined) return undefined
+    const target = resolveConsolidateOpenAiTarget(process.env)
+    const generator = new OpenAIGenerator({
+      baseUrl: target.baseUrl,
+      model: target.model ?? 'sage-a1.5-q4',
+      timeoutMs: Number(process.env.PRTS_DISTILL_TIMEOUT_MS ?? '30000'),
+      maxTokens: 640,
+    })
+    return distillSessionOnEnd(memory, sessionId, { generator })
+  }
+
   return {
     ctx,
     ledger,
@@ -1734,6 +1755,8 @@ async function wireBootedRuntime(params: {
     egressFirewall,
     /** 记忆库句柄（打不开时为 undefined；chat 的所有者记忆命令据此报不可用）。 */
     memory,
+    /** T1-a 会话结束自动蒸馏入口（默认开；`PRTS_DISTILL_ON_EXIT=0` 关闭）。 */
+    distillSessionCards,
     /** 人格、技能、情绪库共享单句柄（P0.5-c：owner 命令复用，不再自开短连接）。 */
     persona,
     skills,

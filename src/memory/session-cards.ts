@@ -242,6 +242,41 @@ export function applySessionCards(
 }
 
 /**
+ * 会话结束时蒸馏一段（`prts chat` 退出路径用）。
+ *
+ * 与 `distillSessions` 的区别：只处理一个会话、返回该行的统计（或 undefined 表示
+ * 被开关关掉），并把「turn 太少」也当成结构化结果而不是异常——退出路径上不值得
+ * 为一段 0 轮会话报错。
+ */
+export async function distillSessionOnEnd(
+  store: MemoryStore,
+  sessionId: string,
+  opts: {
+    generator: TextGenerator
+    enabled?: boolean
+    maxTurns?: number
+    minConfidence?: number
+  },
+): Promise<SessionDistillRow | undefined> {
+  if (opts.enabled === false) return undefined
+  const maxTurns = Math.max(2, opts.maxTurns ?? 60)
+  const turns = store.turnsForSession(sessionId, { limit: maxTurns })
+  if (turns.length < 2) {
+    return {
+      sessionId, turns: turns.length, preferencesAdded: 0, statesAdded: 0, dropped: 0, skipped: 0,
+      error: 'too-few-turns',
+    }
+  }
+  const { rows } = await distillSessions(store, {
+    generator: opts.generator,
+    sessionIds: [sessionId],
+    maxTurns,
+    ...(opts.minConfidence === undefined ? {} : { minConfidence: opts.minConfidence }),
+  })
+  return rows[0]
+}
+
+/**
  * 按会话蒸馏：取 turn → 生成 → 严格解析 → 写卡。单会话失败只记 error。
  *
  * `store.turnsForSession` 默认 40 条；长会话只取前 40 条会漏掉后段结论，

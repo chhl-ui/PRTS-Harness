@@ -106,6 +106,21 @@ try {
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
     // 回合结束先换行再打提示符，保证提示符另起一行（流式文本本身不带尾换行）。
     onIdle: () => process.stdout.write('\nprts> '),
+    // T1-a：会话结束自动蒸馏（默认开；PRTS_DISTILL_ON_EXIT=0 关）。
+    // 生成器/端点由运行时统一解析（复用巩固后端配置），这里只管展示结果。
+    onSessionEnd: async (sessionId) => {
+      if (process.env.PRTS_DISTILL_ON_EXIT === '0') return
+      process.stdout.write('\n[prts] 会话结束，蒸馏会话卡…\n')
+      const row = await app.distillSessionCards(sessionId)
+      if (row === undefined) return
+      if (row.error !== undefined) {
+        process.stdout.write(`[prts] 会话卡：跳过（${row.error}）\n`)
+        return
+      }
+      process.stdout.write(
+        `[prts] 会话卡：偏好 +${row.preferencesAdded}、状态 +${row.statesAdded}、跳过 ${row.skipped}\n`,
+      )
+    },
   }))
   process.stdout.write(`\n[prts] 共 ${result.turns} 轮\n`)
 } finally {

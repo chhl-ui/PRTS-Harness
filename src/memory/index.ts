@@ -24,7 +24,7 @@ export {
   type ExtractedFact, type FactPromptTurn,
 } from './consolidate-facts.ts'
 export {
-  buildSessionCardsPrompt, parseSessionCards, applySessionCards, distillSessions,
+  buildSessionCardsPrompt, parseSessionCards, applySessionCards, distillSessions, distillSessionOnEnd,
   type ParsedSessionCards, type SessionPreference, type SessionState,
   type ApplyCardsResult, type SessionDistillRow, type SessionDistillTotals,
 } from './session-cards.ts'

@@ -102,3 +102,11 @@
 - 端点/模型：`--base` > `PRTS_DISTILL_BASE` > 本机 llama 18080；`--model` 默认 `sage-a1.5-q4`；生成器固定 `maxTokens=640`。
 - 冒烟（2026-11-24）：隔离基准库干跑列 3 段；单会话 `--apply` 幂等（`skipped=5`，0 新增），确认接线与去重都生效。
 - **仍无后台调度**：何时跑由人决定；会话结束自动蒸馏与夜间批处理是另一个决策（涉及模型成本与后台失败面）。`PRTS_FACT_QUOTA` 默认仍 0。
+
+## 十一、会话结束自动蒸馏（2026-11-24）
+
+- **接线**：`runChat` 新增 `onSessionEnd(sessionId)`（正常退出路径，`/switch` 后取最终 id）；`chat-main` 挂 `app.distillSessionCards`，内部用 `distillSessionOnEnd` + 巩固后端同源的生成器。
+- **开关与超时**：默认开，`PRTS_DISTILL_ON_EXIT=0` 关；生成器端点复用 `PRTS_CONSOLIDATE_*` → 本机 llama；超时默认 **30s**（`PRTS_DISTILL_TIMEOUT_MS`），失败只打一行警告、不阻断退出。
+- **输出**：`[prts] 会话卡：偏好 +N、状态 +M、跳过 K`；turn < 2 时输出 `跳过（too-few-turns）`，不调模型。
+- **边界**：远端 `chat-serve` 的会话结束未接（远端断开 ≠ 会话结束）；无夜间调度；退出路径只跑一次、不重试。
+- **冒烟**（2026-11-24，临时数据根，1 轮对话后 `/exit`）：打印 `偏好 +0、状态 +0、跳过 0`，退出未被阻断。写卡行为由 E1–E3 用假生成器钉住。

@@ -134,3 +134,18 @@ test('builder：本地形态不接远端通道，out 与 onIdle 直接透传', a
   assert.deepEqual(writes, ['回显'])
   assert.deepEqual(idle, ['idle'])
 })
+
+test('builder：onSessionEnd 原样透传（T1-a 自动蒸馏钩子）', () => {
+  const fn = async (): Promise<void> => {}
+  const deps = buildOwnerChatDeps({
+    app: { ctx: {} as never, ledger: {} as never, dbPath: 'C:/data/core.sqlite' },
+    out: () => {},
+    lines: (async function* (): AsyncGenerator<string> { /* 空 */ })(),
+    workspace: 'C:/ws',
+    dataRoot: 'C:/data',
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    onSessionEnd: fn,
+  })
+  assert.equal(deps.onSessionEnd, fn)
+})

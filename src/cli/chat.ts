@@ -272,6 +272,11 @@ export interface ChatDeps {
   dataRoot: string
   /** 每轮结束后的回调，CLI 用来打提示符。 */
   onIdle?: () => void
+  /**
+   * 会话结束回调（正常退出路径，`/switch` 后的最终 sessionId）。
+   * T1-a 挂自动蒸馏；失败只打一行警告，不改变退出流程。
+   */
+  onSessionEnd?: (sessionId: string) => Promise<void> | void
   /** 任务账本；未提供时 /task 系列命令不可用（明确报错，不静默忽略）。 */
   ledger?: Ledger
   /** 记忆库句柄；未提供时 /memory /forget /correct 报不可用。 */
@@ -360,6 +365,8 @@ export interface ChatDeps {
 export interface ChatResult {
   turns: number
   replies: string[]
+  /** 最终会话 id（`/switch` 可能换过）；会话结束钩子与调用方用它定位会话。 */
+  sessionId: string
 }
 
 /**
@@ -410,7 +417,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     }
   } catch (error) {
     deps.out(`[prts] 会话身份注册失败：${error instanceof Error ? error.message : String(error)}\n`)
-    return { turns: 0, replies: [] }
+    return { turns: 0, replies: [], sessionId }
   }
 
   const replies: string[] = []
@@ -939,5 +946,13 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     off?.()
     offApproval?.()
   }
-  return { turns: replies.length, replies }
+  if (deps.onSessionEnd !== undefined) {
+    try {
+      await deps.onSessionEnd(sessionId)
+    } catch (error) {
+      // 退出路径上的增强步骤：失败只让博士看见一行，不改变「已退出」这个事实。
+      deps.out(`[prts] 会话结束蒸馏失败：${error instanceof Error ? error.message : String(error)}\n`)
+    }
+  }
+  return { turns: replies.length, replies, sessionId }
 }

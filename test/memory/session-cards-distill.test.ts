@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MemoryStore, distillSessions, parseSessionCards } from '../../src/memory/index.ts'
+import { MemoryStore, distillSessionOnEnd, distillSessions, parseSessionCards } from '../../src/memory/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 import type { TextGenerator } from '../../src/memory/index.ts'
 
@@ -181,6 +181,59 @@ test('D4 状态卡同槽更新：新值取代旧值，旧值默认不可检索',
     const retired = m.search({ text: '居住城市', includeRetired: true }).filter((h) => h.kind === 'fact')
     assert.equal(retired.length, 2)
     assert.ok(retired.some((h) => h.text.includes('杭州')))
+  } finally {
+    m.close()
+    t.cleanup()
+  }
+})
+
+test('E1 distillSessionOnEnd：两轮以上写卡并返回统计', async () => {
+  const t = makeTmp('prts-t1a-e1-')
+  const m = MemoryStore.open(t.db('memory.sqlite'))
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      m.recordTurn({
+        actor: 'system', sessionId: 'sE1', turnIndex: i, speaker: 'user',
+        text: i === 0 ? '我喝咖啡不加糖' : '嗯', occurredAtMs: 1_700_000_000_000 + i,
+      })
+    }
+    const gen = fakeGenerator([JSON.stringify({
+      preferences: [{ statement: '咖啡不加糖', when: null, confidence: 0.9 }],
+      states: [{ subject: '博士', predicate: '居住城市', value: '杭州', slot: 'home-city', validFrom: null, confidence: 0.9 }],
+    })])
+    const row = await distillSessionOnEnd(m, 'sE1', { generator: gen })
+    assert.equal(row?.error, undefined)
+    assert.equal(row?.preferencesAdded, 1)
+    assert.equal(row?.statesAdded, 1)
+  } finally {
+    m.close()
+    t.cleanup()
+  }
+})
+
+test('E2 distillSessionOnEnd：enabled=false 不调模型', async () => {
+  const t = makeTmp('prts-t1a-e2-')
+  const m = MemoryStore.open(t.db('memory.sqlite'))
+  try {
+    const gen = fakeGenerator(['{}'])
+    const row = await distillSessionOnEnd(m, 'sE2', { generator: gen, enabled: false })
+    assert.equal(row, undefined)
+    assert.equal((gen as { calls: number }).calls, 0)
+  } finally {
+    m.close()
+    t.cleanup()
+  }
+})
+
+test('E3 distillSessionOnEnd：turn 太少返回 too-few-turns，不调模型', async () => {
+  const t = makeTmp('prts-t1a-e3-')
+  const m = MemoryStore.open(t.db('memory.sqlite'))
+  try {
+    m.recordTurn({ actor: 'system', sessionId: 'sE3', turnIndex: 0, speaker: 'user', text: '只一句', occurredAtMs: 1_700_000_000_000 })
+    const gen = fakeGenerator(['{}'])
+    const row = await distillSessionOnEnd(m, 'sE3', { generator: gen })
+    assert.equal(row?.error, 'too-few-turns')
+    assert.equal((gen as { calls: number }).calls, 0)
   } finally {
     m.close()
     t.cleanup()

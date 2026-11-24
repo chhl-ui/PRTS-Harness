@@ -30,7 +30,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ChatDeps, ApprovalAsk } from './chat.ts'
 import type { Ledger } from '../ledger/index.ts'
-import type { MemoryStore } from '../memory/index.ts'
+import type { MemoryStore, SessionDistillRow } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { SkillStore } from '../skills/index.ts'
 import type { EmotionStore } from '../emotion/index.ts'
@@ -59,6 +59,8 @@ export interface OwnerChatApp {
   /** V1-16：`/cost` 的观察位与额度闸门（运行时打不开费用库时为 undefined）。 */
   cost?: CostStore
   costCap?: CostCapConfig
+  /** T1-a：会话结束自动蒸馏入口（未提供/关闭时返回 undefined）。 */
+  distillSessionCards?: (sessionId: string) => Promise<SessionDistillRow | undefined>
   /** 模型后端探活（回合停滞时用）；未提供则不探，只给通用提示。 */
   probeModelBackend?: () => Promise<ModelBackendStatus>
 }
@@ -88,10 +90,12 @@ export interface OwnerChatDepsInput {
   /** 每轮结束后的提示符回调（本地 REPL 用）。 */
   onIdle?: () => void
   onSessionChange?: (sessionId: string) => void
+  /** T1-a 会话结束钩子（本地 REPL 用于自动蒸馏；远端可不传）。 */
+  onSessionEnd?: (sessionId: string) => Promise<void> | void
 }
 
 export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
-  const { app, out, term, lines, sessionId, workspace, dataRoot, provider, model, onIdle, onSessionChange } = input
+  const { app, out, term, lines, sessionId, workspace, dataRoot, provider, model, onIdle, onSessionChange, onSessionEnd } = input
   const deps: ChatDeps = {
     ctx: app.ctx,
     lines,
@@ -120,6 +124,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
     onSessionChange,
+    onSessionEnd,
     dispatch: { workspace, provider, model },
   }
   // 远端形态才接的通道：本地缺省即「增量走 out、审批走 [y/N]」（见文件头）。
