@@ -11,6 +11,7 @@ import { initCoreDb } from '../core/init.ts'
 import { emotionCommand } from './emotion.ts'
 import { kbCommand } from './kb.ts'
 import { artifactCommand } from './artifact.ts'
+import { trialCommand } from './trial.ts'
 import { startupCheck } from '../core/startup-check.ts'
 import { AuditLog } from '../audit/index.ts'
 import { memoryCommand, memoryDistillCards, memoryEmbedVectors, memoryExtractFacts, memorySummarize } from './memory.ts'
@@ -241,8 +242,9 @@ try {
   else if (args[0] === 'emotion') code = emotionCommand(args.slice(1))
   else if (args[0] === 'kb') code = kbCommand(args.slice(1))
   else if (args[0] === 'artifact') code = artifactCommand(args.slice(1))
+  else if (args[0] === 'trial') code = trialCommand(args.slice(1))
   else {
-    console.error('usage: prts upgrade ... | prts memory <stats|consolidate|retire|restore> ... | prts archive <export|import> ... | prts backup <create|restore|drill> ... | prts emotion <get|set> ...')
+    console.error('usage: prts upgrade ... | prts memory <stats|consolidate|retire|restore> ... | prts archive <export|import> ... | prts backup <create|restore|drill> ... | prts emotion <get|set> ... | prts trial report ...')
     code = 2
   }
   process.exit(code)
