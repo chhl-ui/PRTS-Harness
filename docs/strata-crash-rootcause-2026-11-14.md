@@ -96,3 +96,29 @@ prefill 大段读入（GPU 执行）
 - `logits became non-finite` 与 TDR 是否同源（r2 自愈后仍崩，不能划等号）。
 - GPU 温度/功耗/PCIe 错误在崩前的曲线（未采集）。
 - 0x119（8 月）与本次 0x116 是否同一硬件问题（时间跨度大，证据不足）。
+
+## 八、2026-11-24 23:48 第七次 0x116 补录（llama.cpp b12626，ToDesk 已卸载，4K 短 prompt）
+
+> 口径同前：区分**已核实（附来源）**、**新增证伪**、**当前缓解与边界**，不作「已修好」结论。
+
+### 已核实（附来源）
+
+| # | 事实 | 来源 |
+|---|---|---|
+| 1 | 触发逐位同签名的第 7 次 `0x116`：`BugcheckCode=278`（`0x116`）、`Param1=0xffffb20fe184e010`、`Param2=0xfffff803c76c2de0`（与 11-14 `nvlddmkm+0x1992de0` 同页偏移 `0xde0`）、`Param3=0xffffffffc000009a`（`STATUS_INSUFFICIENT_RESOURCES`）、`Param4=0x4` | 系统日志 `Kernel-Power Id=41`（`EventRecordID=37692`，`2026-11-24 23:49:27` / `2026-11-24T15:49:27.5497171Z`）XML；本次 `C:\Windows\Minidump` 未落新 `.dmp`（crashdump 未刷出），由 Event 41 XML 与 WER 完整记录 |
+| 2 | 崩前 40 秒内发生 `LiveKernelEvent 117`（`VIDEO_TDR_TIMEOUT_DETECTED`）并写入 WATCHDOG dump | 应用程序日志 WER `EventID=1001`（报告 ID `7abb0108-d835-49e3-8c95-19195ae7f6b7`）：`C:\WINDOWS\LiveKernelReports\WATCHDOG\WATCHDOG-20261124-2348.dmp`（同日早些时候另有 `WATCHDOG-20261124-0035.dmp`） |
+| 3 | 引擎卡点在连续 ~4K token prefill + cache 驱逐：`task 11492`（4,158 tokens）`prompt eval = 2148.94 ms`、`task 11546`（4,036 tokens）`prompt eval = 2026.75 ms`，紧随其后 `14.44.515.721` 在 `task 11629` 驱逐 `343.822 MiB` prompt cache 时卡死 | `C:\local-llm\logs\prts-llama-auto.log`（`llama-server b12626`，`Sage-A1.5-Q4`，当时参数 `-b 2048 -ub 512`，运行 `npm run verify:a02 -- --backend local` 批测） |
+| 4 | 环境变量与内核参数状态：NVIDIA 驱动仍为 `621.24`（`32.0.16.2124`，RTX 5080 16 GB，360W 上限），`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` 下 `TdrDelay`/`TdrDdiDelay` 未设（默认 2s / 5s），`HwSchMode=1`，`C:\pagefile.sys=32768 MB`；ToDesk 已于 11-14 卸载、不在场 | 2026-11-25 00:1x 注册表 / `nvidia-smi` / 事件日志核查 |
+| 5 | 次日 `00:00:14` 的另一次 `Kernel-Power 41`（`EventRecordID=37981`）`BugcheckCode=0`，属独立异常断电，不计入 `0x116` | 系统日志 `Kernel-Power Id=41` XML（`2026-11-24T16:00:14.4753158Z`） |
+
+### 新增证伪的单一归因
+
+1. **非 Strata 引擎专属缺陷**：推理引擎已由 `Strata` 全面替换为 `llama.cpp b12626`（`Sage-A1.5-Q4`），仍复现逐位一致的 `LiveKernelEvent 117 → nvlddmkm+...de0 复位失败 (0xc000009a) → 0x116`。
+2. **非 96k–217k 超长上下文专属**：本次全过程仅 ~4.1K 短 prompt 连续批跑，同样踩中 2s WDDM TDR 边缘并复位失败。
+3. **非 H4 ToDesk 虚拟显示适配器导致**：ToDesk 5.2.3.0 及虚拟显示适配器已于 2026-11-14 20:12 全量卸载，环境清零后仍复现。
+
+### 当前缓解措施与边界（未证根治）
+
+- **基准批测默认移出本机 GPU**：`scripts/verify-kb-a02-50.mjs`（`npm run verify:a02`）默认后端改为 `deepseek`（实测 49/50 PASS、0 GPU 负载），`--backend local` 仅保留显式触发。
+- **桌面自启批大小调保守**：`c:\prts-desktop\local-llm.cjs` 将 `llama-server` 默认参数由 `-b 2048 -ub 512` 调保守为 `-b 512 -ub 256`（支持 `PRTS_LLAMA_BATCH` / `PRTS_LLAMA_UBATCH` 覆盖，仍保持不传裸 `-np 1` 以保留 `kv_unified='true'`）。该改动仅缩短单次 CUDA 提交耗时以远离 2s TDR 线，**不能证明解决 `nvlddmkm` 复位失败 `0xc000009a`**。
+- **剩余判别实验（同 §五）**：仍需本机管理员权验证 80% 功耗上限（`nvidia-smi -pl 288`）或 DDU 回退驱动至 WHQL 57x/58x 分支，方能区分 `621.24` 驱动复位缺陷与 RTX 5080 硬件/供电瞬态。
