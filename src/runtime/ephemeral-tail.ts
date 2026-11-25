@@ -17,6 +17,8 @@ export const DEFAULT_EPHEMERAL_CHAINS = [
   'emotion',
   'proactive',
   'task-reminder',
+  'task-workbench',
+  'loop-hint',
   'intent',
   'skill',
 ] as const

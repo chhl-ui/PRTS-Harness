@@ -111,12 +111,14 @@ const PREFIX_TO_CHAIN: readonly (readonly [string, string])[] = [
   ['mood-', 'emotion'],
   ['recall-', 'session-recall'],
   ['task-reminder-', 'task-reminder'],
+  ['task-wb-', 'task-workbench'],
+  ['loop-hint-', 'loop-hint'],
   ['proactive-', 'proactive'],
 ]
 
 /** 裁剪顺序：低 → 高。memory 是记忆主通道，最后才动。Tier 1 冻结快照不在 Tier 3 裁剪名单内。 */
 const DEFAULT_DROP_ORDER: readonly string[] = [
-  'proactive', 'task-reminder', 'intent', 'emotion', 'session-recall', 'skill', 'memory',
+  'proactive', 'task-reminder', 'intent', 'emotion', 'session-recall', 'skill', 'task-workbench', 'loop-hint', 'memory',
 ]
 
 export interface Assembly {

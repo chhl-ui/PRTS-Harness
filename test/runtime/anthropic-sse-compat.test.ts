@@ -4,6 +4,7 @@ import {
   installAnthropicSseCompat,
   isAnthropicMessagesUrl,
   isLocalLoopbackBaseUrl,
+  normalizeAnthropicRequestBody,
   normalizeAnthropicSseLine,
   normalizeAnthropicSseStream,
 } from '../../src/runtime/anthropic-sse-compat.ts'
@@ -139,4 +140,72 @@ test('ASC3 installAnthropicSseCompat 仅拦截本地回环 SSE 并支持重叠�
   // Dispose second -> original restored
   dispose2()
   assert.equal(fakeTarget.fetch, origFetch)
+})
+
+test('ASC4 normalizeAnthropicRequestBody 按 effort 补齐 thinking.budget_tokens 并安全 clamp', () => {
+  const makeReq = (effort: string, maxTokens = 16384) => JSON.stringify({
+    model: 'sage-a1.5-q4',
+    max_tokens: maxTokens,
+    thinking: { type: 'enabled' },
+    output_config: { effort },
+    messages: [],
+  })
+
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(makeReq('low'), {})).thinking.budget_tokens, 384)
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(makeReq('high'), {})).thinking.budget_tokens, 1024)
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(makeReq('max'), {})).thinking.budget_tokens, 3072)
+
+  // max_tokens 较小时 clamp 保留至少 256 给回答/工具调用
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(makeReq('max', 1024), {})).thinking.budget_tokens, 768)
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(makeReq('high', 256), {})).thinking.budget_tokens, 128)
+
+  // 环境变量覆盖与关闭
+  assert.equal(
+    JSON.parse(normalizeAnthropicRequestBody(makeReq('high'), { PRTS_LOCAL_THINKING_BUDGET: '900' })).thinking.budget_tokens,
+    900,
+  )
+  assert.equal(
+    JSON.parse(normalizeAnthropicRequestBody(makeReq('high'), { PRTS_LOCAL_THINKING_BUDGET: 'off' })).thinking.budget_tokens,
+    undefined,
+  )
+
+  // 已有 budget_tokens 或非 JSON 原样保留
+  const preset = JSON.stringify({ thinking: { type: 'enabled', budget_tokens: 777 }, output_config: { effort: 'low' } })
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(preset, {})).thinking.budget_tokens, 777)
+  assert.equal(normalizeAnthropicRequestBody('{not-json', {}), '{not-json')
+})
+
+test('ASC5 installAnthropicSseCompat 仅改写本地回环 /v1/messages 请求体', async () => {
+  const seenBodies: Array<{ url: string; body: string }> = []
+  const origFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    seenBodies.push({ url, body: String(init?.body ?? '') })
+    return new Response('data: {"type":"message_stop"}\n\n', {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  }
+  const fakeTarget: { fetch: typeof fetch } = { fetch: origFetch }
+  const dispose = installAnthropicSseCompat('http://127.0.0.1:18080', { fetchTarget: fakeTarget })
+  try {
+    const payload = JSON.stringify({
+      model: 'sage-a1.5-q4',
+      max_tokens: 4096,
+      thinking: { type: 'enabled' },
+      output_config: { effort: 'high' },
+    })
+    await fakeTarget.fetch('http://127.0.0.1:18080/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': String(payload.length) },
+      body: payload,
+    })
+    await fakeTarget.fetch('https://api.deepseek.com/anthropic/v1/messages', {
+      method: 'POST',
+      body: payload,
+    })
+    assert.equal(JSON.parse(seenBodies[0]!.body).thinking.budget_tokens, 1024)
+    assert.equal(seenBodies[1]!.body, payload)
+  } finally {
+    dispose()
+  }
 })

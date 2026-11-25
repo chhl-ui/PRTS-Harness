@@ -22,6 +22,14 @@ import { createHash } from 'node:crypto'
 export interface LoopGuardDeps {
   /** 连续多少次完全相同才算可疑，默认 5。低于 2 没有意义（2 次相同是常态）。 */
   threshold?: number
+  /** 触发软干预提示的连续同参阈值，默认 3。 */
+  softRepeatThreshold?: number
+  /** 触发软干预提示的连续报错阈值，默认 3。 */
+  consecutiveErrorThreshold?: number
+  /** 触发软干预提示的同一只读/检索工具连续调用阈值，默认 8。 */
+  sameToolFloodThreshold?: number
+  /** 受 `sameToolFloodThreshold` 约束的只读/检索工具名列表。 */
+  floodTools?: readonly string[]
   /** 判定成立时的回调。想接审计用 `attachToolLoopAudit`，不必直接传这个。 */
   onSuspect?: (e: SuspectEvent) => void
 }
@@ -31,6 +39,15 @@ export interface LoopObservation {
   toolName: string
   /** 工具的已解析参数（`ToolExecution.arguments`）。 */
   args: unknown
+  /** 本次工具调用是否返回错误。 */
+  isError?: boolean
+}
+
+export interface LoopHintEvent {
+  kind: 'identical-repeat' | 'consecutive-errors' | 'same-tool-flood'
+  sessionId: string
+  tool: string
+  count: number
 }
 
 /**
@@ -78,16 +95,35 @@ export function fingerprintArgs(args: unknown): string {
   return createHash('sha256').update(JSON.stringify(canon(args)) ?? 'null').digest('hex').slice(0, 16)
 }
 
+const DEFAULT_FLOOD_TOOLS: readonly string[] = ['prts_kb_search', 'grep', 'glob', 'read']
+
 export class ToolLoopGuard {
   private readonly threshold: number
+  private readonly softRepeatThreshold: number
+  private readonly consecutiveErrorThreshold: number
+  private readonly sameToolFloodThreshold: number
+  private readonly floodTools: ReadonlySet<string>
   /** sessionId → 上一个指纹与已连续次数。只留最近一次，历史不需要。 */
   private readonly state = new Map<string, { fingerprint: string; count: number }>()
+  /** sessionId → 连续 isError 次数。 */
+  private readonly errorStreak = new Map<string, number>()
+  /** sessionId → 同一 flood 工具连续调用次数。 */
+  private readonly toolRun = new Map<string, { tool: string; count: number }>()
+  /** sessionId → 待消费的软干预提示。 */
+  private readonly pendingHints = new Map<string, LoopHintEvent>()
   /** 疑似循环的订阅者。判定与消费分离：guard 不知道审计、日志或停止权存在。 */
   private readonly listeners = new Set<(e: SuspectEvent) => void>()
 
   constructor(deps: LoopGuardDeps = {}) {
     const t = deps.threshold ?? 5
     this.threshold = Number.isFinite(t) && t >= 2 ? Math.floor(t) : 5
+    const sr = deps.softRepeatThreshold ?? 3
+    this.softRepeatThreshold = Number.isFinite(sr) && sr >= 2 ? Math.floor(sr) : 3
+    const ce = deps.consecutiveErrorThreshold ?? 3
+    this.consecutiveErrorThreshold = Number.isFinite(ce) && ce >= 2 ? Math.floor(ce) : 3
+    const sf = deps.sameToolFloodThreshold ?? 8
+    this.sameToolFloodThreshold = Number.isFinite(sf) && sf >= 2 ? Math.floor(sf) : 8
+    this.floodTools = new Set(deps.floodTools ?? DEFAULT_FLOOD_TOOLS)
     if (deps.onSuspect !== undefined) this.listeners.add(deps.onSuspect)
   }
 
@@ -97,11 +133,58 @@ export class ToolLoopGuard {
     return () => { this.listeners.delete(fn) }
   }
 
+  /** 取出并消费该会话的待发防空转提示（一次性）。 */
+  consumeHint(sessionId: string): LoopHintEvent | undefined {
+    const hint = this.pendingHints.get(sessionId)
+    if (hint !== undefined) this.pendingHints.delete(sessionId)
+    return hint
+  }
+
   observe(o: LoopObservation): LoopVerdict {
     const fingerprint = `${o.toolName}:${fingerprintArgs(o.args)}`
     const prev = this.state.get(o.sessionId)
     const count = prev !== undefined && prev.fingerprint === fingerprint ? prev.count + 1 : 1
     this.state.set(o.sessionId, { fingerprint, count })
+
+    const errors = o.isError === true ? (this.errorStreak.get(o.sessionId) ?? 0) + 1 : 0
+    if (errors > 0) this.errorStreak.set(o.sessionId, errors)
+    else this.errorStreak.delete(o.sessionId)
+
+    let floodCount = 0
+    if (this.floodTools.has(o.toolName)) {
+      const prevRun = this.toolRun.get(o.sessionId)
+      floodCount = prevRun !== undefined && prevRun.tool === o.toolName ? prevRun.count + 1 : 1
+      this.toolRun.set(o.sessionId, { tool: o.toolName, count: floodCount })
+    } else {
+      this.toolRun.delete(o.sessionId)
+    }
+
+    if (count >= this.softRepeatThreshold) {
+      this.pendingHints.set(o.sessionId, {
+        kind: 'identical-repeat',
+        sessionId: o.sessionId,
+        tool: o.toolName,
+        count,
+      })
+    } else if (o.isError === true && errors >= this.consecutiveErrorThreshold) {
+      this.pendingHints.set(o.sessionId, {
+        kind: 'consecutive-errors',
+        sessionId: o.sessionId,
+        tool: o.toolName,
+        count: errors,
+      })
+    } else if (
+      floodCount >= this.sameToolFloodThreshold
+      && (floodCount === this.sameToolFloodThreshold || (floodCount - this.sameToolFloodThreshold) % 4 === 0)
+    ) {
+      this.pendingHints.set(o.sessionId, {
+        kind: 'same-tool-flood',
+        sessionId: o.sessionId,
+        tool: o.toolName,
+        count: floodCount,
+      })
+    }
+
     if (count < this.threshold) return { kind: 'ok', count }
     const event: SuspectEvent = {
       kind: 'tool.loop.suspected',
@@ -120,7 +203,16 @@ export class ToolLoopGuard {
 
   /** 清掉某会话（或全部）的计数。会话结束、工具集变化后不该沿用旧计数。 */
   reset(sessionId?: string): void {
-    if (sessionId === undefined) this.state.clear()
-    else this.state.delete(sessionId)
+    if (sessionId === undefined) {
+      this.state.clear()
+      this.errorStreak.clear()
+      this.toolRun.clear()
+      this.pendingHints.clear()
+    } else {
+      this.state.delete(sessionId)
+      this.errorStreak.delete(sessionId)
+      this.toolRun.delete(sessionId)
+      this.pendingHints.delete(sessionId)
+    }
   }
 }

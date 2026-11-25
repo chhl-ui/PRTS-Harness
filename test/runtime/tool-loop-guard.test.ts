@@ -6,6 +6,8 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { attachAssembly, DEFAULT_EPHEMERAL_CHAINS } from '../../src/runtime/assembly.ts'
+import { attachLoopHintInjection } from '../../src/runtime/loop-hint-inject.ts'
 import { ToolLoopGuard, fingerprintArgs } from '../../src/runtime/tool-loop-guard.ts'
 
 const obs = (sessionId: string, toolName: string, args: unknown) => ({ sessionId, toolName, args })
@@ -78,4 +80,115 @@ test('L6 reset 清掉指定会话（或全部）的计数', () => {
   assert.equal(g.observe(obs('s1', 'read', args)).kind, 'suspect')
   g.reset()
   assert.equal(g.observe(obs('s1', 'read', args)).kind, 'ok', 'reset() 清全部')
+})
+
+test('L7 同参 3 次触发 identical-repeat 软提示（consumeHint 一次消费即清），5 次仍触发 SuspectEvent', () => {
+  const suspects: number[] = []
+  const g = new ToolLoopGuard({ onSuspect: (e) => suspects.push(e.count) })
+  const args = { command: 'python missing.py' }
+  assert.equal(g.observe(obs('s1', 'pwsh', args)).kind, 'ok')
+  assert.equal(g.consumeHint('s1'), undefined)
+  assert.equal(g.observe(obs('s1', 'pwsh', args)).kind, 'ok')
+  assert.equal(g.consumeHint('s1'), undefined)
+
+  assert.equal(g.observe(obs('s1', 'pwsh', args)).kind, 'ok')
+  const h = g.consumeHint('s1')
+  assert.deepEqual(h, { kind: 'identical-repeat', sessionId: 's1', tool: 'pwsh', count: 3 })
+  assert.equal(g.consumeHint('s1'), undefined, 'consumeHint 应一次消费即清')
+
+  g.observe(obs('s1', 'pwsh', args))
+  assert.equal(g.observe(obs('s1', 'pwsh', args)).kind, 'suspect')
+  assert.deepEqual(suspects, [5])
+})
+
+test('L8 连续 3 次 isError:true 触发 consecutive-errors 软提示，成功后归零', () => {
+  const g = new ToolLoopGuard()
+  g.observe({ sessionId: 's1', toolName: 'read', args: { p: 1 }, isError: true })
+  g.observe({ sessionId: 's1', toolName: 'pwsh', args: { c: 2 }, isError: true })
+  assert.equal(g.consumeHint('s1'), undefined)
+
+  g.observe({ sessionId: 's1', toolName: 'edit', args: { f: 3 }, isError: true })
+  const h = g.consumeHint('s1')
+  assert.deepEqual(h, { kind: 'consecutive-errors', sessionId: 's1', tool: 'edit', count: 3 })
+
+  // 一次成功调用清零连续报错计数
+  g.observe({ sessionId: 's1', toolName: 'read', args: { p: 4 }, isError: false })
+  g.observe({ sessionId: 's1', toolName: 'read', args: { p: 5 }, isError: true })
+  g.observe({ sessionId: 's1', toolName: 'read', args: { p: 6 }, isError: true })
+  assert.equal(g.consumeHint('s1'), undefined, '成功后需重新累计 3 次才触发')
+})
+
+test('L9 连续 8 次调用 prts_kb_search（不同参数）触发 same-tool-flood，切工具后归零', () => {
+  const g = new ToolLoopGuard()
+  for (let i = 1; i <= 7; i += 1) {
+    g.observe({ sessionId: 's1', toolName: 'prts_kb_search', args: { query: `q${i}` } })
+    assert.equal(g.consumeHint('s1'), undefined)
+  }
+  g.observe({ sessionId: 's1', toolName: 'prts_kb_search', args: { query: 'q8' } })
+  assert.deepEqual(g.consumeHint('s1'), {
+    kind: 'same-tool-flood', sessionId: 's1', tool: 'prts_kb_search', count: 8,
+  })
+
+  // 切到其他工具后重置
+  g.observe({ sessionId: 's1', toolName: 'write', args: { file: 'a.md' } })
+  for (let i = 1; i <= 7; i += 1) {
+    g.observe({ sessionId: 's1', toolName: 'prts_kb_search', args: { query: `r${i}` } })
+  }
+  assert.equal(g.consumeHint('s1'), undefined)
+})
+
+test('L10 attachLoopHintInjection 消费 hint 并经 attachAssembly 分流到 ephemeral-tail', async () => {
+  type Handler = (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>
+  const handlers: Handler[] = []
+  const hookCtx = {
+    on(_name: string, fn: Handler): () => void {
+      handlers.push(fn)
+      return () => {}
+    },
+  }
+  const dispatch = async (payload: unknown) => {
+    let i = 0
+    const next = (): Promise<unknown> => {
+      const h = handlers[i++]
+      if (h === undefined) {
+        return Promise.resolve({ kind: 'enter', messages: [...((payload as { messages?: unknown[] }).messages ?? [])] })
+      }
+      return h(payload, next)
+    }
+    return await next() as { kind: string; messages: unknown[] }
+  }
+
+  const g = new ToolLoopGuard()
+  for (let i = 0; i < 3; i += 1) g.observe(obs('s-lh', 'pwsh', { command: 'bad' }))
+
+  const tails: Array<readonly unknown[]> = []
+  const assembly = attachAssembly(hookCtx as never, {
+    ephemeralChains: DEFAULT_EPHEMERAL_CHAINS,
+    onEphemeralTail: (_sid, msgs) => { tails.push(msgs) },
+  })
+  const lh = attachLoopHintInjection(hookCtx, { consumeHint: (sid) => g.consumeHint(sid) })
+
+  const d1 = await dispatch({
+    agent: { session: { id: 's-lh' } },
+    turn: 1,
+    step: 0,
+    messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'go' }] }],
+  })
+  assert.equal(d1.messages.length, 1, 'loop-hint-* 应分流到瞬态尾块')
+  assert.equal(tails.length, 1)
+  assert.equal(tails[0]!.length, 1)
+  const hintMsg = tails[0]![0] as { id: string; content: Array<{ text: string }> }
+  assert.ok(hintMsg.id.startsWith('loop-hint-'))
+  assert.match(hintMsg.content[0]!.text, /\[防空转提示\]/)
+
+  // 已被消费，第二步不再重复注入
+  await dispatch({
+    agent: { session: { id: 's-lh' } },
+    turn: 1,
+    step: 1,
+    messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'next' }] }],
+  })
+  assert.equal(tails[1]!.length, 0)
+  lh.dispose()
+  assembly.dispose()
 })

@@ -13,7 +13,7 @@ import type { Ledger, TaskId } from '../ledger/index.ts'
 import { isLedgerTool, type StepAllocator } from './task-tools.ts'
 import { isSandboxDenial } from './tool-denial.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
-import { ToolLoopGuard } from './tool-loop-guard.ts'
+import { ToolLoopGuard, type LoopHintEvent } from './tool-loop-guard.ts'
 
 export interface LedgerHooksDeps {
   ctx: {
@@ -38,6 +38,7 @@ export interface LedgerHooksDeps {
 }
 
 export interface LedgerHooks {
+  consumeLoopHint(sessionId: string): LoopHintEvent | undefined
   dispose(): void
 }
 
@@ -103,7 +104,10 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
         const loopSessionId = exec.agent?.session?.id ?? ''
         if (typeof exec.name === 'string' && loopSessionId !== '') {
           const verdict = toolLoopGuard.observe({
-            sessionId: loopSessionId, toolName: exec.name, args: exec.arguments,
+            sessionId: loopSessionId,
+            toolName: exec.name,
+            args: exec.arguments,
+            isError: (result as { isError?: boolean } | undefined)?.isError === true,
           })
           if (verdict.kind === 'suspect') {
             console.error(
@@ -194,6 +198,7 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
     try {
       const sessionId = sessionOf(payload)
       if (sessionId === undefined) return
+      toolLoopGuard.reset(sessionId)
       const acc = turnUsage.get(sessionId)
       turnUsage.delete(sessionId)
       const task = ledger.taskForSession(sessionId)
@@ -209,6 +214,7 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
   }) as never)
 
   return {
+    consumeLoopHint: (sessionId: string): LoopHintEvent | undefined => toolLoopGuard.consumeHint(sessionId),
     dispose() {
       offToolExecute()
       offToolResult?.()

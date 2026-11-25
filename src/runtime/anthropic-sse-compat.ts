@@ -151,6 +151,66 @@ export function isAnthropicMessagesUrl(url: string, baseUrl: string): boolean {
   return reqUrl.href === `${root}/messages`
 }
 
+const EFFORT_THINKING_BUDGET: Record<string, number> = {
+  low: 384,
+  high: 1024,
+  max: 3072,
+}
+
+/**
+ * 为本地回环 Anthropic `/v1/messages` 请求体补齐 `thinking.budget_tokens`：
+ * `dsh-llm-deepseek` 把 `reasoningEffort` 序列化为 `output_config.effort`，而 `llama-server`
+ * 忽略该字段，只在 `thinking.budget_tokens` 存在时约束思考长度。
+ */
+export function normalizeAnthropicRequestBody(
+  rawBody: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const overrideRaw = env.PRTS_LOCAL_THINKING_BUDGET?.trim().toLowerCase()
+  if (overrideRaw === 'off' || overrideRaw === 'unlimited') return rawBody
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawBody)
+  } catch {
+    return rawBody
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return rawBody
+  const body = parsed as Record<string, unknown>
+
+  const thinking = body.thinking
+  if (thinking === null || typeof thinking !== 'object' || Array.isArray(thinking)) return rawBody
+  const tObj = thinking as Record<string, unknown>
+  if (tObj.type !== 'enabled') return rawBody
+  if (typeof tObj.budget_tokens === 'number' && Number.isFinite(tObj.budget_tokens) && tObj.budget_tokens >= 0) {
+    return rawBody
+  }
+
+  let budget: number | undefined
+  if (overrideRaw !== undefined && overrideRaw !== '') {
+    const n = Number(overrideRaw)
+    if (Number.isFinite(n) && n > 0) budget = Math.floor(n)
+  }
+  if (budget === undefined) {
+    const outCfg = body.output_config
+    const effort = (outCfg !== null && typeof outCfg === 'object' && !Array.isArray(outCfg))
+      ? String((outCfg as { effort?: unknown }).effort ?? 'high').toLowerCase()
+      : 'high'
+    budget = EFFORT_THINKING_BUDGET[effort] ?? 1024
+  }
+
+  const rawMax = body.max_tokens
+  if (typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0) {
+    const maxTok = Math.floor(rawMax)
+    budget = maxTok <= 384
+      ? Math.max(64, Math.floor(maxTok / 2))
+      : Math.max(128, Math.min(budget, maxTok - 256))
+  }
+
+  body.thinking = { ...tObj, budget_tokens: budget }
+  return JSON.stringify(body)
+}
+
 function requestUrl(input: Parameters<typeof fetch>[0]): string | undefined {
   if (typeof input === 'string') return input
   if (input instanceof URL) return input.href
@@ -175,20 +235,31 @@ export function installAnthropicSseCompat(
     const original = target.fetch
     const entries = new Map<symbol, string>()
     const wrapped: typeof fetch = async (input, init) => {
-      const response = await original.call(target, input, init)
       const url = requestUrl(input)
-      if (url === undefined || !response.ok || response.body === null) return response
-      const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-      if (!contentType.includes('text/event-stream')) return response
-
       let matched = false
-      for (const b of entries.values()) {
-        if (isAnthropicMessagesUrl(url, b)) {
-          matched = true
-          break
+      if (url !== undefined) {
+        for (const b of entries.values()) {
+          if (isAnthropicMessagesUrl(url, b)) {
+            matched = true
+            break
+          }
         }
       }
-      if (!matched) return response
+
+      let nextInit = init
+      if (matched && init !== undefined && typeof init.body === 'string') {
+        const nextBody = normalizeAnthropicRequestBody(init.body)
+        if (nextBody !== init.body) {
+          const headers = new Headers(init.headers)
+          headers.delete('content-length')
+          nextInit = { ...init, body: nextBody, headers }
+        }
+      }
+
+      const response = await original.call(target, input, nextInit)
+      if (!matched || url === undefined || !response.ok || response.body === null) return response
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+      if (!contentType.includes('text/event-stream')) return response
 
       return new Response(normalizeAnthropicSseStream(response.body), {
         status: response.status,

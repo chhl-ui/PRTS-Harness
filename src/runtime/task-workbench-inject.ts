@@ -1,0 +1,136 @@
+/**
+ * 当前任务工作台（Active Task Workbench）瞬态注入。
+ *
+ * 在 `agent/pre-step` 上把本会话绑定的实时任务状态（taskId / phase / workspace /
+ * 目标 / 账本步数 / 已登记证据 / resume.next）作为紧凑的瞬态尾块喂给模型，
+ * 避免模型每轮开场重复调用 `working_directory` + `prts_task_get`，并在产物就绪后
+ * 及时调用 `prts_task_add_evidence` 与 `prts_task_claim_done` 收尾。
+ *
+ * 纪律：
+ * - 纯只读：只调 `ledger.taskForSession` / `steps` / `evidence`，不写账本、不推进 revision；
+ * - 未绑定任务或任务已进入终态（`done` / `cancelled`）时不注入（普通闲聊零噪声）；
+ * - id 前缀为 `task-wb-`，由 `ephemeral-tail` 剥离为瞬态尾块，不写 `session.v4.jsonl`。
+ */
+import { randomUUID } from 'node:crypto'
+import { readdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import type { Ledger } from '../ledger/index.ts'
+
+type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
+
+export interface TaskWorkbenchDeps {
+  ledger: Pick<Ledger, 'taskForSession' | 'steps' | 'evidence'>
+  workspace: string
+}
+
+export interface TaskWorkbenchInjection {
+  dispose(): void
+}
+
+function oneLine(text: string, maxChars: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (flat.length <= maxChars) return flat
+  return `${flat.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+function detectWorkspaceOutputs(workspace: string): string[] {
+  const found: string[] = []
+  for (const dir of ['out', 'archive']) {
+    try {
+      const entries = readdirSync(join(workspace, dir), { withFileTypes: true })
+      for (const ent of entries) {
+        if (ent.isFile()) {
+          found.push(`${dir}/${ent.name}`)
+          if (found.length >= 8) return found
+        }
+      }
+    } catch { /* 目录不存在或不可读时静默跳过 */ }
+  }
+  return found
+}
+
+export function attachTaskWorkbenchInjection(
+  hookCtx: { on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void },
+  deps: TaskWorkbenchDeps,
+): TaskWorkbenchInjection {
+  const off = hookCtx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next() as Decision | null | undefined
+    try {
+      if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+      const sessionId = (payload as { agent?: { session?: { id?: string } } } | undefined)?.agent?.session?.id ?? ''
+      if (sessionId === '') return decision
+
+      const task = deps.ledger.taskForSession(sessionId)
+      if (task === undefined || task.phase === 'done' || task.phase === 'cancelled') return decision
+
+      const steps = deps.ledger.steps(task.id)
+      const evidence = deps.ledger.evidence(task.id)
+      const outputs = detectWorkspaceOutputs(deps.workspace)
+      const evSummary = evidence.length === 0
+        ? '尚未登记'
+        : (() => {
+            const shown = evidence.slice(0, 5).map((e) => basename(e.artifactPath)).join(', ')
+            return evidence.length > 5 ? `${shown} 等 ${evidence.length} 件` : shown
+          })()
+
+      const lines: string[] = [
+        '[当前任务工作台]（系统实时状态，非用户发言）',
+        `任务: ${task.id} | 阶段: ${task.phase} | 工作区: ${deps.workspace}`,
+        `标题: ${oneLine(task.title, 120)}`,
+        `目标: ${oneLine(task.objective, 240)}`,
+        `账本进度: 已记 ${steps.length} 步 | 已登记证据 ${evidence.length} 件（${evSummary}）`,
+      ]
+      if (outputs.length > 0) {
+        lines.push(`工作区已有产物: ${outputs.join(', ')}`)
+      }
+
+      if (task.resume.next !== null && task.resume.next.trim() !== '') {
+        lines.push(`续做起点: ${oneLine(task.resume.next, 160)}`)
+      }
+      if (task.resume.open.length > 0) {
+        lines.push(`未关闭项: ${task.resume.open.slice(0, 4).map((s) => oneLine(s, 80)).join('；')}`)
+      }
+      if (task.blockedReason !== undefined) {
+        const msg = task.blockedReason.message !== '' ? task.blockedReason.message : task.blockedReason.code
+        lines.push(`当前阻塞: ${task.blockedReason.code} — ${oneLine(msg, 120)}`)
+      }
+      if (task.lastRejection !== undefined && task.lastRejection.trim() !== '') {
+        lines.push(`上次驳回: ${oneLine(task.lastRejection, 160)}`)
+      }
+      if (task.phase === 'active') {
+        if (evidence.length === 0 && (steps.length >= 6 || outputs.length > 0)) {
+          lines.push(
+            `收尾提醒: 已执行 ${steps.length} 步且检测到候选产物但尚未登记证据；`
+            + '若核心产物已复核通过，请立即调用 prts_task_add_evidence（repro 未用字段请直接省略）并调用 prts_task_claim_done，不要反复微调或长篇推演。',
+          )
+        }
+        lines.push(
+          '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
+          + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM）；'
+          + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
+          + '（遇缺条件/无法完成时调用 prts_task_block）。',
+        )
+      }
+
+      return {
+        ...decision,
+        messages: [
+          ...decision.messages,
+          {
+            id: `task-wb-${randomUUID()}`,
+            role: 'user',
+            content: [{ type: 'text', text: lines.join('\n') }],
+            source: { kind: 'user' },
+          },
+        ],
+      }
+    } catch (error) {
+      console.error(`[prts] task workbench inject failed: ${error instanceof Error ? error.message : String(error)}`)
+      return decision
+    }
+  })
+
+  return {
+    dispose: () => { off() },
+  }
+}

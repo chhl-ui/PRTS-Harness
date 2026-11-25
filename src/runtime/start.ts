@@ -43,6 +43,8 @@ import { attachEmotionInjection } from './emotion-inject.ts'
 import { attachSessionRecall } from './session-recall.ts'
 import { attachProactiveRecall } from './proactive-recall.ts'
 import { attachTaskReminder } from './task-reminder.ts'
+import { attachTaskWorkbenchInjection } from './task-workbench-inject.ts'
+import { attachLoopHintInjection } from './loop-hint-inject.ts'
 import { createSubtaskTool } from './subtask.ts'
 import { createBackgroundActorPool, type BackgroundActorPool } from './background-actors.ts'
 import {
@@ -721,6 +723,7 @@ async function wireBootedRuntime(params: {
   const authorityWiring = attachAuthorityGuard(ctx, tools, authority, {
     onBackgroundUnauthorized: (req) => backgroundActors.handleUnauthorized(req),
     egressFirewall,
+    defaultCwd: o.workspace,
   })
   const { approvalBridge } = authorityWiring
 
@@ -1406,6 +1409,24 @@ async function wireBootedRuntime(params: {
       },
     )
 
+  // 当前任务工作台（瞬态注入）与防空转软干预（瞬态注入）
+  const taskWorkbench = process.env.PRTS_TASK_WORKBENCH === 'off'
+    ? undefined
+    : attachTaskWorkbenchInjection(
+      ctx as unknown as {
+        on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
+      },
+      { ledger, workspace: o.workspace },
+    )
+  const loopHint = process.env.PRTS_LOOP_HINT === 'off'
+    ? undefined
+    : attachLoopHintInjection(
+      ctx as unknown as {
+        on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
+      },
+      { consumeHint: (sid) => ledgerHooks.consumeLoopHint(sid) },
+    )
+
   // P1-3 后台巩固调度：空闲时把 live turn 巩固成实体图与事实。
   // `PRTS_CONSOLIDATE=off` 整体关闭。
   //
@@ -1832,6 +1853,8 @@ async function wireBootedRuntime(params: {
       priestessNotes?.close()
       proactiveMentions?.close()
       taskReminder?.dispose()
+      taskWorkbench?.dispose()
+      loopHint?.dispose()
       reminders?.close()
       // 先收口后台 Actor 池与巩固调度，避免其仍在写 ledger / memory / cost 时关闭连接。
       await backgroundActors.dispose()
