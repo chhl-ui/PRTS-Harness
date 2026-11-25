@@ -22,6 +22,7 @@
     "verify:a09": "node --disable-warning=ExperimentalWarning scripts/verify-responsiveness-a09.mjs",
     "verify:a10": "node --disable-warning=ExperimentalWarning scripts/verify-budget-a10.mjs",
     "verify:a11": "node --disable-warning=ExperimentalWarning scripts/verify-migration-a11.mjs",
+    "verify:e2e": "node --disable-warning=ExperimentalWarning scripts/verify-task-e2e.mjs",
     "verify:charter": "node --disable-warning=ExperimentalWarning scripts/verify-charter.mjs",
     "trial:report": "node --disable-warning=ExperimentalWarning src/cli/prts.ts trial report",
     "secret:set": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/set-secret.ps1",
