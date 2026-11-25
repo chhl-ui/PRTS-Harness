@@ -28,6 +28,7 @@
  *    不用 `authority.guard(cap.fsRead)`：guard 承载带状态的授权语义（grant / once），
  *    拿它做输入域校验会因一次工作区外批准永久扩大读取半径。
  */
+import { readFileSync } from 'node:fs'
 import { resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { Actor, Ledger, ReproCapsule, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
@@ -758,6 +759,57 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   // ---------- 证据 ----------
 
+function isBlankString(v: unknown): boolean {
+  return typeof v === 'string' && v.trim() === ''
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
+/** 清洗可选 repro 胶囊：滤除模型常填的空字符串/null 占位值，非法非空值原样交由 ledger.addEvidence 拒绝。 */
+function sanitizeRepro(raw: unknown): ReproCapsule | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (!isPlainObject(raw)) return raw as ReproCapsule
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, val] of Object.entries(raw)) {
+    if (key === 'command' || key === 'codeSha256' || key === 'envFingerprint') {
+      if (val !== undefined && val !== null && !isBlankString(val)) cleaned[key] = val
+    } else if (key === 'seed' || key === 'tolerance') {
+      if (val !== undefined && val !== null && !isBlankString(val)) cleaned[key] = val
+    } else if (key === 'inputSha256s') {
+      if (val === undefined || val === null) continue
+      if (!isPlainObject(val)) {
+        cleaned[key] = val
+      } else {
+        const sub: Record<string, unknown> = {}
+        for (const [k, hv] of Object.entries(val)) {
+          if (hv !== undefined && hv !== null && !isBlankString(hv)) sub[k] = hv
+        }
+        if (Object.keys(sub).length > 0) cleaned[key] = sub
+      }
+    } else {
+      cleaned[key] = val
+    }
+  }
+  return Object.keys(cleaned).length === 0 ? undefined : (cleaned as ReproCapsule)
+}
+
+function inspectJsonEvidenceWarning(absPath: string): string {
+  if (!absPath.toLowerCase().endsWith('.json')) return ''
+  try {
+    const buf = readFileSync(absPath)
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return `\n[产物自检告警] 检测到 ${absPath} 含有 UTF-8 BOM（0xEF 0xBB 0xBF），严格 JSON 解析器会报错；请用 write 工具或 Python encoding='utf-8' 重写无 BOM 文件后再重新调用 prts_task_add_evidence。`
+    }
+    JSON.parse(buf.toString('utf8'))
+    return ''
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return `\n[产物自检告警] ${absPath} 不是合法 JSON（${msg}）；请修复后再重新登记证据。`
+  }
+}
+
   writeTool(
     'prts_task_add_evidence',
     '把一个工作区内文件的哈希登记为任务证据。路径必须在工作区内，且不能落在受保护目录。',
@@ -790,12 +842,14 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
       // 放行一个越界路径等于开一条任意文件读取通道。
       const abs = evidencePath(a.artifactPath)
       const producedBy = typeof a.producedBy === 'string' && a.producedBy !== '' ? a.producedBy : 'model'
+      const repro = sanitizeRepro(a.repro)
       const snap = ledger.addEvidence(c.model, refOf(taskIdOf(c)), {
         artifactPath: abs,
         producedBy,
-        ...(a.repro === undefined ? {} : { repro: a.repro as ReproCapsule }),
+        ...(repro === undefined ? {} : { repro }),
       })
-      return { message: `证据已登记：${abs}`, task: summarize(snap) }
+      const warn = inspectJsonEvidenceWarning(abs)
+      return { message: `证据已登记：${abs}${warn}`, task: summarize(snap) }
     },
   )
 

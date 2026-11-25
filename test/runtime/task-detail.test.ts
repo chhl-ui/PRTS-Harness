@@ -18,6 +18,8 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createStepAllocator, createTaskTools } from '../../src/runtime/task-tools.ts'
 import { openTmp, owner } from '../ledger/helpers.ts'
 import type { Ledger } from '../../src/ledger/index.ts'
@@ -225,5 +227,67 @@ test('TD9: 工具描述明确引导「已绑定本会话时直接无参调 prts_
     const listDesc = tools.defs.get('prts_task_list')?.description ?? ''
     assert.match(getDesc, /无需先调.*prts_task_list/, 'prts_task_get 应引导已绑定会话直接无参调用')
     assert.match(listDesc, /直接调.*prts_task_get/, 'prts_task_list 应说明已绑定任务时可直接 get')
+  } finally { c.cleanup() }
+})
+
+test('TD10: prts_task_add_evidence 自动清洗空 repro 占位字段，非法非空值仍拒', async () => {
+  const c = openTmp()
+  try {
+    const id = boundTask(c.ledger, 'sess-td')
+    const { call } = harness(c.ledger, c.dir)
+    const outFile = join(c.dir, 'out.txt')
+    writeFileSync(outFile, 'hello', 'utf8')
+
+    await call('prts_task_add_evidence', {
+      artifactPath: 'out.txt',
+      repro: {
+        command: 'python run.py',
+        codeSha256: '',
+        seed: '   ',
+        tolerance: null,
+        inputSha256s: { 'data/raw.csv': '' },
+      },
+    }, 'sess-td')
+    const ev = c.ledger.evidence(id as never)
+    assert.equal(ev.length, 1)
+    assert.deepEqual(ev[0]?.repro, { command: 'python run.py' })
+
+    await assert.rejects(
+      () => call('prts_task_add_evidence', {
+        artifactPath: 'out.txt',
+        repro: { tolerance: Number.NaN },
+      }, 'sess-td'),
+      /tolerance/,
+    )
+    await assert.rejects(
+      () => call('prts_task_add_evidence', {
+        artifactPath: 'out.txt',
+        repro: { extraBad: 'x' },
+      }, 'sess-td'),
+      /unknown repro field/,
+    )
+  } finally { c.cleanup() }
+})
+
+test('TD11: prts_task_add_evidence 对带 UTF-8 BOM 或损坏的 .json 返回产物自检告警', async () => {
+  const c = openTmp()
+  try {
+    boundTask(c.ledger, 'sess-td')
+    const { call } = harness(c.ledger, c.dir)
+    mkdirSync(join(c.dir, 'archive'), { recursive: true })
+
+    writeFileSync(join(c.dir, 'archive/bom.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"ok":true}', 'utf8')]))
+    const resBom = await call('prts_task_add_evidence', { artifactPath: 'archive/bom.json' }, 'sess-td')
+    assert.match(String(resBom.message), /\[产物自检告警\]/)
+    assert.match(String(resBom.message), /UTF-8 BOM/)
+
+    writeFileSync(join(c.dir, 'archive/bad.json'), '{bad json', 'utf8')
+    const resBad = await call('prts_task_add_evidence', { artifactPath: 'archive/bad.json' }, 'sess-td')
+    assert.match(String(resBad.message), /\[产物自检告警\]/)
+    assert.match(String(resBad.message), /不是合法 JSON/)
+
+    writeFileSync(join(c.dir, 'archive/good.json'), '{"ok":true}', 'utf8')
+    const resGood = await call('prts_task_add_evidence', { artifactPath: 'archive/good.json' }, 'sess-td')
+    assert.doesNotMatch(String(resGood.message), /产物自检告警/)
   } finally { c.cleanup() }
 })

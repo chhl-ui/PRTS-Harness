@@ -61,6 +61,8 @@ export interface AuthorityGuardOptions {
   onBackgroundUnauthorized?: (req: BackgroundUnauthorizedRequest) => boolean
   /** Egress 出境凭据防火墙（ADR-15 / E6 / P2-d）。 */
   egressFirewall?: EgressFirewall
+  /** 无法从会话对象取到 cwd 时的兜底工作区根目录。 */
+  defaultCwd?: string
 }
 
 export interface AuthorityWiring {
@@ -95,6 +97,39 @@ function isGuardedCapability(c: string): boolean {
 
 function isWriteOrDeleteCapability(c: string): boolean {
   return c.startsWith('fs.write:') || c.startsWith('fs.delete:')
+}
+
+const RELATIVE_FS_TOOLS: ReadonlySet<string> = new Set([
+  'read', 'read_image', 'write', 'edit',
+])
+
+/** 同步读取会话当前有效工作目录（不触发文件系统 I/O）。 */
+function resolveSessionCwd(ctx: unknown, session: unknown, fallbackCwd?: string): string | undefined {
+  const c = ctx as {
+    get?(name: string): unknown
+    workingDirectory?: { get?(s: unknown): unknown }
+  }
+  const wd = c.workingDirectory ?? (typeof c.get === 'function' ? c.get('workingDirectory') : undefined)
+  try {
+    const got = (wd as { get?(s: unknown): unknown } | undefined)?.get?.(session)
+    if (typeof got === 'string' && got.trim() !== '' && isAbsolute(got)) return got
+  } catch { /* 会话未登记 cwd 时回退到 session 字段 */ }
+  const s = session as { cwd?: unknown; header?: { cwd?: unknown } } | undefined
+  for (const cand of [s?.cwd, s?.header?.cwd, fallbackCwd]) {
+    if (typeof cand === 'string' && cand.trim() !== '' && isAbsolute(cand)) return cand
+  }
+  return undefined
+}
+
+/** 对 fs 工具传入的相对 `file_path` 按会话 `cwd` 归一化；无 `cwd` 时原样交由 classify fail-closed。 */
+function resolveRelativeFsArgs(toolName: string, args: unknown, sessionCwd: string | undefined): unknown {
+  if (!RELATIVE_FS_TOOLS.has(toolName) || sessionCwd === undefined) return args
+  if (args === null || typeof args !== 'object') return args
+  const a = args as Record<string, unknown>
+  if (typeof a.file_path !== 'string' || a.file_path.trim() === '' || isAbsolute(a.file_path)) {
+    return args
+  }
+  return { ...a, file_path: resolve(sessionCwd, a.file_path) }
 }
 
 function guardedCapabilitiesFor(
@@ -151,7 +186,12 @@ export function attachAuthorityGuard(
         if (discoveryDenial !== undefined) return discoveryDenial
       }
       // K2a + K2b(net) + P2-d(taint 高权工具 + Egress 防火墙)
-      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, exec.arguments)
+      const effectiveArgs = resolveRelativeFsArgs(
+        exec.name,
+        exec.arguments,
+        resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd),
+      )
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs)
       if (capabilities.length === 0) return undefined
       if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
         const eg = options.egressFirewall.inspect({
@@ -210,7 +250,12 @@ export function attachAuthorityGuard(
         readonly agent?: { session?: { id?: string } }
       }
       const sessionId = exec.agent?.session?.id ?? ''
-      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, exec.arguments)
+      const effectiveArgs = resolveRelativeFsArgs(
+        exec.name,
+        exec.arguments,
+        resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd),
+      )
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs)
       if (capabilities.length === 0) return next()
       // Egress 命中凭据的调用守卫必阻断，不弹无意义审批
       if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {

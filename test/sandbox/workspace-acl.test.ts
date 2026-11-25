@@ -328,6 +328,14 @@ test('T12 继承 PS7 的 PSModulePath 时真实读回仍成功', async (t) => {
   }
 })
 
+test('T13 aclChildEnv 按大小写无关剥离所有 PSModulePath 变体', () => {
+  const out = aclChildEnv({
+    PSMODULEPATH: 'C:\\Program Files\\PowerShell\\7\\Modules',
+    PsModulePath: 'C:\\bad\\modules',
+  })
+  assert.equal(Object.keys(out).some((k) => k.toLowerCase() === 'psmodulepath'), false)
+})
+
 test('T10 .git 是 junction：两后端 protect 都 throw，目标 ACL 不变', async () => {
   const ws = newWs('junc', false)
   const target = `C:\prts-test-acl-jt-${hex()}`

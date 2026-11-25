@@ -54,7 +54,11 @@ const realExec: AclExec = async (argv, env) => {
  */
 export function aclChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
-  delete env.PSModulePath
+  // Windows 的 process.env 代理不区分大小写，但展开为普通对象后键名区分大小写；
+  // 从 pwsh 7 继承的 PSMODULEPATH 等异大小写键必须按小写统一剥离。
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'psmodulepath') delete env[key]
+  }
   return env
 }
 const exec = (o?: AclOpts): AclExec => o?.exec ?? realExec

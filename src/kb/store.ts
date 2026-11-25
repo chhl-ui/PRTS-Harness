@@ -430,11 +430,11 @@ export class KbStore {
   }
 
   /**
-   * 按 chunkId 读回单块与所属文档：`prts_kb_read_chunk` 的唯一取数入口。
+   * 按 chunkId 或引用串（`[kb:uri#chunk-N]` / `uri#chunk-N`）读回单块原文与所属文档。
    * 返回 null 表示块不存在（被重新导入后旧 chunkId 会失效——引用过期要说清楚，不返回别的内容）。
    */
   getChunk(chunkId: string): KbChunkRef | null {
-    const row = this.db.prepare('SELECT * FROM kb_chunks WHERE chunk_id = ?').get(chunkId) as {
+    type ChunkRow = {
       chunk_id: string
       doc_id: string
       chunk_index: number
@@ -444,7 +444,31 @@ export class KbStore {
       char_start: number
       char_end: number
       token_estimate: number
-    } | undefined
+    }
+    let row = this.db.prepare('SELECT * FROM kb_chunks WHERE chunk_id = ?').get(chunkId) as ChunkRow | undefined
+    if (row === undefined) {
+      let ref = chunkId.trim()
+      const bracket = /^\[(?:kb:)?([^\]]+)\]$/i.exec(ref)
+      if (bracket !== null) {
+        ref = bracket[1].trim()
+      } else if (/^kb:(?:kb:\/\/|kb-dir:\/\/)/i.test(ref)) {
+        ref = ref.slice(3)
+      }
+      const match = /^(.+)#chunk-(\d+)$/.exec(ref)
+      if (match !== null) {
+        const uri = match[1]
+        const chunkIndex = Number(match[2])
+        if (Number.isSafeInteger(chunkIndex) && chunkIndex >= 0) {
+          row = this.db.prepare(
+            'SELECT c.* FROM kb_chunks c JOIN kb_documents d ON d.doc_id = c.doc_id WHERE d.uri = ? AND c.chunk_index = ?',
+          ).get(uri, chunkIndex) as ChunkRow | undefined
+        }
+      } else if (ref !== '' && !ref.includes('#')) {
+        row = this.db.prepare(
+          'SELECT c.* FROM kb_chunks c JOIN kb_documents d ON d.doc_id = c.doc_id WHERE d.uri = ? AND c.chunk_index = 0',
+        ).get(ref) as ChunkRow | undefined
+      }
+    }
     if (row === undefined) return null
     const doc = this.db.prepare('SELECT * FROM kb_documents WHERE doc_id = ?').get(row.doc_id) as DocRow | undefined
     if (doc === undefined) return null

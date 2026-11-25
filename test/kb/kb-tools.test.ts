@@ -131,6 +131,34 @@ test('KB9 读单块返回全文/页号/区间；失效 chunkId 抛「引用已�
     assert.equal(ok.tainted, false)
     assert.match(ok.message, /Crank-Nicolson/)
     assert.match(ok.message, /\[chars \d+-\d+\]/)
+
+    // KB10b: 支持按 [kb:uri#chunk-N] 或 uri#chunk-N 引用串直接读回
+    const byCitation = (await read.execute({ chunkId: ok.citation }, execFor('s1'))) as {
+      citation: string
+      message: string
+    }
+    assert.equal(byCitation.citation, ok.citation)
+    assert.match(byCitation.message, /Crank-Nicolson/)
+
+    const bareRef = ok.citation.replace(/^\[kb:/, '').replace(/\]$/, '')
+    const byBareRef = (await read.execute({ chunkId: bareRef }, execFor('s1'))) as {
+      citation: string
+    }
+    assert.equal(byBareRef.citation, ok.citation)
+
+    // KB10c: 裸文档 URI 或 [kb:uri] 默认直读 chunk-0
+    const byDocUri = (await read.execute({ chunkId: 'kb://manuals/solver.md' }, execFor('s1'))) as {
+      citation: string
+    }
+    assert.equal(byDocUri.citation, ok.citation)
+    const byBracketDocUri = (await read.execute({ chunkId: '[kb:kb://manuals/solver.md]' }, execFor('s1'))) as {
+      citation: string
+    }
+    assert.equal(byBracketDocUri.citation, ok.citation)
+
+    assert.equal(kb.getChunk('kb://nonexistent/paper.md#chunk-0'), null)
+    assert.equal(kb.getChunk('kb://nonexistent/doc.md'), null)
+    assert.equal(kb.getChunk('kb://manuals/solver.md#chunk-999'), null)
   } finally {
     kb.close()
     t.cleanup()
@@ -156,6 +184,52 @@ test('KB10 内部文献（owner/local）不触发污点', async () => {
     assert.equal(authority.isSessionTainted('s2'), false)
   } finally {
     authority.close()
+    kb.close()
+    t.cleanup()
+  }
+})
+
+test('KB11 零命中时返回可用文档目录（支持 tags/uriPrefix 过滤），且保持 count=0 与 tainted=false', async () => {
+  const t = makeTmp('prts-kb-catalog-')
+  const kb = KbStore.open(join(t.dir, 'kb.sqlite'))
+  try {
+    const { defs, registry } = captureTools()
+    createKbTools(registry, { store: kb })
+    const search = defs.find((d) => d.name === 'prts_kb_search')!
+
+    const emptyRes = (await search.execute({ query: 'anything' }, execFor('s1'))) as {
+      count: number; tainted: boolean; message: string
+    }
+    assert.equal(emptyRes.count, 0)
+    assert.equal(emptyRes.tainted, false)
+    assert.match(emptyRes.message, /暂无匹配条件的文档（库内共 0 篇）/)
+
+    kb.ingest({
+      uri: 'kb://papers/optics.md', title: 'Optics Review', sourceTrust: 'external', tags: ['optics'],
+      content: '# Optics\n\nCenter wavelength is 587.6 nm.',
+    })
+    kb.ingest({
+      uri: 'kb://manuals/cryo.md', title: 'Cryo Guide', sourceTrust: 'local', tags: ['cryo'],
+      content: '# Cryo\n\nNominal stage is 4.2 K.',
+    })
+
+    const missAll = (await search.execute({ query: '不存在的中文术语' }, execFor('s1'))) as {
+      count: number; tainted: boolean; message: string
+    }
+    assert.equal(missAll.count, 0)
+    assert.equal(missAll.tainted, false)
+    assert.match(missAll.message, /当前知识库共有 2 篇可选文档/)
+    assert.match(missAll.message, /\[kb:kb:\/\/papers\/optics\.md#chunk-0\] Optics Review \(1 块\) \[source_trust=external\] \(tags: optics\)/)
+    assert.match(missAll.message, /\[kb:kb:\/\/manuals\/cryo\.md#chunk-0\] Cryo Guide \(1 块\) \[source_trust=local\] \(tags: cryo\)/)
+
+    const missFiltered = (await search.execute({
+      query: '不存在的中文术语', tags: ['optics'], uriPrefix: 'kb://papers/',
+    }, execFor('s1'))) as { count: number; message: string }
+    assert.equal(missFiltered.count, 0)
+    assert.match(missFiltered.message, /共有 1 篇可选文档/)
+    assert.match(missFiltered.message, /Optics Review/)
+    assert.doesNotMatch(missFiltered.message, /Cryo Guide/)
+  } finally {
     kb.close()
     t.cleanup()
   }

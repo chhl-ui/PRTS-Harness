@@ -127,8 +127,32 @@ export function createKbTools(tools: ToolRegistry, deps: KbToolDeps): KbTools {
       })
       const tainted = taintIfExternal(deps, sessionOf(exec), hits)
       if (hits.length === 0) {
+        const allDocs = deps.store.listDocuments()
+        const filtered = allDocs.filter((d) => {
+          if (uriPrefix !== undefined && uriPrefix !== '' && !d.uri.startsWith(uriPrefix)) return false
+          if (tags.length > 0 && !tags.every((t) => d.tags.includes(t))) return false
+          return true
+        })
+        const base = `知识库里没有命中「${query}」。可能还没导入这份材料——不要编造引用，也别把记忆里的说法当成原文。`
+        if (filtered.length === 0) {
+          return {
+            message: `${base}\n\n当前知识库中暂无匹配条件的文档（库内共 ${allDocs.length} 篇）。`,
+            count: 0,
+            tainted,
+          }
+        }
+        const maxCatalog = 20
+        const shown = filtered.slice(0, maxCatalog)
+        const catalogLines = shown.map((d) => {
+          const ref = d.chunkCount > 0 ? `[kb:${d.uri}#chunk-0]` : `[kb:${d.uri}]`
+          const chunksInfo = d.chunkCount > 0 ? ` (${d.chunkCount} 块)` : ''
+          return `- ${ref} ${d.title}${chunksInfo} [source_trust=${d.sourceTrust}]${d.tags.length > 0 ? ` (tags: ${d.tags.join(', ')})` : ''}`
+        })
+        const extra = filtered.length > maxCatalog ? `\n... 另有 ${filtered.length - maxCatalog} 篇未列出` : ''
         return {
-          message: `知识库里没有命中「${query}」。可能还没导入这份材料——不要编造引用，也别把记忆里的说法当成原文。`,
+          message:
+            `${base}\n\n当前知识库共有 ${filtered.length} 篇可选文档（仅列目录供换词重检或确认材料不在库内，不构成正文引用）：\n`
+            + `${catalogLines.join('\n')}${extra}`,
           count: 0,
           tainted,
         }
@@ -156,7 +180,10 @@ export function createKbTools(tools: ToolRegistry, deps: KbToolDeps): KbTools {
     parameters: {
       type: 'object',
       properties: {
-        chunkId: { type: 'string', description: '命中项里的 chunkId（如 kbdoc-xxx#c3）' },
+        chunkId: {
+          type: 'string',
+          description: '命中项里的 chunkId 或引用串（支持内部 chunkId、kb://...#chunk-N 或 [kb:kb://...#chunk-N]）',
+        },
       },
       required: ['chunkId'],
       additionalProperties: false,
