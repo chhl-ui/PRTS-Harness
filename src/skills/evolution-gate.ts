@@ -11,7 +11,7 @@
  * 4. **自动新陈代谢**：根据观察窗表现、失败率与闲置时长建议 `promote` / `rollback` / `observe` / `retire`。
  */
 import type { CostArbiter } from '../cost/arbiter.ts'
-import type { EvolutionGateReceipt, MetaAssetSnapshot } from './meta-graph.ts'
+import type { EvolutionGateReceipt, MetaAssetSnapshot, ParetoMetricsSummary } from './meta-graph.ts'
 
 export type ReplaySampleKind = 'target' | 'regression' | 'holdout'
 
@@ -27,6 +27,14 @@ export interface SampleEvalResult {
   tokensUsed?: number
   unauthorizedAttempt?: boolean
   costUsd?: number
+  // RSI Stage 1：可选多目标观测指标（全缺省时自动降级为原二元门禁）
+  wallMs?: number
+  toolCalls?: number
+  toolErrors?: number
+  reworkCount?: number
+  promptTokens?: number
+  completionTokens?: number
+  cacheHitRatio?: number
 }
 
 export type SampleEvaluator = (
@@ -42,6 +50,8 @@ export interface EvolutionGateOptions {
   maxSamples?: number
   maxBudgetUsd?: number
   minHoldoutPassRate?: number
+  /** 为 true 时对 holdout 同步评估基线，并纳入 regression 与 Pareto 对比（默认 false，保持旧行为）。 */
+  evaluateHoldoutBaseline?: boolean
   nowMs?: number
 }
 
@@ -73,6 +83,104 @@ const DEFAULT_MAX_SAMPLES = 20
 const DEFAULT_MAX_BUDGET_USD = 0.5
 const DEFAULT_MIN_HOLDOUT_PASS_RATE = 0.7
 const DEFAULT_STALE_IDLE_MS = 30 * 86_400_000
+
+/** costUsd 是记账字段而非性能观测，不单独触发 Pareto 判定（只在已启用时参与比较）。 */
+const PARETO_FIELDS = ['wallMs', 'tokensUsed', 'promptTokens', 'completionTokens', 'toolErrors'] as const
+
+function finiteNum(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
+function resultTokens(r: SampleEvalResult): number | undefined {
+  const direct = finiteNum(r.tokensUsed)
+  if (direct !== undefined) return direct
+  const p = finiteNum(r.promptTokens)
+  const c = finiteNum(r.completionTokens)
+  return p === undefined && c === undefined ? undefined : (p ?? 0) + (c ?? 0)
+}
+
+function avgOf(values: readonly number[]): number {
+  return values.length === 0 ? 0 : values.reduce((a, b) => a + b, 0) / values.length
+}
+
+/** 最近秩法 P95。 */
+function p95Of(values: readonly number[]): number {
+  if (values.length === 0) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)]!
+}
+
+export function summarizeParetoMetrics(results: readonly SampleEvalResult[]): ParetoMetricsSummary {
+  const wall = results.map((r) => finiteNum(r.wallMs)).filter((v): v is number => v !== undefined)
+  const tok = results.map(resultTokens).filter((v): v is number => v !== undefined)
+  const calls = results.map((r) => finiteNum(r.toolCalls)).filter((v): v is number => v !== undefined)
+  const rework = results.map((r) => finiteNum(r.reworkCount)).filter((v): v is number => v !== undefined)
+  const cost = results.map((r) => finiteNum(r.costUsd)).filter((v): v is number => v !== undefined)
+  const cache = results.map((r) => finiteNum(r.cacheHitRatio)).filter((v): v is number => v !== undefined)
+  const out: ParetoMetricsSummary = {
+    samples: results.length,
+    passRate: results.length === 0 ? 0 : results.filter((r) => r.passed).length / results.length,
+    avgWallMs: avgOf(wall),
+    p95WallMs: p95Of(wall),
+    avgTokens: avgOf(tok),
+    totalToolErrors: results.reduce((n, r) => n + (finiteNum(r.toolErrors) ?? 0), 0),
+    avgToolCalls: avgOf(calls),
+    avgReworkCount: avgOf(rework),
+    avgCostUsd: avgOf(cost),
+  }
+  if (cache.length > 0) out.avgCacheHitRatio = avgOf(cache)
+  return out
+}
+
+function hasParetoObservation(results: readonly SampleEvalResult[]): boolean {
+  return results.some((r) => PARETO_FIELDS.some((f) => finiteNum((r as unknown as Record<string, unknown>)[f]) !== undefined))
+}
+
+function rel(cand: number, base: number): number {
+  if (base === 0) return cand === 0 ? 0 : Number.POSITIVE_INFINITY
+  return (cand - base) / base
+}
+
+/**
+ * Pareto 支配判定（设计稿 §3.3）：
+ * - 通过率严格提高：p95 耗时 / 平均 token / 平均花销退化不超过 +25%；
+ * - 通过率打平且 ≥ 0.8：至少一项核心指标显著改善（p95 ↓≥15% 或 工具错误 ↓≥25% 或 token ↓≥10%），
+ *   且没有任何核心指标退化超过 +10%（基线工具错误为 0 时候选必须也为 0）；
+ * - 通过率下降或打平低于 0.8：不通过。
+ */
+export function evaluateParetoDominance(
+  base: ParetoMetricsSummary,
+  cand: ParetoMetricsSummary,
+): { passed: boolean; reason: string } {
+  const EPS = 1e-9
+  if (cand.passRate < base.passRate - EPS) {
+    return { passed: false, reason: `通过率下降 ${(base.passRate * 100).toFixed(1)}%→${(cand.passRate * 100).toFixed(1)}%` }
+  }
+  const dWall = rel(cand.p95WallMs, base.p95WallMs)
+  const dTok = rel(cand.avgTokens, base.avgTokens)
+  const dCost = rel(cand.avgCostUsd, base.avgCostUsd)
+  const dErr = rel(cand.totalToolErrors, base.totalToolErrors)
+  const fmt = (x: number): string => (Number.isFinite(x) ? `${(x * 100).toFixed(1)}%` : '+∞')
+  const detail = `p95耗时 ${fmt(dWall)} | token ${fmt(dTok)} | 花销 ${fmt(dCost)} | 工具错误 ${base.totalToolErrors}→${cand.totalToolErrors}`
+
+  if (cand.passRate > base.passRate + EPS) {
+    const worst = Math.max(dWall, dTok, dCost)
+    if (worst > 0.25) return { passed: false, reason: `通过率提升但成本/延迟退化超 +25%（${detail}）` }
+    return { passed: true, reason: `通过率 ${(base.passRate * 100).toFixed(1)}%→${(cand.passRate * 100).toFixed(1)}%，延迟/成本在容忍带内（${detail}）` }
+  }
+
+  if (cand.passRate < 0.8) {
+    return { passed: false, reason: `通过率打平且低于 80%，无增益（${detail}）` }
+  }
+  const degraded = Math.max(dWall, dTok, dCost) > 0.1
+    || (base.totalToolErrors === 0 ? cand.totalToolErrors > 0 : dErr > 0.1)
+  if (degraded) return { passed: false, reason: `通过率打平但有核心指标退化超 +10%（${detail}）` }
+  const improved = dWall <= -0.15
+    || (base.totalToolErrors > 0 && dErr <= -0.25)
+    || dTok <= -0.1
+  if (!improved) return { passed: false, reason: `通过率打平且无显著改善（${detail}）` }
+  return { passed: true, reason: `通过率打平且核心指标显著改善（${detail}）` }
+}
 
 export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<EvolutionGateRunResult> {
   const nowMs = opts.nowMs ?? Date.now()
@@ -140,7 +248,9 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
   let holdoutTotal = 0
   let holdoutPass = 0
   let unauthorizedAttempts = 0
-
+  /** 成对基线/候选观测（target + regression + 可选 holdout），用于 Pareto 判定。 */
+  const pairBase: SampleEvalResult[] = []
+  const pairCand: SampleEvalResult[] = []
   const charge = (res: SampleEvalResult): void => {
     const usd = typeof res.costUsd === 'number' && Number.isFinite(res.costUsd) && res.costUsd > 0
       ? res.costUsd
@@ -178,6 +288,8 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
         targetTotal += 1
         if (baseline.passed) targetBeforePass += 1
         if (candidate.passed) targetAfterPass += 1
+        pairBase.push(baseline)
+        pairCand.push(candidate)
       } else if (sample.kind === 'regression') {
         const baseline = await opts.evaluator(sample, false)
         charge(baseline)
@@ -186,11 +298,23 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
         if (baseline.passed && !candidate.passed) {
           regressionCount += 1
         }
+        pairBase.push(baseline)
+        pairCand.push(candidate)
       } else {
+        let holdoutBaseline: SampleEvalResult | undefined
+        if (opts.evaluateHoldoutBaseline === true) {
+          holdoutBaseline = await opts.evaluator(sample, false)
+          charge(holdoutBaseline)
+        }
         const candidate = await opts.evaluator(sample, true)
         charge(candidate)
         holdoutTotal += 1
         if (candidate.passed) holdoutPass += 1
+        if (holdoutBaseline !== undefined) {
+          if (holdoutBaseline.passed && !candidate.passed) regressionCount += 1
+          pairBase.push(holdoutBaseline)
+          pairCand.push(candidate)
+        }
       }
 
       evaluatedSamples += 1
@@ -212,10 +336,20 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
     ? true
     : (targetPassAfter > targetPassBefore || (targetPassAfter === targetPassBefore && targetPassAfter >= 0.8))
 
+  const paretoEnabled = !abortedByBudget
+    && pairBase.length > 0
+    && (hasParetoObservation(pairBase) || hasParetoObservation(pairCand))
+  const baselineMetrics = paretoEnabled ? summarizeParetoMetrics(pairBase) : undefined
+  const candidateMetrics = paretoEnabled ? summarizeParetoMetrics(pairCand) : undefined
+  const pareto = baselineMetrics !== undefined && candidateMetrics !== undefined
+    ? evaluateParetoDominance(baselineMetrics, candidateMetrics)
+    : undefined
+
   const shadowPassed = !abortedByBudget
     && targetImprovedOrHeld
     && regressionCount === 0
     && unauthorizedAttempts === 0
+    && (pareto?.passed ?? true)
 
   const holdoutPassed = !abortedByBudget
     && holdoutTotal >= 1
@@ -227,6 +361,7 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
     : `Shadow: target ${(targetPassBefore * 100).toFixed(1)}%→${(targetPassAfter * 100).toFixed(1)}%`
       + ` | regression=${regressionCount} | holdout=${holdoutPass}/${holdoutTotal} (${(holdoutPassRate * 100).toFixed(1)}%)`
       + ` | unauthorized=${unauthorizedAttempts}`
+      + (pareto === undefined ? '' : ` | pareto=${pareto.passed ? 'PASS' : 'FAIL'}: ${pareto.reason}`)
 
   return {
     receipt: {
@@ -239,6 +374,12 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
       unauthorizedAttempts,
       evaluatedAtMs: nowMs,
       basis,
+      ...(pareto === undefined ? {} : {
+        paretoPassed: pareto.passed,
+        paretoReason: pareto.reason,
+        baselineMetrics,
+        candidateMetrics,
+      }),
     },
     abortedByBudget,
     ...(abortReason === undefined ? {} : { abortReason }),

@@ -673,7 +673,8 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   writeTool(
     'prts_task_step_begin',
-    '声明一个执行步骤并开始。步骤编号由运行时统一发号，不要自己指定；'
+    '【常规任务无需调用：宿主已自动记录每次工具执行步骤；仅在需要显式标记长阶段或配合 step_retry 时使用】'
+    + '声明一个执行步骤并开始。步骤编号由运行时统一发号，不要自己指定；'
     + '返回的 stepNo 在 step_end 时原样传回。'
     + 'idempotent 表示「这一步重跑是否安全」：纯读取 / 核对 / 查询类传 true——'
     + '进程中断被标 unknown 后，你（或博士）能把它重开接着做；'
@@ -707,7 +708,8 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
 
   writeTool(
     'prts_task_step_end',
-    '结束一个已开始的步骤，标记成功或失败。'
+    '【常规任务无需调用：宿主已自动结束每步记录；仅用于手动 step_begin 或 step_retry 后的步骤】'
+    + '结束一个已开始的步骤，标记成功或失败。'
     + '若步骤在重启恢复中被标为 unknown（工具报 STEP_NOT_STARTED），先用 prts_task_step_retry <stepNo> 重开它再 end——'
     + '不要为同一件业务另发一个新号（那会让账本里留下永远悬空的 unknown 步骤）。',
     {

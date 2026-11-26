@@ -34,7 +34,14 @@ export type AssetPhase =
   | 'retired'
   | 'rejected'
 
-export type AssetActor = { kind: 'owner' } | { kind: 'model'; sessionId: string }
+export type AssetActor =
+  | { kind: 'owner' }
+  | { kind: 'model'; sessionId: string }
+  /** 仅用于事件链落盘与重放；公开方法的 `requireActor` 不放行（防外部伪造）。 */
+  | { kind: 'system'; component: 'sentinel' | 'metabolism' }
+
+/** 哨兵自动回滚的固定常量 actor（只经 `rollbackCanaryBySentinel` 使用）。 */
+export const SENTINEL_ACTOR = { kind: 'system', component: 'sentinel' } as const
 
 export interface CapabilityManifest {
   capabilities: readonly string[]
@@ -43,7 +50,26 @@ export interface CapabilityManifest {
   sandboxTested: boolean
 }
 
+/** Pareto 多目标观测汇总（RSI Stage 1，设计稿 §3.3）。 */
+export interface ParetoMetricsSummary {
+  samples: number
+  passRate: number
+  avgWallMs: number
+  p95WallMs: number
+  avgTokens: number
+  totalToolErrors: number
+  avgToolCalls: number
+  avgReworkCount: number
+  avgCostUsd: number
+  avgCacheHitRatio?: number
+}
+
 export interface EvolutionGateReceipt {
+  /** 缺省（旧回执）视为通过；显式 false 一票否决。 */
+  paretoPassed?: boolean
+  paretoReason?: string
+  baselineMetrics?: ParetoMetricsSummary
+  candidateMetrics?: ParetoMetricsSummary
   shadowPassed: boolean
   holdoutPassed: boolean
   targetPassBefore: number
@@ -278,6 +304,7 @@ function isGateReceiptPassing(receipt: EvolutionGateReceipt | undefined): boolea
     && receipt.holdoutPassed === true
     && receipt.regressionCount === 0
     && receipt.unauthorizedAttempts === 0
+    && receipt.paretoPassed !== false
 }
 
 function applyMetaAssetEvent(
@@ -553,6 +580,41 @@ export class MetaAssetGraph {
       this.append(cur.id, cur.revision + 1, 'asset.observing', actor, { reason: why })
       return this.requireSnapshot(cur.id)
     })
+  }
+
+  /**
+   * 哨兵自动回滚：只允许软资产且处于 canary；硬资产 / active / 其他相位一律拒绝。
+   * actor 固定为 `SENTINEL_ACTOR`，写 `asset.rolled-back` 事件，并向审计链追加
+   * `asset.canary-rolled-back`。`approveAndActivate` 的 owner 约束不受影响。
+   */
+  rollbackCanaryBySentinel(
+    ref: MetaAssetRef,
+    reason: string,
+    opts: { auditLog?: AuditLog; alertId?: string; metric?: string } = {},
+  ): MetaAssetSnapshot {
+    const why = nonEmpty(reason, 'reason')
+    const updated = this.tx(() => {
+      const cur = this.mustAsset(ref)
+      if (cur.tier !== 'soft') {
+        raise('FORBIDDEN', `sentinel cannot roll back hard asset ${cur.id}`)
+      }
+      if (cur.phase !== 'canary') {
+        raise('INVALID_TRANSITION', `asset ${cur.id} is '${cur.phase}', sentinel only rolls back canary`)
+      }
+      this.append(cur.id, cur.revision + 1, 'asset.rolled-back', SENTINEL_ACTOR, { reason: why })
+      return this.requireSnapshot(cur.id)
+    })
+    const log = opts.auditLog ?? this.auditLog
+    try {
+      log?.append(SENTINEL_ACTOR, {
+        kind: 'asset.canary-rolled-back',
+        assetId: updated.id,
+        alertId: opts.alertId ?? 'sentinel',
+        metric: opts.metric ?? 'unknown',
+        reason: why,
+      })
+    } catch { /* 审计写失败不撤销已落链的回滚 */ }
+    return updated
   }
 
   rollback(actor: AssetActor, ref: MetaAssetRef, reason: string): MetaAssetSnapshot {

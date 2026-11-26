@@ -17,6 +17,7 @@ export type {
 } from './types.ts'
 export {
   MetaAssetGraph,
+  SENTINEL_ACTOR,
   type AssetActor,
   type AssetKind,
   type AssetPhase,
@@ -26,6 +27,7 @@ export {
   type MetaAssetProposal,
   type MetaAssetRef,
   type MetaAssetSnapshot,
+  type ParetoMetricsSummary,
   type StructuralSearchHit,
   type StructuralSearchOptions,
 } from './meta-graph.ts'
@@ -34,6 +36,8 @@ export {
   runEvolutionGate,
   type EvolutionGateOptions,
   type EvolutionGateRunResult,
+  evaluateParetoDominance,
+  summarizeParetoMetrics,
   type MetabolismAction,
   type MetabolismOptions,
   type MetabolismRecommendation,

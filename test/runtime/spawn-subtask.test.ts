@@ -11,7 +11,15 @@ import assert from 'node:assert/strict'
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Authority } from '../../src/authority/authority.ts'
-import { spawnSubtask, createSubtaskTool, planSubtask, resolveSubtaskReasoningEffort } from '../../src/runtime/subtask.ts'
+import {
+  applySubtaskToolPolicy,
+  createSubtaskTool,
+  DEFAULT_SUBTASK_ALLOWED_TOOLS,
+  planSubtask,
+  resolveSubtaskReasoningEffort,
+  resolveSubtaskTimeoutMs,
+  spawnSubtask,
+} from '../../src/runtime/subtask.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 interface Seen {
@@ -301,4 +309,112 @@ test('SP11 resolveSubtaskReasoningEffort 本地回环默认 low，支持 PRTS_SU
   )
   assert.equal(resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' }), undefined)
   assert.equal(resolveSubtaskReasoningEffort({}), undefined)
+})
+
+test('SP12 applySubtaskToolPolicy 按已注册工具取交集并剔除主会话账本/技能/派生工具', () => {
+  let restrictedAllow: readonly string[] | undefined
+  applySubtaskToolPolicy({
+    definitions: () => [
+      { name: 'read' },
+      { name: 'write' },
+      { name: 'pwsh' },
+      { name: 'prts_task_create' },
+      { name: 'prts_subtask' },
+      { name: 'prts_skill_adopt' },
+    ],
+    restrict: ({ allow }: { allow: readonly string[] }) => {
+      restrictedAllow = allow
+    },
+  })
+  assert.deepEqual(restrictedAllow, ['read', 'write', 'pwsh'])
+  assert.ok(!DEFAULT_SUBTASK_ALLOWED_TOOLS.includes('prts_subtask' as never))
+  assert.ok(!DEFAULT_SUBTASK_ALLOWED_TOOLS.includes('prts_task_create' as never))
+  // 无 restrict 方法的精简桩不抛错
+  applySubtaskToolPolicy({})
+})
+
+test('SP13 resolveSubtaskTimeoutMs 按显式值、本地 75s 封顶、父剩余预算与 15s 下限求解', () => {
+  assert.equal(resolveSubtaskTimeoutMs({ explicitTimeoutMs: 42_000, parentTurnStartedAtMs: 0, nowMs: 999_999 }), 42_000)
+  assert.equal(
+    resolveSubtaskTimeoutMs({
+      parentTurnTimeoutMs: 180_000,
+      env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' },
+    }),
+    75_000,
+  )
+  // 父回合 150s 已跑 95s，预留 min(25s, 30s)=25s，剩余 30s
+  assert.equal(
+    resolveSubtaskTimeoutMs({
+      parentTurnStartedAtMs: 1_000,
+      nowMs: 96_000,
+      parentTurnTimeoutMs: 150_000,
+      env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' },
+    }),
+    30_000,
+  )
+  // 父回合剩余极少时仍保留 15s 下限
+  assert.equal(
+    resolveSubtaskTimeoutMs({
+      parentTurnStartedAtMs: 1_000,
+      nowMs: 140_000,
+      parentTurnTimeoutMs: 150_000,
+      env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' },
+    }),
+    15_000,
+  )
+})
+
+test('SP14 spawnSubtask 透传 setup 裁剪工具且 verify 模式包含 VERDICT 结构要求', async () => {
+  const e = env()
+  try {
+    let sawSetup = false
+    let restrictedTo: readonly string[] | undefined
+    let prompt = ''
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'agents') return undefined
+        return {
+          async create(o: unknown) {
+            const cfg = o as { setup?: (agentCtx: { get(k: string): unknown }) => void }
+            if (typeof cfg.setup === 'function') {
+              sawSetup = true
+              cfg.setup({
+                get: (k: string) => (k === 'tools'
+                  ? {
+                      definitions: () => [{ name: 'read' }, { name: 'prts_task_create' }],
+                      restrict: ({ allow }: { allow: readonly string[] }) => { restrictedTo = allow },
+                    }
+                  : undefined),
+              })
+            }
+            return {
+              agent: {
+                status: 'idle',
+                followup(m: unknown): void {
+                  const msg = m as { content?: Array<{ text?: string }> }
+                  prompt = msg.content?.[0]?.text ?? ''
+                },
+              },
+              dispose: async (): Promise<void> => {},
+            }
+          },
+        }
+      },
+    }
+    await spawnSubtask({ ...e.deps, ctx }, '核验结果', 't14', { mode: 'verify' })
+    assert.equal(sawSetup, true)
+    assert.deepEqual(restrictedTo, ['read'])
+    assert.match(prompt, /VERDICT: PASS 或 VERDICT: FAIL/)
+  } finally { e.cleanup() }
+})
+
+test('SP15 相同显式 taskId 连续两次调用 spawnSubtask 时自动去重 sessionId，不触发主键冲突', async () => {
+  const e = env()
+  try {
+    const r1 = await spawnSubtask(e.deps, '第一次', 'dup-task')
+    const r2 = await spawnSubtask(e.deps, '第二次', 'dup-task')
+    assert.equal(r1.sessionId, 'subtask-dup-task')
+    assert.notEqual(r2.sessionId, r1.sessionId)
+    assert.match(r2.sessionId, /^subtask-dup-task-[0-9a-f]{6}$/)
+  } finally { e.cleanup() }
 })

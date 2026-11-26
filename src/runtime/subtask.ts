@@ -19,6 +19,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isWithin, realpathBestEffort, resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
 import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
+import { prematerializeLocalWriteGrant } from '../sandbox/workspace-acl.ts'
 import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
 
 export interface SubtaskPlan {
@@ -58,6 +59,84 @@ export function planSubtask(workspace: string, rawTaskId: string): SubtaskPlan {
 /** 建派生目录（幂等）。只应在 `planSubtask` 通过后调用。 */
 export function ensureSubtaskDir(plan: SubtaskPlan): void {
   mkdirSync(plan.dir, { recursive: true })
+  if (process.platform === 'win32' && process.env.PRTS_SANDBOX_BACKEND !== 'appcontainer') {
+    try {
+      prematerializeLocalWriteGrant(plan.dir)
+    } catch { /* 缺少 WO 或测试受限目录时不阻断建目录 */ }
+  }
+}
+
+export const DEFAULT_SUBTASK_ALLOWED_TOOLS = [
+  'read',
+  'write',
+  'edit',
+  'glob',
+  'grep',
+  'working_directory',
+  'pwsh',
+  'bash',
+  'prts_artifact_check',
+] as const
+
+type SubtaskScopedTools = {
+  restrict?: (filter: { allow: readonly string[] }) => unknown
+  definitions?: () => Array<{ name?: unknown }>
+}
+
+/**
+ * 收窄子会话工具面，剔除账本/技能/意图/派生等仅属主会话的工具。
+ * 与已注册工具名取交集，避免 win32 缺 `bash`、非 win32 缺 `pwsh` 或精简桩抛 `ToolNotFoundError`。
+ */
+export function applySubtaskToolPolicy(scoped: unknown, allowed?: readonly string[]): void {
+  const service = scoped as SubtaskScopedTools | null | undefined
+  if (typeof service?.restrict !== 'function') return
+  const candidate = allowed ?? DEFAULT_SUBTASK_ALLOWED_TOOLS
+  let allow: string[]
+  if (typeof service.definitions === 'function') {
+    const registered = new Set(
+      service.definitions()
+        .map((d) => (typeof d?.name === 'string' ? d.name : ''))
+        .filter((n) => n !== ''),
+    )
+    allow = candidate.filter((name) => registered.has(name))
+  } else {
+    allow = [...candidate]
+  }
+  try {
+    service.restrict({ allow })
+  } catch (error) {
+    console.error(`[prts] subtask: tools.restrict failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+export interface SubtaskTimeoutOptions {
+  explicitTimeoutMs?: number
+  parentTurnStartedAtMs?: number
+  parentTurnTimeoutMs?: number
+  nowMs?: number
+  env?: NodeJS.ProcessEnv
+}
+
+/**
+ * 计算子任务等待收敛超时：优先显式覆盖，其次受父回合剩余时间（预留收尾窗口）与本地 75s 上限约束。
+ */
+export function resolveSubtaskTimeoutMs(opts: SubtaskTimeoutOptions = {}): number {
+  if (opts.explicitTimeoutMs !== undefined) return opts.explicitTimeoutMs
+  const env = opts.env ?? process.env
+  const rawTurn = opts.env?.PRTS_TURN_TIMEOUT_MS
+  const parsedTurn = rawTurn === undefined ? Number.NaN : Number(rawTurn)
+  const parentBudget = opts.parentTurnTimeoutMs
+    ?? (Number.isFinite(parsedTurn) && parsedTurn > 0 ? Math.floor(parsedTurn) : resolveTurnTimeoutMs())
+  const rawOverride = env.PRTS_SUBTASK_TIMEOUT_MS
+  const override = rawOverride === undefined ? Number.NaN : Number(rawOverride)
+  const baseCap = Number.isFinite(override) && override > 0
+    ? Math.floor(override)
+    : (isLocalLoopbackBaseUrl(env.DEEPSEEK_BASE_URL) ? Math.min(parentBudget, 75_000) : parentBudget)
+  if (opts.parentTurnStartedAtMs === undefined) return baseCap
+  const elapsed = Math.max(0, (opts.nowMs ?? Date.now()) - opts.parentTurnStartedAtMs)
+  const reserve = Math.min(25_000, Math.floor(parentBudget * 0.2))
+  const remaining = parentBudget - elapsed - reserve
+  return Math.max(15_000, Math.min(baseCap, remaining))
 }
 
 // ── 编排层 ─────────────────────────────────────────────────────────────
@@ -71,8 +150,12 @@ export interface SpawnSubtaskDeps {
   parentSessionId: string
   provider: string
   model: string
-  /** 等子会话收敛的上限，默认 120s（与 runChat 的 waitIdle 默认一致）。 */
+  /** 等子会话收敛的上限，默认由 `resolveSubtaskTimeoutMs` 计算。 */
   timeoutMs?: number
+  /** 读取父会话当前回合起点，用于按剩余预算裁剪子任务超时。 */
+  parentTurnStartedAtMs?: (sessionId: string) => number | undefined
+  /** 子会话允许的工具白名单；缺省使用 `DEFAULT_SUBTASK_ALLOWED_TOOLS`。 */
+  allowedTools?: readonly string[]
   /**
    * 等摘要正文落盘的上限，默认 30s。
    *
@@ -121,6 +204,8 @@ function buildSubtaskPrompt(
     header.push(
       '独立核验纪律: 系统已启用 Clean-Room 读隔离，不得依赖被隔离的求解源码；'
       + '请用独立算法/解析式/守恒律复算给定产物并给出明确结论与误差数据。',
+      '输出格式: 最终回复不超过 15 行，首行必须为 VERDICT: PASS 或 VERDICT: FAIL，'
+      + '随后仅列独立复算关键数值、误差与差异项。',
     )
   }
   header.push(
@@ -193,7 +278,12 @@ export async function spawnSubtask(
   )
 
   const taskId = rawTaskId ?? randomUUID().replace(/-/g, '').slice(0, 12)
-  const plan = planSubtask(deps.workspace, taskId)
+  let plan = planSubtask(deps.workspace, taskId)
+  const existingSessions = deps.authority.auditLog?.listSessions?.()
+  if (existingSessions !== undefined && existingSessions.some((s) => s.sessionId === plan.sessionId)) {
+    const retryId = `${taskId.slice(0, 57)}-${randomUUID().replace(/-/g, '').slice(0, 6)}`
+    plan = planSubtask(deps.workspace, retryId)
+  }
   ensureSubtaskDir(plan)
 
   const agents = deps.ctx.get('agents') as { create(o: unknown): Promise<AgentHandleLike> } | undefined
@@ -226,6 +316,13 @@ export async function spawnSubtask(
         model: deps.model,
         ...(subtaskEffort === undefined ? {} : { reasoningEffort: subtaskEffort }),
       },
+      ...(process.env.PRTS_SUBTASK_TOOLS === 'off'
+        ? {}
+        : {
+            setup: (agentCtx: { get(name: string): unknown }): void => {
+              applySubtaskToolPolicy(agentCtx.get('tools'), deps.allowedTools)
+            },
+          }),
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)
@@ -241,7 +338,11 @@ export async function spawnSubtask(
       content: [{ type: 'text', text: promptText }],
       source: { kind: 'user' },
     }))
-    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? resolveTurnTimeoutMs())
+    const timeoutMs = resolveSubtaskTimeoutMs({
+      explicitTimeoutMs: deps.timeoutMs,
+      parentTurnStartedAtMs: deps.parentTurnStartedAtMs?.(deps.parentSessionId),
+    })
+    const settled = await waitIdle(handle.agent, timeoutMs)
     if (!settled) throw new Error('subtask: 子会话未在时限内收敛')
     // 摘要落盘晚于回合收敛，而且**晚多久不确定**：实测健康检查子会话的正文比
     // waitIdle 返回晚 3.6 秒。旧实现是固定 30×100ms 窗口，到点即放弃——晚到就返回

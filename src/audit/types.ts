@@ -9,7 +9,7 @@ export type AuditActor =
    * 单列一个 component 而不是复用 `plugin`——「她自己在无人时说的话」与
    * 「第三方插件做的事」在追责时不是同一件事。
    */
-  | { kind: 'system'; component: 'authority' | 'stop' | 'supervisor' | 'integrity' | 'deletion' | 'clock' | 'devices' }
+  | { kind: 'system'; component: 'authority' | 'stop' | 'supervisor' | 'integrity' | 'deletion' | 'clock' | 'devices' | 'sentinel' }
 
 /** 形如 'tool:pwsh'、'fs.write:C:\\path'、'net:example.com'；本组件只校验非空。 */
 export type Capability = string
@@ -54,6 +54,8 @@ export type AuditEvent =
     capabilities: string[]
     basis: string
   }
+  /** RSI Stage 1：哨兵在 canary 期自动回滚软资产（不含硬资产，仅 critical 告警触发）。 */
+  | { kind: 'asset.canary-rolled-back'; assetId: string; alertId: string; metric: string; reason: string }
   /** P3-d：物理设备目标状态设定或安全联锁回退。 */
   | { kind: 'device.desired-set'; deviceId: string; desiredStateHash: string; riskLevel: string }
   | { kind: 'device.fail-safe-triggered'; deviceId: string; reason: string }

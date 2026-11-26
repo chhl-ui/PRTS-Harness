@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  classifyLocalStepPhase,
   installAnthropicSseCompat,
   isAnthropicMessagesUrl,
   isLocalLoopbackBaseUrl,
@@ -208,4 +209,87 @@ test('ASC5 installAnthropicSseCompat 仅改写本地回环 /v1/messages 请求�
   } finally {
     dispose()
   }
+})
+
+test('ASC6 classifyLocalStepPhase 与 normalizeAnthropicRequestBody 按步态自适应收紧 thinking budget', () => {
+  const wrapReq = (messages: unknown[]) => JSON.stringify({
+    model: 'sage-a1.5-q4',
+    max_tokens: 16384,
+    thinking: { type: 'enabled' },
+    output_config: { effort: 'high' },
+    messages,
+  })
+
+  // 1) verifying 工作台 -> closing (192)
+  const verifyingMsgs = [
+    { role: 'user', content: [{ type: 'text', text: '[当前任务工作台]\n任务: t1 | 阶段: verifying | 工作区: C:\\ws' }] },
+  ]
+  assert.equal(classifyLocalStepPhase(verifyingMsgs), 'closing')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(verifyingMsgs), {})).thinking.budget_tokens, 192)
+
+  // 2) prts_task_claim_done 成功 -> closing (192)
+  const claimDoneMsgs = [
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'c1', name: 'prts_task_claim_done', input: {} }],
+    },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' }],
+    },
+  ]
+  assert.equal(classifyLocalStepPhase(claimDoneMsgs), 'closing')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(claimDoneMsgs), {})).thinking.budget_tokens, 192)
+
+  // 3) prts_task_add_evidence 成功 -> evidence-ready (384)
+  const evOkMsgs = [
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'e1', name: 'prts_task_add_evidence', input: {} }],
+    },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'e1', is_error: false, content: 'ok' }],
+    },
+  ]
+  assert.equal(classifyLocalStepPhase(evOkMsgs), 'evidence-ready')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(evOkMsgs), {})).thinking.budget_tokens, 384)
+
+  // 4) prts_task_add_evidence 报错 -> default (1024)
+  const evErrMsgs = [
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'e2', name: 'prts_task_add_evidence', input: {} }],
+    },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'e2', is_error: true, content: 'err' }],
+    },
+  ]
+  assert.equal(classifyLocalStepPhase(evErrMsgs), 'default')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(evErrMsgs), {})).thinking.budget_tokens, 1024)
+
+  // 5) >=4 轮无错 tool_result -> follow-up (640)；末轮有 is_error -> default (1024)
+  const fourTurnMsgs = [
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x1', is_error: false, content: 'ok' }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x2', is_error: false, content: 'ok' }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x3', is_error: false, content: 'ok' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'x4', name: 'pwsh', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x4', is_error: false, content: 'ok' }] },
+  ]
+  assert.equal(classifyLocalStepPhase(fourTurnMsgs), 'follow-up')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(fourTurnMsgs), {})).thinking.budget_tokens, 640)
+
+  const fourTurnErrMsgs = [
+    ...fourTurnMsgs.slice(0, 4),
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x4', is_error: true, content: 'boom' }] },
+  ]
+  assert.equal(classifyLocalStepPhase(fourTurnErrMsgs), 'default')
+  assert.equal(JSON.parse(normalizeAnthropicRequestBody(wrapReq(fourTurnErrMsgs), {})).thinking.budget_tokens, 1024)
+
+  // 6) 显式环境变量覆盖优先于自适应收紧
+  assert.equal(
+    JSON.parse(normalizeAnthropicRequestBody(wrapReq(claimDoneMsgs), { PRTS_LOCAL_THINKING_BUDGET: '900' })).thinking.budget_tokens,
+    900,
+  )
 })

@@ -219,6 +219,12 @@ function validateEvent(e: AuditEvent): void {
       nonEmpty(e.desiredStateHash, 'desiredStateHash')
       nonEmpty(e.riskLevel, 'riskLevel')
       return
+    case 'asset.canary-rolled-back':
+      nonEmpty(e.assetId, 'assetId')
+      nonEmpty(e.alertId, 'alertId')
+      nonEmpty(e.metric, 'metric')
+      nonEmpty(e.reason, 'reason')
+      return
     case 'device.fail-safe-triggered':
       nonEmpty(e.deviceId, 'deviceId')
       nonEmpty(e.reason, 'reason')

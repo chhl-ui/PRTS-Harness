@@ -202,6 +202,7 @@ function targetRef(deps: ChatDeps, id: string, sessionId: string): { id: never; 
 
 /** 验收/驳回 → 情绪（DESIGN-05）与经验事实（DESIGN-08）。 */
 function recordOutcomeEmotion(deps: ChatDeps, taskId: string, kind: 'accept' | 'reject', reason: string): void {
+  try { deps.onTaskOutcome?.(taskId, kind === 'accept') } catch { /* 归因失败不影响裁决 */ }
   let selected: OutcomeMoodSelection | null = null
   let experienceSkills: ExperienceSkill[] = []
   if (deps.skills !== undefined) {

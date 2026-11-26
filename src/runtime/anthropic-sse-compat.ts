@@ -157,6 +157,105 @@ const EFFORT_THINKING_BUDGET: Record<string, number> = {
   max: 3072,
 }
 
+export type LocalStepPhase = 'default' | 'follow-up' | 'evidence-ready' | 'closing'
+
+function extractTextFromBlocks(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  let out = ''
+  for (const item of content) {
+    if (item !== null && typeof item === 'object' && (item as { type?: unknown }).type === 'text') {
+      const t = (item as { text?: unknown }).text
+      if (typeof t === 'string') out += `${t}\n`
+    }
+  }
+  return out
+}
+
+/**
+ * 根据请求消息尾部判断当前本地推理所处步态：
+ * - `closing`：任务已进入 `verifying`，或刚成功调用 `prts_task_claim_done`/`prts_task_block`；
+ * - `evidence-ready`：刚成功调用 `prts_task_add_evidence` 且无工具报错；
+ * - `follow-up`：整段对话已有 ≥4 轮含 `tool_result` 的用户轮次且末轮工具全无报错；
+ * - `default`：其余常规探索/推导/报错返工步态。
+ */
+export function classifyLocalStepPhase(messages: unknown): LocalStepPhase {
+  if (!Array.isArray(messages) || messages.length === 0) return 'default'
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i] as { role?: unknown } | null | undefined
+    if (m?.role === 'user') {
+      lastUserIdx = i
+      break
+    }
+  }
+  if (lastUserIdx < 0) return 'default'
+
+  const lastUser = messages[lastUserIdx] as { content?: unknown }
+  const userText = extractTextFromBlocks(lastUser.content)
+  if (userText.includes('[当前任务工作台]') && userText.includes('阶段: verifying')) {
+    return 'closing'
+  }
+
+  let prevAssistantIdx = -1
+  for (let i = lastUserIdx - 1; i >= 0; i--) {
+    const m = messages[i] as { role?: unknown } | null | undefined
+    if (m?.role === 'assistant') {
+      prevAssistantIdx = i
+      break
+    }
+  }
+  if (prevAssistantIdx < 0 || !Array.isArray(lastUser.content)) return 'default'
+
+  const prevAssistant = messages[prevAssistantIdx] as { content?: unknown }
+  if (!Array.isArray(prevAssistant.content)) return 'default'
+
+  const toolNamesById = new Map<string, string>()
+  for (const block of prevAssistant.content) {
+    if (block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_use') {
+      const b = block as { id?: unknown; name?: unknown }
+      if (typeof b.id === 'string' && typeof b.name === 'string') {
+        toolNamesById.set(b.id, b.name)
+      }
+    }
+  }
+  if (toolNamesById.size === 0) return 'default'
+
+  let hasAnyError = false
+  let hasClosingOk = false
+  let hasEvidenceOk = false
+  for (const block of lastUser.content) {
+    if (block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_result') {
+      const b = block as { tool_use_id?: unknown; is_error?: unknown }
+      const isErr = b.is_error === true
+      if (isErr) hasAnyError = true
+      if (typeof b.tool_use_id === 'string') {
+        const name = toolNamesById.get(b.tool_use_id)
+        if (!isErr && (name === 'prts_task_claim_done' || name === 'prts_task_block')) {
+          hasClosingOk = true
+        } else if (!isErr && name === 'prts_task_add_evidence') {
+          hasEvidenceOk = true
+        }
+      }
+    }
+  }
+
+  if (hasClosingOk) return 'closing'
+  if (hasEvidenceOk && !hasAnyError) return 'evidence-ready'
+  if (!hasAnyError) {
+    let toolResultTurns = 0
+    for (const msg of messages) {
+      const m = msg as { role?: unknown; content?: unknown } | null | undefined
+      if (m?.role === 'user' && Array.isArray(m.content)
+        && m.content.some((b) => b !== null && typeof b === 'object' && (b as { type?: unknown }).type === 'tool_result')) {
+        toolResultTurns += 1
+      }
+    }
+    if (toolResultTurns >= 4) return 'follow-up'
+  }
+  return 'default'
+}
+
 /**
  * 为本地回环 Anthropic `/v1/messages` 请求体补齐 `thinking.budget_tokens`：
  * `dsh-llm-deepseek` 把 `reasoningEffort` 序列化为 `output_config.effort`，而 `llama-server`
@@ -187,9 +286,13 @@ export function normalizeAnthropicRequestBody(
   }
 
   let budget: number | undefined
+  let hasExplicitOverride = false
   if (overrideRaw !== undefined && overrideRaw !== '') {
     const n = Number(overrideRaw)
-    if (Number.isFinite(n) && n > 0) budget = Math.floor(n)
+    if (Number.isFinite(n) && n > 0) {
+      budget = Math.floor(n)
+      hasExplicitOverride = true
+    }
   }
   if (budget === undefined) {
     const outCfg = body.output_config
@@ -197,6 +300,12 @@ export function normalizeAnthropicRequestBody(
       ? String((outCfg as { effort?: unknown }).effort ?? 'high').toLowerCase()
       : 'high'
     budget = EFFORT_THINKING_BUDGET[effort] ?? 1024
+  }
+  if (!hasExplicitOverride) {
+    const phase = classifyLocalStepPhase(body.messages)
+    if (phase === 'closing') budget = Math.min(budget, 192)
+    else if (phase === 'evidence-ready') budget = Math.min(budget, 384)
+    else if (phase === 'follow-up') budget = Math.min(budget, 640)
   }
 
   const rawMax = body.max_tokens

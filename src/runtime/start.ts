@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { attachErrorReporter } from './error-report.ts'
 import { createEmotionSignals } from './emotion-signals.ts'
 import { AppContainerSandboxProvider, appContainerProfileName } from '../sandbox/provider.ts'
-import { ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContainer } from '../sandbox/workspace-acl.ts'
+import { ensureWorkspaceWriteOwner, prematerializeLocalWriteGrant, protectSubpathLocal, protectSubpathAppContainer } from '../sandbox/workspace-acl.ts'
 import { readIsolationWarning } from '../sandbox/backend-warning.ts'
 import { deriveAppContainerSid } from '../sandbox/appcontainer.ts'
 import { DEFAULT_READ_ONLY_SUBPATHS } from '../authority/index.ts'
@@ -108,6 +108,9 @@ import { attachPersonaSection } from './persona-section.ts'
 import { createDeviceTwinRegistry, type DeviceTwinRegistry } from '../devices/index.ts'
 import { createVoiceBridge, type VoiceBridge } from './voice-bridge.ts'
 import { createClosureSentinel, type ClosureSentinel } from './closure-sentinel.ts'
+import { priceOf as episodePriceOf } from '../cost/index.ts'
+import { attachEpisodeRecorder, EpisodeStore, resolveEpisodePrivacyTier, type EpisodeRecorder } from './episode-recorder.ts'
+import { attachMetaAssetInjection, enforceSentinelCanaryRollback, type MetaAssetInjection } from './meta-asset-inject.ts'
 
 export interface StartRuntimeOptions {
   configPath: string
@@ -132,6 +135,7 @@ export interface StartRuntimeOptions {
    */
   aclOps?: {
     ensureWO?: typeof ensureWorkspaceWriteOwner
+    prematerializeLocal?: typeof prematerializeLocalWriteGrant
     protectLocal?: typeof protectSubpathLocal
     protectAC?: typeof protectSubpathAppContainer
   }
@@ -261,6 +265,11 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   priestessNotes?: PriestessNoteStore
   /** P3-b 跨领域方法论与演进资产图谱。 */
   metaAssets?: MetaAssetGraph
+  /** RSI Stage 1：黑匣子库（打不开时为 undefined）。 */
+  episodes?: EpisodeStore
+  /** RSI Stage 1：演进资产瞬态注入与任务终态归因（无资产库时为 undefined）。 */
+  metaAssetInjection?: MetaAssetInjection
+  episodeRecorder?: EpisodeRecorder
   /** P3-d 物理设备 Digital Twin 注册表。 */
   devices: DeviceTwinRegistry
   /** P3-c 语音 Barge-in 协议桥接。 */
@@ -307,6 +316,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   // 但 warn 出管理员要执行的确切命令。
   const aclOps = {
     ensureWO: o.aclOps?.ensureWO ?? ensureWorkspaceWriteOwner,
+    prematerializeLocal: o.aclOps?.prematerializeLocal ?? prematerializeLocalWriteGrant,
     protectLocal: o.aclOps?.protectLocal ?? protectSubpathLocal,
     protectAC: o.aclOps?.protectAC ?? protectSubpathAppContainer,
   }
@@ -319,6 +329,14 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
         + `——shell 在该 workspace 上可能起不来。管理员可执行：`
         + `icacls "${o.workspace}" /grant "%USERNAME%:(OI)(CI)(WO)"`
         + `（或换用 PRTS_SANDBOX_BACKEND=appcontainer）。`,
+      )
+    }
+    try {
+      aclOps.prematerializeLocal(o.workspace)
+    } catch (error) {
+      console.warn(
+        `[prts] workspace local AclWriteGrant 预物化失败：${error instanceof Error ? error.message : String(error)}`
+        + '（将回落至首次 shell 懒物化）。',
       )
     }
   }
@@ -1104,7 +1122,7 @@ async function wireBootedRuntime(params: {
     ...(memory === undefined ? {} : { memory }),
     onReceipt: (sid, r) => ownerUiReceipts.enqueue(sid, r),
   })
-  const closureSentinel: ClosureSentinel = createClosureSentinel({
+  const baseClosureSentinel: ClosureSentinel = createClosureSentinel({
     ...(memory === undefined ? {} : {
       injectionRecords: (limit) => memory.injectionRecords({ limit }),
       worldStates: () => memory.listWorldStates({ includeRetired: true, limit: 500 }),
@@ -1115,6 +1133,19 @@ async function wireBootedRuntime(params: {
     }),
     silenceBudget,
   })
+  // RSI Stage 1：哨兵 critical（cache-hit-drop / tier1-drift / assembly-drop-rate）时
+  // 自动回滚 canary 软资产；硬资产与 active 资产不受影响。回滚失败不影响健康报告本身。
+  const closureSentinel: ClosureSentinel = {
+    evaluate(thresholds) {
+      const report = baseClosureSentinel.evaluate(thresholds)
+      if (metaAssets !== undefined) {
+        try {
+          enforceSentinelCanaryRollback(report, metaAssets, { auditLog: authority.auditLog })
+        } catch { /* 观测副作用失败不影响报告 */ }
+      }
+      return report
+    },
+  }
 
   // V1-09：模型侧全套七个动作（2026-11-09 放开，见 skills/store.ts 头注释）。
   // 放开的前提是技能不授予权限——注入的只是建议文本，真正拦得住模型的是 K2a 守卫；
@@ -1139,6 +1170,7 @@ async function wireBootedRuntime(params: {
     // 模型名跟随 profile：PRTS_LLM_MODEL 由 profileEnv 注入（strata 时指向本地模型），
     // 未设时回落官方默认——与 chat.ts 的取法一致。
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    parentTurnStartedAtMs: (sid) => ledgerHooks.turnStartedAtMs(sid),
   })
 
   // V1-09 第二半：已采用的技能按当前问题推进上下文。只注入 `active`——
@@ -1151,6 +1183,41 @@ async function wireBootedRuntime(params: {
     },
     { store: skills, taskForSession: (sid) => ledger.taskForSession(sid) },
   )
+
+  // RSI Stage 1：演进资产（active / canary 软资产）按问题结构瞬态注入（meta-asset-* → Tier 3 尾块）。
+  const metaAssetInjection = metaAssets === undefined || process.env.PRTS_META_ASSET_INJECT === 'off'
+    ? undefined
+    : attachMetaAssetInjection(
+      ctx as unknown as {
+        on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
+      },
+      { graph: metaAssets, taskForSession: (sid) => ledger.taskForSession(sid) },
+    )
+  // RSI Stage 1：黑匣子。默认 privacyTier='private'（真实博士对话不得流出到诊断）。
+  let episodes: EpisodeStore | undefined
+  try {
+    episodes = EpisodeStore.open(process.env.PRTS_EPISODES_DB ?? join(o.dataRoot, 'episodes.sqlite'))
+  } catch (error) {
+    console.error(`[prts] episodes store unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const episodeRecorder = episodes === undefined || process.env.PRTS_EPISODES === 'off'
+    ? undefined
+    : attachEpisodeRecorder({
+      ctx: ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
+      ...(events === undefined ? {} : { events }),
+      store: episodes,
+      modelProfileId: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+      privacyTier: resolveEpisodePrivacyTier(process.env.PRTS_EPISODE_PRIVACY_TIER),
+      taskForSession: (sid) => ledger.taskForSession(sid),
+      priceUsd: (u) => episodePriceOf(u, costPrice),
+      getInjectedAssetIds: (sid) => metaAssetInjection?.injectedAssetIdsForSession(sid) ?? [],
+    })
+  // 回合结束时若存在 canary 软资产，顺手跑一次哨兵守护（自动回滚在 evaluate 内完成）。
+  const detachSentinelGuard = metaAssets === undefined ? undefined : events?.on('agent/turn-stopping', () => {
+    try {
+      if (metaAssets!.list({ phase: 'canary' }).length > 0) closureSentinel.evaluate()
+    } catch { /* 守护失败不影响对话 */ }
+  })
 
   // V1-05 表达层：当前情绪作为一句提示推进上下文。注入正文里写死了
   // 「不得改变任何事实性回答」——机制层已保证一半（情感库不参与检索），
@@ -1842,6 +1909,9 @@ async function wireBootedRuntime(params: {
     silenceBudget,
     priestessNotes,
     metaAssets,
+    episodes,
+    metaAssetInjection,
+    episodeRecorder,
     devices,
     voiceBridge,
     closureSentinel,
@@ -1888,6 +1958,10 @@ async function wireBootedRuntime(params: {
       artifactTools.dispose()
       subtaskTool.dispose()
       skillInjection?.dispose()
+      detachSentinelGuard?.()
+      episodeRecorder?.dispose()
+      metaAssetInjection?.dispose()
+      episodes?.close()
       metaAssets?.close()
       skills?.close()
       kb?.close()

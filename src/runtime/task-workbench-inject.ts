@@ -33,6 +33,30 @@ function oneLine(text: string, maxChars: number): string {
   return `${flat.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
+const IGNORED_INPUT_DIRS = new Set(['.git', '.prts-subtask', 'node_modules', 'out', 'archive'])
+
+function detectWorkspaceInputs(workspace: string): { entries: string[]; total: number } {
+  const all: string[] = []
+  try {
+    const top = readdirSync(workspace, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const ent of top) {
+      if (ent.isDirectory()) {
+        if (IGNORED_INPUT_DIRS.has(ent.name)) continue
+        try {
+          const children = readdirSync(join(workspace, ent.name), { withFileTypes: true })
+            .sort((a, b) => a.name.localeCompare(b.name))
+          for (const child of children) {
+            if (child.isFile()) all.push(`${ent.name}/${child.name}`)
+          }
+        } catch { /* 子目录不可读时静默跳过 */ }
+      } else if (ent.isFile()) {
+        all.push(ent.name)
+      }
+    }
+  } catch { /* 工作区不可读时静默跳过 */ }
+  return { entries: all.slice(0, 16), total: all.length }
+}
+
 function detectWorkspaceOutputs(workspace: string): string[] {
   const found: string[] = []
   for (const dir of ['out', 'archive']) {
@@ -65,6 +89,7 @@ export function attachTaskWorkbenchInjection(
 
       const steps = deps.ledger.steps(task.id)
       const evidence = deps.ledger.evidence(task.id)
+      const inputs = detectWorkspaceInputs(deps.workspace)
       const outputs = detectWorkspaceOutputs(deps.workspace)
       const evSummary = evidence.length === 0
         ? '尚未登记'
@@ -80,6 +105,10 @@ export function attachTaskWorkbenchInjection(
         `目标: ${oneLine(task.objective, 240)}`,
         `账本进度: 已记 ${steps.length} 步 | 已登记证据 ${evidence.length} 件（${evSummary}）`,
       ]
+      if (inputs.entries.length > 0) {
+        const suffix = inputs.total > inputs.entries.length ? ` 等共 ${inputs.total} 项` : ''
+        lines.push(`工作区输入文件: ${inputs.entries.join(', ')}${suffix}`)
+      }
       if (outputs.length > 0) {
         lines.push(`工作区已有产物: ${outputs.join(', ')}`)
       }
@@ -115,12 +144,23 @@ export function attachTaskWorkbenchInjection(
             + '若核心产物已复核通过，请立即调用 prts_task_add_evidence（repro 未用字段请直接省略）并调用 prts_task_claim_done，不要反复微调或长篇推演。',
           )
         }
+        if (evidence.length > 0) {
+          lines.push(
+            `待声明完成: 已登记 ${evidence.length} 件证据；若任务要求已全部满足，请直接调用 prts_task_claim_done 收尾。`,
+          )
+        }
         lines.push(
           '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
+          + '宿主已自动记录执行步骤，切勿手动调用 prts_task_step_begin/prts_task_step_end；'
           + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM）；'
           + '写完 .xlsx/.docx/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
           + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
           + '（遇缺条件/无法完成时调用 prts_task_block）。',
+        )
+      } else if (task.phase === 'verifying') {
+        lines.push(
+          '收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本；'
+          + '请直接用简洁要点向用户汇报核心结果、产物路径与核验结论并立即结束本轮回复。',
         )
       }
 

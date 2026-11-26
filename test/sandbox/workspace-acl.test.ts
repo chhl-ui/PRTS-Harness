@@ -5,18 +5,18 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { workspaceWriteSid } from '@deepseek-ai/dsh-sandbox-windows-acl'
+import { AclWriteGrant, workspaceWriteSid } from '@deepseek-ai/dsh-sandbox-windows-acl'
 import { startRuntime } from '../../src/runtime/start.ts'
 import { scriptedLlmPlugin } from '../support/scripted-llm.ts'
 import { runTurn } from '../support/drive.ts'
 import { deriveAppContainerSid } from '../../src/sandbox/appcontainer.ts'
 import {
-  aclChildEnv, ensureWorkspaceWriteOwner, protectSubpathLocal, protectSubpathAppContainer, readAcl,
+  aclChildEnv, ensureWorkspaceWriteOwner, prematerializeLocalWriteGrant, protectSubpathLocal, protectSubpathAppContainer, readAcl,
   type AclOutcome,
 } from '../../src/sandbox/workspace-acl.ts'
 import { appContainerProfileName } from '../../src/sandbox/provider.ts'
@@ -345,4 +345,45 @@ test('T10 .git 是 junction：两后端 protect 都 throw，目标 ACL 不变', 
   await assert.rejects(() => protectSubpathLocal(ws, '.git'), /reparse|junction|symlink/i)
   await assert.rejects(() => protectSubpathAppContainer(ws, '.git', CSID), /reparse|junction|symlink/i)
   assert.deepEqual(await readAcl(target), snapBefore, 'junction 目标 ACL 不得被改动')
+})
+
+test('T14 prematerializeLocalWriteGrant 幂等预物化且防止后续 AclWriteGrant 抬升文件 ctime', async () => {
+  const ws = newWs('premat', false)
+  assert.equal(prematerializeLocalWriteGrant(ws, { platform: 'linux' }), 'skipped')
+  assert.equal(prematerializeLocalWriteGrant(join(ws, 'missing-dir')), 'absent')
+
+  const calls: Array<{ path: string; standing?: boolean; disposed: boolean }> = []
+  const outMock = prematerializeLocalWriteGrant(ws, {
+    platform: 'win32',
+    grantFactory: () => {
+      const rec = { path: '', standing: undefined as boolean | undefined, disposed: false }
+      calls.push(rec)
+      return {
+        add(p: string, standing?: boolean) { rec.path = p; rec.standing = standing },
+        dispose() { rec.disposed = true },
+      }
+    },
+  })
+  assert.equal(outMock, 'applied')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.path, realpathSync.native(ws))
+  assert.equal(calls[0]!.standing, true)
+  assert.equal(calls[0]!.disposed, true)
+
+  if (process.platform === 'win32') {
+    await ensureWorkspaceWriteOwner(ws)
+    const f = join(ws, 'sample.txt')
+    writeFileSync(f, 'hello', 'utf8')
+    assert.equal(prematerializeLocalWriteGrant(ws), 'applied')
+    const ctimeAfterPremat = statSync(f, { bigint: true }).ctimeNs
+    const canonical = realpathSync.native(ws)
+    const grant = AclWriteGrant.create(workspaceWriteSid(canonical))
+    try {
+      grant.add(canonical, true)
+    } finally {
+      grant.dispose()
+    }
+    const ctimeAfterSecondAdd = statSync(f, { bigint: true }).ctimeNs
+    assert.equal(ctimeAfterSecondAdd, ctimeAfterPremat, '预物化后二次 grant.add 不得再抬升文件 ctimeNs')
+  }
 })

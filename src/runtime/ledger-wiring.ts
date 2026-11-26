@@ -39,6 +39,7 @@ export interface LedgerHooksDeps {
 
 export interface LedgerHooks {
   consumeLoopHint(sessionId: string): LoopHintEvent | undefined
+  turnStartedAtMs(sessionId: string): number | undefined
   dispose(): void
 }
 
@@ -215,6 +216,7 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
 
   return {
     consumeLoopHint: (sessionId: string): LoopHintEvent | undefined => toolLoopGuard.consumeHint(sessionId),
+    turnStartedAtMs: (sessionId: string): number | undefined => turnUsage.get(sessionId)?.startedAtMs,
     dispose() {
       offToolExecute()
       offToolResult?.()

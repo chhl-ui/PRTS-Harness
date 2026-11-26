@@ -63,6 +63,8 @@ export interface OwnerChatApp {
   distillSessionCards?: (sessionId: string) => Promise<SessionDistillRow | undefined>
   /** 模型后端探活（回合停滞时用）；未提供则不探，只给通用提示。 */
   probeModelBackend?: () => Promise<ModelBackendStatus>
+  /** RSI Stage 1：演进资产瞬态注入句柄（验收/驳回时回写归因）。 */
+  metaAssetInjection?: { recordTaskOutcome(taskId: string, success: boolean, sessionId?: string): unknown }
 }
 
 /** builder 需要的终端子集；`createTerminalServer()` 的返回值结构上满足它。 */
@@ -142,6 +144,11 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     backgroundActors: app.backgroundActors,
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
+    ...(app.metaAssetInjection === undefined ? {} : {
+      onTaskOutcome: (taskId: string, success: boolean, sid?: string) => {
+        app.metaAssetInjection!.recordTaskOutcome(taskId, success, sid)
+      },
+    }),
     onSessionChange,
     onSessionEnd,
     onSessionRollover: resolvedRollover,

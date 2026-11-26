@@ -23,7 +23,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { workspaceWriteSid } from '@deepseek-ai/dsh-sandbox-windows-acl'
+import { AclWriteGrant, workspaceWriteSid } from '@deepseek-ai/dsh-sandbox-windows-acl'
 
 export type AclOutcome = 'applied' | 'already' | 'absent' | 'skipped'
 export type AclExec = (argv: string[], env?: Record<string, string>) => Promise<{ code: number; out: string }>
@@ -145,6 +145,33 @@ export async function ensureWorkspaceWriteOwner(ws: string, o?: AclOpts): Promis
     throw new Error(`workspace-acl：WO 授权读回不符 ${ws}——未见当前用户 ${u.sid} 的 TakeOwnership 允许`)
   }
   console.error(`[prts] 已为 workspace 授予当前用户 WRITE_OWNER：${ws}`)
+  return 'applied'
+}
+
+export interface PrematerializeGrantOpts {
+  platform?: NodeJS.Platform
+  grantFactory?: (sid: string) => { add(path: string, standing?: boolean): void; dispose(): void }
+}
+
+/**
+ * local 后端：启动期/建子目录期预物化常驻 `AclWriteGrant`。
+ *
+ * 根因：DSH 的 `materializeAclGrant()` 懒执行于首次 `pwsh`，触发 `SetNamedSecurityInfoW`
+ * 全树传播 ACE + Low 标签并抬升 NTFS `ctimeNs`，导致此前 `read` 过的文件在后续 `edit`
+ * 时命中 `FS_STALE_VERSION`。底层 `grantWrite` 命中精确 ACE 会幂等跳过，因此提前
+ * 物化常驻授权（`standing = true`，`dispose()` 仅释放 SID 句柄）即可消除后续假过期。
+ */
+export function prematerializeLocalWriteGrant(ws: string, o?: PrematerializeGrantOpts): AclOutcome {
+  if ((o?.platform ?? process.platform) !== 'win32') return 'skipped'
+  if (!existsSync(ws)) return 'absent'
+  const canonical = realpathSync.native(ws)
+  const sid = workspaceWriteSid(canonical)
+  const grant = (o?.grantFactory ?? ((s: string) => AclWriteGrant.create(s)))(sid)
+  try {
+    grant.add(canonical, true)
+  } finally {
+    grant.dispose()
+  }
   return 'applied'
 }
 

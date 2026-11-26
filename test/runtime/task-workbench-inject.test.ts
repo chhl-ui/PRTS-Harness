@@ -272,3 +272,47 @@ test('TW7: out/ 无产物且已执行 >=4 步时注入进度提醒，<4 步或�
     rmSync(ws, { recursive: true, force: true })
   }
 })
+
+test('TW8: 列出工作区输入文件、禁手调 step_begin/end，evidence>0 与 verifying 给出对应收尾引导', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'prts-tw8-'))
+  try {
+    mkdirSync(join(ws, 'data'), { recursive: true })
+    mkdirSync(join(ws, '.git'), { recursive: true })
+    mkdirSync(join(ws, '.prts-subtask', 'sub1'), { recursive: true })
+    mkdirSync(join(ws, 'out'), { recursive: true })
+    writeFileSync(join(ws, 'README.md'), 'hi', 'utf8')
+    writeFileSync(join(ws, 'data', 'input.csv'), 'a,b\n1,2\n', 'utf8')
+    writeFileSync(join(ws, '.git', 'HEAD'), 'ref', 'utf8')
+    writeFileSync(join(ws, '.prts-subtask', 'sub1', 'tmp.py'), 'print(1)', 'utf8')
+    writeFileSync(join(ws, 'out', 'res.json'), '{}', 'utf8')
+
+    let phase: TaskSnapshot['phase'] = 'active'
+    let evList: EvidenceRecord[] = [makeEvidence(join(ws, 'out/res.json'))]
+    const hook = makeHookCtx()
+    const wb = attachTaskWorkbenchInjection(hook.ctx, {
+      workspace: ws,
+      ledger: {
+        taskForSession: () => makeTask({ phase }),
+        steps: () => [makeStep(1)],
+        evidence: () => evList,
+      },
+    })
+
+    const dActive = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    const txtActive = ((dActive as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtActive, /工作区输入文件: data\/input\.csv, README\.md/)
+    assert.doesNotMatch(txtActive, /\.git\/HEAD|\.prts-subtask/)
+    assert.match(txtActive, /切勿手动调用 prts_task_step_begin\/prts_task_step_end/)
+    assert.match(txtActive, /待声明完成: 已登记 1 件证据/)
+    assert.doesNotMatch(txtActive, /收尾提醒:/)
+
+    phase = 'verifying'
+    const dVerifying = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u2' }] })
+    const txtVerifying = ((dVerifying as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtVerifying, /收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本/)
+    assert.doesNotMatch(txtVerifying, /执行纪律:/)
+    wb.dispose()
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})

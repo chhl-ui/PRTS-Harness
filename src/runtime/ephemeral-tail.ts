@@ -21,6 +21,7 @@ export const DEFAULT_EPHEMERAL_CHAINS = [
   'loop-hint',
   'intent',
   'skill',
+  'meta-asset',
 ] as const
 
 export interface EphemeralTailContext {

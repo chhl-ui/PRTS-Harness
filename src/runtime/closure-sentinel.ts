@@ -56,6 +56,10 @@ export interface ClosureSentinelThresholds {
   /** 单值槽高频震荡的统计时间窗（毫秒，默认 24 小时）。只在此窗口内出现 >= 3 个不同值才判震荡。 */
   worldModelOscillationWindowMs?: number
   assemblyDropWarn?: number
+  /** Tier1 漂移会话数达到该值升 critical（默认 3；1 仍为 warn）。 */
+  tier1DriftCritical?: number
+  /** 装配裁剪率达到该值升 critical（默认 0.7；低于仍为 warn）。 */
+  assemblyDropCritical?: number
   proactiveIgnoreWarn?: number
   proactiveStreakWarn?: number
 }
@@ -100,6 +104,8 @@ export function evaluateClosureHealth(
   const worldConflictCritical = thresholds.worldModelConflictCritical ?? 0.3
   const worldOscillationWindowMs = Math.max(0, thresholds.worldModelOscillationWindowMs ?? 24 * 60 * 60 * 1000)
   const assemblyDropWarn = thresholds.assemblyDropWarn ?? 0.35
+  const tier1DriftCritical = thresholds.tier1DriftCritical ?? 3
+  const assemblyDropCritical = thresholds.assemblyDropCritical ?? 0.7
   const proactiveIgnoreWarn = thresholds.proactiveIgnoreWarn ?? 0.6
   const proactiveStreakWarn = thresholds.proactiveStreakWarn ?? 3
 
@@ -188,7 +194,7 @@ export function evaluateClosureHealth(
     alerts.push({
       id: 'alert-tier1-drift',
       metric: 'tier1-drift',
-      severity: 'warn',
+      severity: tier1Drifts >= tier1DriftCritical ? 'critical' : 'warn',
       current: tier1Drifts,
       threshold: 1,
       diagnosis: `检测到 ${tier1Drifts} 个会话内 Tier 1 冻结快照版本漂移：${driftedSessions.join('; ')}`,
@@ -204,7 +210,7 @@ export function evaluateClosureHealth(
     alerts.push({
       id: 'alert-assembly-drop',
       metric: 'assembly-drop-rate',
-      severity: 'warn',
+      severity: assemblyDropRate >= assemblyDropCritical ? 'critical' : 'warn',
       current: Number(assemblyDropRate.toFixed(4)),
       threshold: assemblyDropWarn,
       diagnosis: `上下文装配裁剪/跳过退化率达到 ${(assemblyDropRate * 100).toFixed(1)}%（${droppedOrSkipped}/${assemblyPool.length}）`,

@@ -27,6 +27,12 @@ export interface ExperienceFactInput {
   skills: readonly ExperienceSkill[]
   /** 该任务最新结局事件的账本 seq（D4，链上可追溯）。 */
   outcomeSeq?: number
+  /**
+   * 确定性校验器 PASS 回执（RSI Stage 1：解除零技能冷启动死锁）。
+   * 仅在 `skills` 为空、`outcome='success'` 且 `sourceRef` 非空时生效；
+   * 有在场技能时被忽略（既有输出逐字不变）。
+   */
+  verifierReceipt?: { sourceRef: string; domain?: string; summary?: string }
 }
 
 /** 重要性基线（D6 待验证假设：成功/失败暂不分档——教训/反例同样有价值）。 */
@@ -43,8 +49,27 @@ const EXPERIENCE_IMPORTANCE = 0.5
  * fold 不读 → 重建不变）。
  */
 export function buildExperienceFact(input: ExperienceFactInput): AssertFactInput | null {
-  if (input.skills.length === 0) return null
   const title = input.taskTitle === undefined || input.taskTitle === '' ? input.taskId : input.taskTitle
+  if (input.skills.length === 0) {
+    const receipt = input.verifierReceipt
+    if (receipt === undefined || input.outcome !== 'success' || receipt.sourceRef.trim() === '') return null
+    const domainPart = receipt.domain === undefined || receipt.domain.trim() === '' ? '' : `；领域：${receipt.domain.trim()}`
+    const summaryPart = receipt.summary === undefined || receipt.summary.trim() === '' ? '' : `；${receipt.summary.trim()}`
+    return {
+      actor: 'system',
+      subject: '我',
+      predicate: '做过',
+      object: `任务《${title}》校验通过${domainPart}${summaryPart}（回执：${receipt.sourceRef.trim()}）`,
+      slot: title,
+      provenance: 'inferred',
+      confirmationBasis: 'verifier',
+      origin: 'live',
+      importance: EXPERIENCE_IMPORTANCE,
+      retentionClass: 'retirable',
+      derivedFromTaskId: input.taskId,
+      outcomeSeq: input.outcomeSeq,
+    }
+  }
   const names = input.skills
     .map((s) => (s.title !== undefined && s.title !== '' ? s.title : s.id.slice(0, 12)))
     .join('、')

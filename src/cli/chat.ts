@@ -272,6 +272,8 @@ export interface ChatDeps {
   dataRoot: string
   /** 每轮结束后的回调，CLI 用来打提示符。 */
   onIdle?: () => void
+  /** RSI Stage 1：owner 验收/驳回后的任务终态回调（演进资产归因）；抛错被吞。 */
+  onTaskOutcome?: (taskId: string, success: boolean, sessionId?: string) => void
   /**
    * 会话结束回调（正常退出路径，`/switch` 后的最终 sessionId）。
    * T1-a 挂自动蒸馏；失败只打一行警告，不改变退出流程。
