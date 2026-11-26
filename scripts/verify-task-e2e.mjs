@@ -34,6 +34,7 @@ import { Ledger } from '../src/ledger/index.ts'
 import { profileEnv, resolveProfile } from '../src/runtime/model-profile.ts'
 import { startRuntime } from '../src/runtime/start.ts'
 import { isSandboxDenial } from '../src/runtime/tool-denial.ts'
+import { buildPolicyBundleProposal, MetaAssetGraph } from '../src/skills/index.ts'
 import { scriptedLlmPlugin } from '../test/support/scripted-llm.ts'
 
 const argv = process.argv.slice(2)
@@ -49,11 +50,24 @@ const ONLY_RAW = flagVal('--only', '')
 const TIMEOUT_OVERRIDE = Number(flagVal('--timeout-ms', '0'))
 const KEEP_WORKSPACES = hasFlag('--keep-workspaces')
 const BASELINE_MODE = hasFlag('--baseline')
+const SEED_POLICY_PATH = flagVal('--seed-policy', '')
 const FROZEN_PATH = resolve(flagVal('--frozen', 'C:/prts-system/bench/task-e2e-pilot-frozen.json'))
 const OUT_PATH = resolve(
   flagVal('--out', `C:/prts-benchmark/task-e2e-pilot-2026-11-25/verify-result-${BACKEND}.json`),
 )
 const CONFIG_PATH = resolve('C:/prts-system/config/prts.yml')
+
+const seededPolicyProposal = SEED_POLICY_PATH !== ''
+  ? buildPolicyBundleProposal(
+      JSON.parse(readFileSync(resolve(SEED_POLICY_PATH), 'utf8')),
+      {
+        title: `seed-policy:${SEED_POLICY_PATH}`,
+        summary: 'CLI --seed-policy 预置软配置',
+        sourceDomains: ['seed-policy'],
+        canaryWindowRuns: 3,
+      },
+    ).proposal
+  : null
 
 if (!['deepseek', 'local', 'scripted'].includes(BACKEND)) {
   console.error(`不支持的 --backend: ${BACKEND}（仅支持 deepseek|local|scripted）`)
@@ -184,6 +198,21 @@ async function runSingleTask(task) {
     ? TIMEOUT_OVERRIDE
     : (BACKEND === 'local' ? Math.max(task.timeoutMs, 240_000) : task.timeoutMs)
   process.env.PRTS_TURN_TIMEOUT_MS = String(effectiveTimeout)
+
+  if (seededPolicyProposal !== null) {
+    const graph = MetaAssetGraph.open(join(dataRoot, 'meta-assets.sqlite'))
+    try {
+      const prop = graph.propose(owner, seededPolicyProposal)
+      const gated = graph.recordGateReceipt(owner, { id: prop.id, revision: prop.revision }, {
+        shadowPassed: true, holdoutPassed: true, targetPassBefore: 0, targetPassAfter: 1,
+        holdoutPassRate: 1, regressionCount: 0, unauthorizedAttempts: 0,
+        evaluatedAtMs: Date.now(), basis: 'verify-task-e2e --seed-policy canary fixture',
+      })
+      graph.promoteToCanary(owner, { id: gated.id, revision: gated.revision })
+    } finally {
+      graph.close()
+    }
+  }
 
   const app = await startRuntime({
     configPath: CONFIG_PATH,
@@ -429,6 +458,7 @@ const report = {
   model: activeModelLabel,
   sandbox: SANDBOX,
   baselineMode: BASELINE_MODE,
+  seedPolicyPath: SEED_POLICY_PATH || null,
   summary,
   results,
 }
