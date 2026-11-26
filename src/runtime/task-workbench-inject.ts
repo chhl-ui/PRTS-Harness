@@ -96,8 +96,19 @@ export function attachTaskWorkbenchInjection(
       }
       if (task.lastRejection !== undefined && task.lastRejection.trim() !== '') {
         lines.push(`上次驳回: ${oneLine(task.lastRejection, 160)}`)
+        if (task.phase === 'active') {
+          lines.push(
+            '返工指令: 上次验收已被驳回，请针对上述驳回原因定点修复产物（保留已有正确内容），自检并重新调用 prts_task_add_evidence 与 prts_task_claim_done。',
+          )
+        }
       }
       if (task.phase === 'active') {
+        if (evidence.length === 0 && outputs.length === 0 && steps.length >= 4) {
+          lines.push(
+            `进度提醒: 已执行 ${steps.length} 步但 out/ 尚无产物；`
+            + '请用 write 一次写好完整脚本并运行生成目标产物，避免拆成多条零碎命令反复试探。',
+          )
+        }
         if (evidence.length === 0 && (steps.length >= 6 || outputs.length > 0)) {
           lines.push(
             `收尾提醒: 已执行 ${steps.length} 步且检测到候选产物但尚未登记证据；`
@@ -107,6 +118,7 @@ export function attachTaskWorkbenchInjection(
         lines.push(
           '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
           + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM）；'
+          + '写完 .xlsx/.docx/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
           + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
           + '（遇缺条件/无法完成时调用 prts_task_block）。',
         )

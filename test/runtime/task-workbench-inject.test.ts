@@ -218,3 +218,57 @@ test('TW5: 探测 out/ 已有产物且 evidence=0 时输出收尾提醒，有证
     rmSync(ws, { recursive: true, force: true })
   }
 })
+
+test('TW6: 存在 lastRejection 时注入返工指令与 prts_artifact_check 自检提示', async () => {
+  const hook = makeHookCtx()
+  const wb = attachTaskWorkbenchInjection(hook.ctx, {
+    workspace: 'C:\\ws-tw6',
+    ledger: {
+      taskForSession: () => makeTask({ lastRejection: '缺少 95% 置信区间' }),
+      steps: () => [makeStep(1)],
+      evidence: () => [],
+    },
+  })
+  const d = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+  wb.dispose()
+  assert.equal(d.kind, 'enter')
+  const txt = ((d as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+  assert.match(txt, /上次驳回: 缺少 95% 置信区间/)
+  assert.match(txt, /返工指令:/)
+  assert.match(txt, /prts_artifact_check/)
+})
+
+test('TW7: out/ 无产物且已执行 >=4 步时注入进度提醒，<4 步或已有产物时不触发进度提醒', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'prts-tw7-'))
+  try {
+    let stepList: StepRecord[] = [makeStep(1), makeStep(2), makeStep(3)]
+    const hook = makeHookCtx()
+    const wb = attachTaskWorkbenchInjection(hook.ctx, {
+      workspace: ws,
+      ledger: {
+        taskForSession: () => makeTask(),
+        steps: () => stepList,
+        evidence: () => [],
+      },
+    })
+
+    const d3 = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    const txt3 = ((d3 as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.doesNotMatch(txt3, /进度提醒:/)
+
+    stepList = [makeStep(1), makeStep(2), makeStep(3), makeStep(4)]
+    const d4 = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u2' }] })
+    const txt4 = ((d4 as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txt4, /进度提醒: 已执行 4 步但 out\/ 尚无产物/)
+
+    mkdirSync(join(ws, 'out'), { recursive: true })
+    writeFileSync(join(ws, 'out/res.json'), '{}', 'utf8')
+    const dHasOut = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u3' }] })
+    const txtOut = ((dHasOut as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.doesNotMatch(txtOut, /进度提醒:/)
+    assert.match(txtOut, /收尾提醒:/)
+    wb.dispose()
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})

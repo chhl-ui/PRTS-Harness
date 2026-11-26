@@ -30,6 +30,7 @@ import { createWebTools } from './web-tools.ts'
 import { createIntentTools } from './intent-tools.ts'
 import { createSkillTools } from './skill-tools.ts'
 import { createKbTools } from './kb-tools.ts'
+import { createArtifactTools } from './artifact-tools.ts'
 import { attachIntentTrigger } from './intent-trigger.ts'
 import { attachMemoryInjection } from './memory-inject.ts'
 import { attachAssembly } from './assembly.ts'
@@ -90,7 +91,7 @@ import {
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { readProfileIfPresent } from './model-profile.ts'
-import { installAnthropicSseCompat } from './anthropic-sse-compat.ts'
+import { installAnthropicSseCompat, isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { openCoreDb } from '../core/init.ts'
@@ -390,6 +391,18 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     })
   }
   if (backend === 'appcontainer') bootPatches.push({ id: 'sandbox', disabled: true })
+  // 本地文本推理端点默认不声明视觉能力：关闭 read_image 避免模型误调报错（PRTS_LOCAL_VISION=1 可显式开启）。
+  if (isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL) && process.env.PRTS_LOCAL_VISION !== '1') {
+    const hasToolFsPatch = bootPatches.some(
+      (p) => p !== null && typeof p === 'object' && (p as { id?: unknown }).id === 'tool-fs',
+    )
+    if (!hasToolFsPatch) {
+      bootPatches.push({
+        id: 'tool-fs',
+        config: { read: true, readImage: false, write: true, edit: true },
+      })
+    }
+  }
   // 插件名写错时 DSH 是静默的（照常启动，只让下游 pending），这里提前说出来。
   const missingPlugins = unrunnablePlugins(o.configPath)
   if (missingPlugins.length > 0) {
@@ -1112,6 +1125,9 @@ async function wireBootedRuntime(params: {
   // 之后出境网络/工作区外写/高权变更升级为逐次审批（capability × taint）。
   const kbTools = kb === undefined ? undefined : createKbTools(tools, { store: kb, authority })
 
+  // 交付物确定性结构自检工具（.xlsx / .docx / .md / .json / .csv）。
+  const artifactTools = createArtifactTools(tools, { workspace: o.workspace, authority })
+
   // ⑥ 子任务上下文：模型侧 prts_subtask。派生闸与深度上限在工具内；
   // 子会话的 roots 注册、dispose、释放都由 spawnSubtask 负责。
   const subtaskTool = createSubtaskTool(tools, {
@@ -1184,6 +1200,7 @@ async function wireBootedRuntime(params: {
     ...(webTools?.names ?? []),
     ...(skillTools?.names ?? []),
     ...(kbTools?.names ?? []),
+    ...artifactTools.names,
     ...subtaskTool.names,
   ].length
 
@@ -1807,6 +1824,7 @@ async function wireBootedRuntime(params: {
       ...(webTools?.names ?? []),
       ...(skillTools?.names ?? []),
       ...(kbTools?.names ?? []),
+      ...artifactTools.names,
       ...subtaskTool.names,
     ],
     /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
@@ -1867,6 +1885,7 @@ async function wireBootedRuntime(params: {
       await webSearchOff?.()
       skillTools?.dispose()
       kbTools?.dispose()
+      artifactTools.dispose()
       subtaskTool.dispose()
       skillInjection?.dispose()
       metaAssets?.close()

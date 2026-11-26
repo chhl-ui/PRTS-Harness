@@ -301,3 +301,51 @@ wb.save(os.environ["OUT"])
     t.cleanup()
   }
 })
+
+test('AV7 .json 与 .csv 校验器拦截 UTF-8 BOM、语法错误、空表头与列数错位，合法文件放行', () => {
+  const t = makeTmp('prts-av7-')
+  try {
+    const okJson = join(t.dir, 'ok.json')
+    writeFileSync(okJson, '{"a":1,"b":[2,3]}\n', 'utf8')
+    const rOkJson = verifyArtifact(okJson)
+    assert.equal(rOkJson.ok, true)
+    assert.equal(rOkJson.kind, 'json')
+    assert.equal(rOkJson.stats.topLevelType, 'object')
+    assert.equal(rOkJson.stats.keyCount, 2)
+
+    const bomJson = join(t.dir, 'bom.json')
+    writeFileSync(bomJson, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"a":1}', 'utf8')]))
+    const rBomJson = verifyArtifact(bomJson)
+    assert.equal(rBomJson.ok, false)
+    assert.ok(rBomJson.problems.some((p) => p.code === 'json-utf8-bom'))
+
+    const badJson = join(t.dir, 'bad.json')
+    writeFileSync(badJson, '{"a": }', 'utf8')
+    const rBadJson = verifyArtifact(badJson)
+    assert.equal(rBadJson.ok, false)
+    assert.ok(rBadJson.problems.some((p) => p.code === 'json-syntax-error'))
+
+    const okCsv = join(t.dir, 'ok.csv')
+    writeFileSync(okCsv, 'id,name,note\n1,"Alice, Bob","ok"\n2,Charlie,"line ""quoted"""\n', 'utf8')
+    const rOkCsv = verifyArtifact(okCsv)
+    assert.equal(rOkCsv.ok, true)
+    assert.equal(rOkCsv.kind, 'csv')
+    assert.equal(rOkCsv.stats.rowCount, 3)
+    assert.equal(rOkCsv.stats.columnCount, 3)
+
+    const bomCsv = join(t.dir, 'bom.csv')
+    writeFileSync(bomCsv, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('a,b\n1,2\n', 'utf8')]))
+    const rBomCsv = verifyArtifact(bomCsv)
+    assert.equal(rBomCsv.ok, false)
+    assert.ok(rBomCsv.problems.some((p) => p.code === 'csv-utf8-bom'))
+
+    const mismatchCsv = join(t.dir, 'mismatch.csv')
+    writeFileSync(mismatchCsv, 'a,,c\n1,2,3\n4,5\n', 'utf8')
+    const rMismatch = verifyArtifact(mismatchCsv)
+    assert.equal(rMismatch.ok, false)
+    assert.ok(rMismatch.problems.some((p) => p.code === 'csv-blank-header'))
+    assert.ok(rMismatch.problems.some((p) => p.code === 'csv-column-mismatch'))
+  } finally {
+    t.cleanup()
+  }
+})

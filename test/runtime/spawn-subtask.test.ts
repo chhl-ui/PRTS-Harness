@@ -8,10 +8,10 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Authority } from '../../src/authority/authority.ts'
-import { spawnSubtask, createSubtaskTool, planSubtask } from '../../src/runtime/subtask.ts'
+import { spawnSubtask, createSubtaskTool, planSubtask, resolveSubtaskReasoningEffort } from '../../src/runtime/subtask.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 interface Seen {
@@ -187,4 +187,118 @@ test('SP6 正文晚于固定窗口落盘：回执仍要拿到正文（回归：3
     const r = await spawnSubtask({ ...e.deps, ctx, summaryWaitMs: 10_000 }, '任务', 't6')
     assert.equal(r.summary, '迟到的正文', '正文晚到也必须等到，不能返回空串')
   } finally { e.cleanup() }
+})
+
+test('SP8 contextFiles 相对路径收口到提示词，越界路径被拒', async () => {
+  const e = env()
+  try {
+    mkdirSync(join(e.ws, 'data'), { recursive: true })
+    writeFileSync(join(e.ws, 'data/input.csv'), 'a,b\n1,2\n', 'utf8')
+    let capturedPrompt = ''
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'agents') return undefined
+        return {
+          async create() {
+            return {
+              agent: {
+                status: 'idle',
+                followup(m: unknown): void {
+                  const msg = m as { content?: Array<{ text?: string }> }
+                  capturedPrompt = msg.content?.[0]?.text ?? ''
+                },
+              },
+              dispose: async (): Promise<void> => {},
+            }
+          },
+        }
+      },
+    }
+    const r = await spawnSubtask({ ...e.deps, ctx }, '核对数据', 't8', {
+      contextFiles: ['data/input.csv'],
+    })
+    assert.ok(r.workDir.includes('.prts-subtask'))
+    assert.match(capturedPrompt, /参考文件\(只读\):/)
+    assert.match(capturedPrompt, /data[\\/]input\.csv/)
+
+    await assert.rejects(
+      spawnSubtask(e.deps, '越界测试', 't8b', { contextFiles: ['../secret.txt'] }),
+      /必须位于工作区内/,
+    )
+  } finally { e.cleanup() }
+})
+
+test('SP9 mode="verify" 注册 Clean-Room 读屏障并在结束后释放', async () => {
+  const e = env()
+  try {
+    mkdirSync(join(e.ws, 'src'), { recursive: true })
+    mkdirSync(join(e.ws, 'out'), { recursive: true })
+    const solver = join(e.ws, 'src/solver.py')
+    const artifact = join(e.ws, 'out/result.json')
+    writeFileSync(solver, 'print(42)', 'utf8')
+    writeFileSync(artifact, '{"val":42}', 'utf8')
+
+    let denyBlocked = ''
+    let artifactAllowed: string | undefined = 'unset'
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'agents') return undefined
+        return {
+          async create(o: unknown) {
+            const sid = (o as { sessionId?: string }).sessionId as string
+            assert.equal(e.auth.isVerifierSession(sid), true, 'verify 模式必须注册 verifier 读屏障')
+            denyBlocked = e.auth.checkVerifierRead(sid, solver) ?? ''
+            artifactAllowed = e.auth.checkVerifierRead(sid, artifact)
+            return {
+              agent: { status: 'idle', followup(): void {} },
+              dispose: async (): Promise<void> => {},
+            }
+          },
+        }
+      },
+    }
+    await spawnSubtask({ ...e.deps, ctx }, '独立验证结果', 't9', {
+      contextFiles: ['out/result.json'],
+      mode: 'verify',
+      denyReadPaths: ['src/solver.py'],
+    })
+    assert.match(denyBlocked, /clean-room verifier barrier/)
+    assert.equal(artifactAllowed, undefined)
+    assert.equal(e.auth.isVerifierSession('subtask-t9'), false, '结束后必须释放读屏障')
+  } finally { e.cleanup() }
+})
+
+test('SP10 general 模式传 denyReadPaths 被拒；createSubtaskTool 透传 contextFiles/mode/denyReadPaths', async () => {
+  const e = env()
+  try {
+    await assert.rejects(
+      spawnSubtask(e.deps, '非法组合', 't10a', { denyReadPaths: ['a.py'] }),
+      /denyReadPaths 仅在 mode='verify' 时可用/,
+    )
+    const defs: Array<{ execute?: (a: unknown, x: unknown) => Promise<unknown> }> = []
+    const { parentSessionId: _p, ...toolDeps } = e.deps
+    createSubtaskTool({ register: (d) => { defs.push(d as never); return () => {} } }, toolDeps)
+    await assert.rejects(
+      defs[0]!.execute!(
+        { task: '校验', contextFiles: [123] },
+        { agent: { session: { id: 'main-1' } } },
+      ),
+      /contextFiles 必须是非空字符串数组/,
+    )
+  } finally { e.cleanup() }
+})
+
+test('SP11 resolveSubtaskReasoningEffort 本地回环默认 low，支持 PRTS_SUBTASK_EFFORT 覆盖，远端不注入', () => {
+  assert.equal(resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' }), 'low')
+  assert.equal(resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'http://localhost:8080/v1' }), 'low')
+  assert.equal(
+    resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080', PRTS_SUBTASK_EFFORT: 'high' }),
+    'high',
+  )
+  assert.equal(
+    resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080', PRTS_SUBTASK_EFFORT: 'inherit' }),
+    undefined,
+  )
+  assert.equal(resolveSubtaskReasoningEffort({ DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' }), undefined)
+  assert.equal(resolveSubtaskReasoningEffort({}), undefined)
 })

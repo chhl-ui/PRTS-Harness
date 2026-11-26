@@ -16,9 +16,10 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
-import { isWithin, realpathBestEffort } from '../authority/index.ts'
+import { isWithin, realpathBestEffort, resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
-import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
+import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
+import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
 
 export interface SubtaskPlan {
   /** 规范化后的 taskId（已过白名单）。 */
@@ -86,6 +87,58 @@ export interface SpawnSubtaskDeps {
 export interface SubtaskResult {
   sessionId: string
   summary: string
+  workDir: string
+}
+
+export type SubtaskMode = 'general' | 'verify'
+
+export interface SpawnSubtaskOptions {
+  /** 交给子会话只读参考的主工作区文件路径（绝对或相对主工作区）。 */
+  contextFiles?: readonly string[]
+  /** `'general'` 普通分工；`'verify'` 启用 Clean-Room 读隔离核验模式。 */
+  mode?: SubtaskMode
+  /** 仅 `mode='verify'` 有效：禁止子会话读取的主工作区源码/草稿路径。 */
+  denyReadPaths?: readonly string[]
+}
+
+function buildSubtaskPrompt(
+  workspace: string,
+  workDir: string,
+  task: string,
+  contextFiles: readonly string[],
+  mode: SubtaskMode,
+): string {
+  const header: string[] = [
+    '[子任务上下文]',
+    `主工作区(只读参考): ${workspace}`,
+    `你的可写目录(cwd): ${workDir}`,
+  ]
+  if (contextFiles.length > 0) {
+    header.push('参考文件(只读):')
+    for (const f of contextFiles) header.push(`- ${f}`)
+  }
+  if (mode === 'verify') {
+    header.push(
+      '独立核验纪律: 系统已启用 Clean-Room 读隔离，不得依赖被隔离的求解源码；'
+      + '请用独立算法/解析式/守恒律复算给定产物并给出明确结论与误差数据。',
+    )
+  }
+  header.push(
+    '执行纪律: 保持简洁高效，直接用 1-2 个脚本完成核验并立刻返回精炼结论（无需额外建账本步骤或冗长推演）。'
+    + '一次写全验证脚本并运行出结论；覆写已有文件前先 read 或直接新建脚本文件，不要反复试错。',
+  )
+  return `${header.join('\n')}\n\n[任务要求]\n${task}`
+}
+
+/**
+ * 本地回环推理后端下，子会话默认采用 `'low'` 思考强度（`thinking.budget_tokens=384`），
+ * 避免父+子会话串联超过单轮总时限；支持 `PRTS_SUBTASK_EFFORT=low|high|max|default|inherit` 覆盖。
+ */
+export function resolveSubtaskReasoningEffort(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.PRTS_SUBTASK_EFFORT?.trim().toLowerCase()
+  if (raw === 'default' || raw === 'inherit') return undefined
+  if (raw === 'low' || raw === 'high' || raw === 'max') return raw
+  return isLocalLoopbackBaseUrl(env.DEEPSEEK_BASE_URL) ? 'low' : undefined
 }
 
 interface AgentLike {
@@ -108,10 +161,37 @@ export async function spawnSubtask(
   deps: SpawnSubtaskDeps,
   task: string,
   rawTaskId?: string,
+  opts?: SpawnSubtaskOptions,
 ): Promise<SubtaskResult> {
   if (typeof task !== 'string' || task.trim() === '') {
     throw new Error('subtask: task 必须是非空字符串')
   }
+  const mode: SubtaskMode = opts?.mode ?? 'general'
+  if (mode !== 'general' && mode !== 'verify') {
+    throw new Error(`subtask: 非法 mode ${String(mode)}（仅支持 general | verify）`)
+  }
+  if (opts?.denyReadPaths !== undefined && opts.denyReadPaths.length > 0 && mode !== 'verify') {
+    throw new Error("subtask: denyReadPaths 仅在 mode='verify' 时可用")
+  }
+
+  const protectedRoots = deps.authority.protectedRootPaths()
+  const resolvedContextFiles = (opts?.contextFiles ?? []).map((p) =>
+    resolveWorkspacePath(p, {
+      workspace: deps.workspace,
+      protectedRoots,
+      paramName: 'contextFiles',
+      label: '子任务参考文件',
+    }),
+  )
+  const resolvedDenyPaths = (opts?.denyReadPaths ?? []).map((p) =>
+    resolveWorkspacePath(p, {
+      workspace: deps.workspace,
+      protectedRoots,
+      paramName: 'denyReadPaths',
+      label: '隔离源码路径',
+    }),
+  )
+
   const taskId = rawTaskId ?? randomUUID().replace(/-/g, '').slice(0, 12)
   const plan = planSubtask(deps.workspace, taskId)
   ensureSubtaskDir(plan)
@@ -120,7 +200,17 @@ export async function spawnSubtask(
   if (agents === undefined) throw new Error('subtask: agents service unavailable')
 
   // 先注册后创建：反过来会留一个「已创建但未注册」的窗口。
-  deps.authority.registerSessionRoots(plan.sessionId, [plan.dir], deps.parentSessionId)
+  if (mode === 'verify') {
+    deps.authority.registerVerifierSession(plan.sessionId, {
+      workDir: plan.dir,
+      allowReadPaths: resolvedContextFiles,
+      denyReadPaths: resolvedDenyPaths,
+      parentSession: deps.parentSessionId,
+    })
+  } else {
+    deps.authority.registerSessionRoots(plan.sessionId, [plan.dir], deps.parentSessionId)
+  }
+  const subtaskEffort = resolveSubtaskReasoningEffort()
   let handle: AgentHandleLike
   try {
     handle = await agents.create({
@@ -131,19 +221,27 @@ export async function spawnSubtask(
         parentSession: deps.parentSessionId,
         delegationDepth: 1,
       },
-      agentOptions: { provider: deps.provider, model: deps.model },
+      agentOptions: {
+        provider: deps.provider,
+        model: deps.model,
+        ...(subtaskEffort === undefined ? {} : { reasoningEffort: subtaskEffort }),
+      },
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)
     throw error
   }
 
+  const promptText = (resolvedContextFiles.length > 0 || mode === 'verify')
+    ? buildSubtaskPrompt(deps.workspace, plan.dir, task, resolvedContextFiles, mode)
+    : task
+
   try {
     handle.agent.followup(createUserMessage({
-      content: [{ type: 'text', text: task }],
+      content: [{ type: 'text', text: promptText }],
       source: { kind: 'user' },
     }))
-    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? 120_000)
+    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? resolveTurnTimeoutMs())
     if (!settled) throw new Error('subtask: 子会话未在时限内收敛')
     // 摘要落盘晚于回合收敛，而且**晚多久不确定**：实测健康检查子会话的正文比
     // waitIdle 返回晚 3.6 秒。旧实现是固定 30×100ms 窗口，到点即放弃——晚到就返回
@@ -168,7 +266,7 @@ export async function spawnSubtask(
       }
       await new Promise((r) => setTimeout(r, 100))
     }
-    return { sessionId: plan.sessionId, summary }
+    return { sessionId: plan.sessionId, summary, workDir: plan.dir }
   } finally {
     try { await handle.dispose() } catch { /* dispose 失败不掩盖主错误 */ }
     deps.authority.releaseSession(plan.sessionId)
@@ -214,12 +312,28 @@ export function createSubtaskTool(
     description:
       '把一件独立工作交给子会话执行，只拿回摘要。子会话有自己受限的工作目录（'
       + deps.workspace + ' 下的 .prts-subtask/），看不到主会话的对话上下文；'
+      + '可通过 contextFiles 传入主工作区参考文件（只读），或传 mode="verify" + denyReadPaths 启用 Clean-Room 独立核验模式。'
       + '它跑完只回一段文本，不把中间过程带回来。',
     parameters: {
       type: 'object',
       properties: {
         task: { type: 'string', description: '交给子会话的任务，写清楚要产出什么' },
         taskId: { type: 'string', description: '可选短标识（字母数字下划线连字符，≤64）' },
+        contextFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：主工作区内供子会话只读参考的文件路径列表（绝对或相对工作区）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['general', 'verify'],
+          description: "可选：'general' 普通分工（默认），'verify' Clean-Room 独立核验模式",
+        },
+        denyReadPaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: "可选（仅 mode='verify' 有效）：禁止核验子会话读取的求解源码/草稿路径",
+        },
       },
       required: ['task'],
       additionalProperties: false,
@@ -230,6 +344,7 @@ export function createSubtaskTool(
         properties: {
           sessionId: { type: 'string' },
           summary: { type: 'string' },
+          workDir: { type: 'string' },
         },
         required: ['sessionId', 'summary'],
       },
@@ -242,19 +357,46 @@ export function createSubtaskTool(
       },
     },
     execute: async (args: unknown, exec: unknown): Promise<unknown> => {
-      const a = (args ?? {}) as { task?: unknown; taskId?: unknown }
+      const a = (args ?? {}) as {
+        task?: unknown
+        taskId?: unknown
+        contextFiles?: unknown
+        mode?: unknown
+        denyReadPaths?: unknown
+      }
       if (typeof a.task !== 'string' || a.task.trim() === '') {
         throw new Error('prts: task 必须是非空字符串')
       }
       if (a.taskId !== undefined && typeof a.taskId !== 'string') {
         throw new Error('prts: taskId 必须是字符串')
       }
+      const parseStringArray = (raw: unknown, field: string): string[] | undefined => {
+        if (raw === undefined) return undefined
+        if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string' || item.trim() === '')) {
+          throw new Error(`prts: ${field} 必须是非空字符串数组`)
+        }
+        return raw as string[]
+      }
+      const contextFiles = parseStringArray(a.contextFiles, 'contextFiles')
+      const denyReadPaths = parseStringArray(a.denyReadPaths, 'denyReadPaths')
+      let mode: SubtaskMode | undefined
+      if (a.mode !== undefined) {
+        if (a.mode !== 'general' && a.mode !== 'verify') {
+          throw new Error("prts: mode 必须是 'general' 或 'verify'")
+        }
+        mode = a.mode
+      }
       const sessionId = (exec as { agent?: { session?: { id?: string } } })?.agent?.session?.id ?? ''
       if (sessionId === '') throw new Error('prts: 无法确定当前会话，拒绝派生')
       if (deps.authority.isSubagentSession(sessionId)) {
         throw new Error('prts: 子会话不能再开子会话（深度上限 1）')
       }
-      return spawnSubtask({ ...deps, parentSessionId: sessionId }, a.task, a.taskId)
+      return spawnSubtask(
+        { ...deps, parentSessionId: sessionId },
+        a.task,
+        a.taskId,
+        { contextFiles, mode, denyReadPaths },
+      )
     },
   })
   return { names: ['prts_subtask'], dispose: off }

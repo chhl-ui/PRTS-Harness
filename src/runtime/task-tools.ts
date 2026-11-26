@@ -28,7 +28,8 @@
  *    不用 `authority.guard(cap.fsRead)`：guard 承载带状态的授权语义（grant / once），
  *    拿它做输入域校验会因一次工作区外批准永久扩大读取半径。
  */
-import { readFileSync } from 'node:fs'
+import { extname } from 'node:path'
+import { verifyArtifact } from '../artifacts/index.ts'
 import { resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
 import type { Actor, Ledger, ReproCapsule, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
@@ -347,11 +348,14 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
   const taskIdOf = (c: ToolContext): TaskId => {
     const bound = ledger.taskForSession(c.sessionId)
     if (c.explicitTaskId !== undefined && c.explicitTaskId !== null) {
-      const id = String(c.explicitTaskId) as TaskId
-      if (bound === undefined || bound.id !== id) {
-        throw new Error(`prts: 任务 ${id} 不属于本会话，拒绝操作`)
+      const rawId = String(c.explicitTaskId).trim()
+      if (rawId !== '') {
+        const id = rawId as TaskId
+        if (bound === undefined || bound.id !== id) {
+          throw new Error(`prts: 任务 ${id} 不属于本会话，拒绝操作`)
+        }
+        return id
       }
-      return id
     }
     if (bound === undefined) {
       throw new Error('prts: 本会话还没有进行中的任务；先用 prts_task_create 提草案并等博士批准')
@@ -795,18 +799,26 @@ function sanitizeRepro(raw: unknown): ReproCapsule | undefined {
   return Object.keys(cleaned).length === 0 ? undefined : (cleaned as ReproCapsule)
 }
 
-function inspectJsonEvidenceWarning(absPath: string): string {
-  if (!absPath.toLowerCase().endsWith('.json')) return ''
+const EVIDENCE_CHECK_EXTS = new Set(['.json', '.csv', '.md', '.markdown', '.xlsx', '.docx'])
+
+function inspectEvidenceWarning(absPath: string): string {
+  const ext = extname(absPath).toLowerCase()
+  if (!EVIDENCE_CHECK_EXTS.has(ext)) return ''
   try {
-    const buf = readFileSync(absPath)
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    const res = verifyArtifact(absPath)
+    if (res.ok) return ''
+    if (ext === '.json' && res.problems.some((p) => p.code === 'json-utf8-bom')) {
       return `\n[产物自检告警] 检测到 ${absPath} 含有 UTF-8 BOM（0xEF 0xBB 0xBF），严格 JSON 解析器会报错；请用 write 工具或 Python encoding='utf-8' 重写无 BOM 文件后再重新调用 prts_task_add_evidence。`
     }
-    JSON.parse(buf.toString('utf8'))
-    return ''
+    if (ext === '.json') {
+      const detail = res.problems.map((p) => p.detail).join('; ')
+      return `\n[产物自检告警] ${absPath} 不是合法 JSON（${detail}）；请修复后再重新登记证据。`
+    }
+    const detail = res.problems.map((p) => `[${p.code}] ${p.detail}`).join('; ')
+    return `\n[产物自检告警] ${absPath} 结构/语法校验未通过（${detail}）；请修复后再重新登记证据或调用 prts_artifact_check 复核。`
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
-    return `\n[产物自检告警] ${absPath} 不是合法 JSON（${msg}）；请修复后再重新登记证据。`
+    return `\n[产物自检告警] ${absPath} 校验异常（${msg}）；请核查后重新登记证据。`
   }
 }
 
@@ -848,7 +860,7 @@ function inspectJsonEvidenceWarning(absPath: string): string {
         producedBy,
         ...(repro === undefined ? {} : { repro }),
       })
-      const warn = inspectJsonEvidenceWarning(abs)
+      const warn = inspectEvidenceWarning(abs)
       return { message: `证据已登记：${abs}${warn}`, task: summarize(snap) }
     },
   )

@@ -24,11 +24,15 @@ import { createSessionTools } from '../../src/runtime/session-tools.ts'
 import { createIntentTools } from '../../src/runtime/intent-tools.ts'
 import { createWebTools } from '../../src/runtime/web-tools.ts'
 import { createSubtaskTool } from '../../src/runtime/subtask.ts'
+import { createArtifactTools } from '../../src/runtime/artifact-tools.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 /** 已审计并接入 resolveWorkspacePath 的 (工具名, 参数名) → 实现文件相对路径。 */
 const AUDITED_PATH_PARAMS: ReadonlyMap<string, string> = new Map([
   ['prts_task_add_evidence.artifactPath', 'src/runtime/task-tools.ts'],
+  ['prts_artifact_check.path', 'src/runtime/artifact-tools.ts'],
+  ['prts_subtask.contextFiles', 'src/runtime/subtask.ts'],
+  ['prts_subtask.denyReadPaths', 'src/runtime/subtask.ts'],
 ])
 
 const PATH_LIKE_PARAM = /(?:path|file|dir|root|folder)/i
@@ -113,6 +117,10 @@ test('TP2 全仓 30 个 prts_* 工具 schema 扫描：带路径语义的参数�
   createSessionTools(registry, {})
   createIntentTools(registry, { store: {} as never })
   createWebTools(registry, { apiKey: 'k' })
+  createArtifactTools(registry, {
+    workspace: 'C:\\ws',
+    authority: { protectedRootPaths: () => [] },
+  })
   createSubtaskTool(registry, {
     ctx: { get: () => undefined },
     authority: {} as never,
@@ -122,7 +130,7 @@ test('TP2 全仓 30 个 prts_* 工具 schema 扫描：带路径语义的参数�
     model: 'deepseek-chat',
   })
 
-  assert.equal(definitions.length, 30, `应扫到全部 30 个 prts_* 工具，实得 ${definitions.length}`)
+  assert.equal(definitions.length, 31, `应扫到全部 31 个 prts_* 工具，实得 ${definitions.length}`)
 
   const foundPathParams: string[] = []
   for (const def of definitions) {

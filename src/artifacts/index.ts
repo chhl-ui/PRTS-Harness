@@ -1,5 +1,5 @@
 /**
- * T2-c / A05 交付物结构校验统一入口（`.xlsx` / `.docx` / `.md`）。
+ * T2-c / A05 交付物结构校验统一入口（`.xlsx` / `.docx` / `.md` / `.json` / `.csv`）。
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, extname, resolve } from 'node:path'
@@ -18,11 +18,25 @@ export interface MarkdownVerifyStats {
   charCount: number
 }
 
-export type ArtifactVerifyStats = Partial<XlsxVerifyStats & DocxVerifyStats & MarkdownVerifyStats>
+export interface JsonVerifyStats {
+  bytes: number
+  topLevelType: string
+  keyCount?: number
+}
+
+export interface CsvVerifyStats {
+  rowCount: number
+  columnCount: number
+  headerBlankCount: number
+}
+
+export type ArtifactVerifyStats = Partial<
+  XlsxVerifyStats & DocxVerifyStats & MarkdownVerifyStats & JsonVerifyStats & CsvVerifyStats
+>
 
 export interface ArtifactVerifyResult {
   ok: boolean
-  kind: 'xlsx' | 'docx' | 'markdown'
+  kind: 'xlsx' | 'docx' | 'markdown' | 'json' | 'csv'
   filePath: string
   stats: ArtifactVerifyStats
   problems: ArtifactProblem[]
@@ -107,6 +121,161 @@ export function verifyMarkdownArtifact(filePath: string): ArtifactVerifyResult {
   }
 }
 
+function hasUtf8Bom(buf: Buffer): boolean {
+  return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
+}
+
+export function verifyJsonArtifact(filePath: string): ArtifactVerifyResult {
+  const resolved = resolve(filePath)
+  const problems: ArtifactProblem[] = []
+  if (!existsSync(resolved)) {
+    return {
+      ok: false,
+      kind: 'json',
+      filePath: resolved,
+      stats: { bytes: 0, topLevelType: 'missing' },
+      problems: [{ code: 'file-missing', detail: `文件不存在：${resolved}` }],
+    }
+  }
+  const buf = readFileSync(resolved)
+  let topLevelType = 'invalid'
+  let keyCount: number | undefined
+  if (hasUtf8Bom(buf)) {
+    problems.push({
+      code: 'json-utf8-bom',
+      detail: '检测到 UTF-8 BOM（0xEF 0xBB 0xBF），严格 JSON 解析器会报错',
+    })
+  }
+  const rawText = (hasUtf8Bom(buf) ? buf.subarray(3) : buf).toString('utf8')
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (parsed === null) {
+      topLevelType = 'null'
+    } else if (Array.isArray(parsed)) {
+      topLevelType = 'array'
+    } else if (typeof parsed === 'object') {
+      topLevelType = 'object'
+      keyCount = Object.keys(parsed as Record<string, unknown>).length
+    } else {
+      topLevelType = typeof parsed
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    problems.push({ code: 'json-syntax-error', detail: `JSON 语法错误：${msg}` })
+  }
+
+  return {
+    ok: problems.length === 0,
+    kind: 'json',
+    filePath: resolved,
+    stats: {
+      bytes: buf.length,
+      topLevelType,
+      ...(keyCount === undefined ? {} : { keyCount }),
+    },
+    problems,
+  }
+}
+
+/** RFC 4180 引号感知的轻量单行 CSV 解析器。 */
+function parseCsvRow(line: string): string[] {
+  const cells: string[] = []
+  let cur = ''
+  let inQuotes = false
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"'
+          i += 1
+        } else {
+          inQuotes = false
+        }
+      } else {
+        cur += ch
+      }
+    } else if (ch === '"') {
+      inQuotes = true
+    } else if (ch === ',') {
+      cells.push(cur)
+      cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  cells.push(cur)
+  return cells
+}
+
+export function verifyCsvArtifact(filePath: string): ArtifactVerifyResult {
+  const resolved = resolve(filePath)
+  const problems: ArtifactProblem[] = []
+  if (!existsSync(resolved)) {
+    return {
+      ok: false,
+      kind: 'csv',
+      filePath: resolved,
+      stats: { rowCount: 0, columnCount: 0, headerBlankCount: 0 },
+      problems: [{ code: 'file-missing', detail: `文件不存在：${resolved}` }],
+    }
+  }
+  const buf = readFileSync(resolved)
+  if (hasUtf8Bom(buf)) {
+    problems.push({
+      code: 'csv-utf8-bom',
+      detail: '检测到 UTF-8 BOM（0xEF 0xBB 0xBF），标准 CSV/Python 读取时可能污染首列表头名',
+    })
+  }
+  const rawText = (hasUtf8Bom(buf) ? buf.subarray(3) : buf).toString('utf8')
+  const nonEmptyLines = rawText
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '')
+
+  if (nonEmptyLines.length === 0) {
+    problems.push({ code: 'csv-empty', detail: 'CSV 文件为空' })
+    return {
+      ok: false,
+      kind: 'csv',
+      filePath: resolved,
+      stats: { rowCount: 0, columnCount: 0, headerBlankCount: 0 },
+      problems,
+    }
+  }
+
+  const headerCells = parseCsvRow(nonEmptyLines[0]!)
+  const columnCount = headerCells.length
+  const headerBlankCount = headerCells.filter((c) => c.trim() === '').length
+  if (headerBlankCount > 0) {
+    problems.push({
+      code: 'csv-blank-header',
+      detail: `CSV 表头存在 ${headerBlankCount} 个空单元格`,
+    })
+  }
+
+  for (let i = 1; i < nonEmptyLines.length; i += 1) {
+    const cells = parseCsvRow(nonEmptyLines[i]!)
+    if (cells.length !== columnCount) {
+      problems.push({
+        code: 'csv-column-mismatch',
+        detail: `第 ${i + 1} 行列数 (${cells.length}) 与表头列数 (${columnCount}) 不一致`,
+      })
+    }
+  }
+
+  return {
+    ok: problems.length === 0,
+    kind: 'csv',
+    filePath: resolved,
+    stats: {
+      rowCount: nonEmptyLines.length,
+      columnCount,
+      headerBlankCount,
+    },
+    problems,
+  }
+}
+
 export function verifyArtifact(
   filePath: string,
   opts: { requireFormula?: boolean } = {},
@@ -124,11 +293,17 @@ export function verifyArtifact(
   if (ext === '.md' || ext === '.markdown') {
     return verifyMarkdownArtifact(resolved)
   }
+  if (ext === '.json') {
+    return verifyJsonArtifact(resolved)
+  }
+  if (ext === '.csv') {
+    return verifyCsvArtifact(resolved)
+  }
   return {
     ok: false,
     kind: 'markdown',
     filePath: resolved,
     stats: {},
-    problems: [{ code: 'unsupported-extension', detail: `不支持的结构校验扩展名：${ext || '(无)'}（支持 .xlsx / .docx / .md）` }],
+    problems: [{ code: 'unsupported-extension', detail: `不支持的结构校验扩展名：${ext || '(无)'}（支持 .xlsx / .docx / .md / .json / .csv）` }],
   }
 }

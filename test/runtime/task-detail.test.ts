@@ -291,3 +291,19 @@ test('TD11: prts_task_add_evidence 对带 UTF-8 BOM 或损坏的 .json 返回产
     assert.doesNotMatch(String(resGood.message), /产物自检告警/)
   } finally { c.cleanup() }
 })
+
+test('TD12: 空串或纯空白 taskId 视为省略并回退到本会话绑定任务，非空错误 taskId 仍被拒绝', async () => {
+  const c = openTmp()
+  try {
+    const id = boundTask(c.ledger, 'sess-td')
+    const { call } = harness(c.ledger, c.dir)
+    const outEmpty = await call('prts_task_get', { taskId: '' }, 'sess-td')
+    assert.equal((outEmpty.task as { taskId: string }).taskId, id)
+    const outSpaces = await call('prts_task_get', { taskId: '   ' }, 'sess-td')
+    assert.equal((outSpaces.task as { taskId: string }).taskId, id)
+    await assert.rejects(
+      call('prts_task_get', { taskId: 'task-other-999' }, 'sess-td'),
+      /不属于本会话/,
+    )
+  } finally { c.cleanup() }
+})
