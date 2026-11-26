@@ -801,7 +801,7 @@ function sanitizeRepro(raw: unknown): ReproCapsule | undefined {
   return Object.keys(cleaned).length === 0 ? undefined : (cleaned as ReproCapsule)
 }
 
-const EVIDENCE_CHECK_EXTS = new Set(['.json', '.csv', '.md', '.markdown', '.xlsx', '.docx'])
+const EVIDENCE_CHECK_EXTS = new Set(['.json', '.csv', '.md', '.markdown', '.xlsx', '.docx', '.png', '.pdf'])
 
 function inspectEvidenceWarning(absPath: string): string {
   const ext = extname(absPath).toLowerCase()
@@ -863,7 +863,10 @@ function inspectEvidenceWarning(absPath: string): string {
         ...(repro === undefined ? {} : { repro }),
       })
       const warn = inspectEvidenceWarning(abs)
-      return { message: `证据已登记：${abs}${warn}`, task: summarize(snap) }
+      const claimHint = snap.phase === 'active'
+        ? '\n（当前任务仍处于 active 阶段；所有必需证据登记完毕后，请务必调用 prts_task_claim_done 提交验收再结束回复。）'
+        : ''
+      return { message: `证据已登记：${abs}${warn}${claimHint}`, task: summarize(snap) }
     },
   )
 

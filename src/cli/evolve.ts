@@ -153,6 +153,7 @@ async function run(args: string[], dataRoot: string): Promise<number> {
     throw new Error(`task ${id} not found in any loaded dataset`)
   }
 
+  const sampleIdToPrefix = new Map<string, string>()
   const mk = (
     ids: string[],
     kind: ReplaySample['kind'],
@@ -162,6 +163,7 @@ async function run(args: string[], dataRoot: string): Promise<number> {
   ): ReplaySample[] =>
     ids.map((id) => {
       const { task: t, prefix } = resolveIn(datasets, prefixes, fallbackPrefix, id)
+      sampleIdToPrefix.set(id, prefix)
       return { id, domain: `${prefix}-${String(t.category)}`, kind, input: String(t.title) }
     })
 
@@ -204,7 +206,7 @@ async function run(args: string[], dataRoot: string): Promise<number> {
       ...(opt(args, '--max-fresh-evals') === undefined ? {} : { maxFreshEvals: Number(opt(args, '--max-fresh-evals')) }),
       gpuMutex: createLocalGpuMutex({ enabled: backend === 'local' }),
       episodes,
-      domainPrefixFor: (id) => devIdToPrefix.get(id) ?? holdIdToPrefix.get(id) ?? 'bench',
+      domainPrefixFor: (id) => sampleIdToPrefix.get(id) ?? devIdToPrefix.get(id) ?? holdIdToPrefix.get(id) ?? 'bench',
     })
     let res
     try {

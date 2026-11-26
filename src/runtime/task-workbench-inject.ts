@@ -148,14 +148,15 @@ export function attachTaskWorkbenchInjection(
         }
         if (evidence.length > 0) {
           lines.push(
-            `待声明完成: 已登记 ${evidence.length} 件证据；若任务要求已全部满足，请直接调用 prts_task_claim_done 收尾。`,
+            `待声明完成: 已登记 ${evidence.length} 件证据，但任务仍处于 active（尚未提交验收）；若全部交付物已就绪，请务必在最终回复前调用 prts_task_claim_done，切勿只登记证据就直接结束回复。`,
           )
         }
         lines.push(
           '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
           + '宿主已自动记录执行步骤，切勿手动调用 prts_task_step_begin/prts_task_step_end；'
-          + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM）；'
-          + '写完 .xlsx/.docx/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
+          + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON/CSV 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM 与 Export-Csv 多余引号）；'
+          + '绘图/PNG 优先用已安装的 Pillow (PIL) 或纯 Python/Node，不要浪费时间盲试未安装库或 pip install；'
+          + '写完 .xlsx/.docx/.png/.pdf/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
           + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
           + '（遇缺条件/无法完成时调用 prts_task_block）。',
         )
