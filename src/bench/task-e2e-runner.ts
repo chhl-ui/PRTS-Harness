@@ -78,7 +78,10 @@ export function loadFrozenDataset(frozenPath: string): LoadedFrozenDataset {
   return {
     path, frozen,
     isBatch2: schema === 'task-e2e-batch2-v1',
-    isDeclarative: schema === 'task-e2e-batch3-v1' || schema === 'task-e2e-pool-c-sealed-v1',
+    isDeclarative:
+      schema === 'task-e2e-batch3-v1'
+      || schema === 'task-e2e-pool-c-sealed-v1'
+      || schema === 'exploration-ab-v1',
     isSealed: schema === 'task-e2e-pool-c-sealed-v1' || frozen.sealed === true,
     contentSha256: frozen.contentSha256, tasks,
   }
@@ -154,6 +157,12 @@ export interface RunE2ETaskOptions {
   configPath?: string
   /** 为 scripted 后端预置脚本回合（测试用）。 */
   scriptedTurns?: ReadonlyArray<{ text: string }>
+  /** 禁用探索工具（用于配对 A/B 的单智能体对照组 Arm A）。 */
+  disableExplorationTools?: boolean
+  /** 追加在 prompt 末尾的协作/运行指令。 */
+  promptSuffix?: string
+  /** 覆盖任务硬费用预算上限（USD）。 */
+  budgetCapUsd?: number
 }
 
 export interface RunE2ETaskResult {
@@ -290,6 +299,26 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       app.ledger.bindSession(owner, { id: active.id, revision: active.revision }, sessionId)
       activeTaskId = active.id
     }
+    const effectiveBudgetCap = opts.budgetCapUsd ?? (typeof task.budgetCapUsd === 'number' ? task.budgetCapUsd : undefined)
+    if (effectiveBudgetCap !== undefined && activeTaskId !== null) {
+      const cur = app.ledger.get(activeTaskId)
+      if (cur !== null) {
+        app.ledger.setBudget({ id: activeTaskId, revision: cur.revision }, {
+          ...cur.budget,
+          maxCostUsd: effectiveBudgetCap,
+        })
+      }
+    }
+    const toolsSvc = app.ctx.get('tools') as { guard?: (fn: (exec: any) => string | undefined) => () => void } | undefined
+    const offDisableExplore = opts.disableExplorationTools === true && typeof toolsSvc?.guard === 'function'
+      ? toolsSvc.guard((exec: any) => {
+        const name = String(exec?.name ?? '')
+        if (name.startsWith('prts_explore_') || name.startsWith('prts_board_')) {
+          return 'exploration tools disabled for single-agent baseline arm'
+        }
+        return undefined
+      })
+      : undefined
 
     const callStarts = new Map<string, number>()
     const toolCalls: Array<{ seq: number; name: string; isError: boolean; durationMs: number; errorSnippet?: string }> = []
@@ -341,9 +370,12 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
 
     let lastSettled = true
     const turnSnapshots: any[] = []
+    const effectivePrompt = opts.promptSuffix !== undefined && opts.promptSuffix.trim() !== ''
+      ? `${String(task.prompt)}\n\n${opts.promptSuffix.trim()}`
+      : String(task.prompt)
     const inputLines: string[] = Array.isArray(task.turns) && task.turns.length > 0
       ? task.turns
-      : (preSeededTaskId !== null ? [`/task-bind ${preSeededTaskId}`, task.prompt, '/exit'] : [task.prompt, '/exit'])
+      : (preSeededTaskId !== null ? [`/task-bind ${preSeededTaskId}`, effectivePrompt, '/exit'] : [effectivePrompt, '/exit'])
 
     const t0 = Date.now()
     let replies: string[] = []
@@ -386,6 +418,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       } as any)
       replies = chatRes.replies
     } finally {
+      offDisableExplore?.()
       offExec()
       offResult?.()
       offStream?.()

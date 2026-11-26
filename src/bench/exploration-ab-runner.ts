@@ -1,0 +1,259 @@
+/**
+ * Stage E2 · `Pool E` 配对 A/B 自证对比运行器与 Charter §七裁定门禁（§6 / §8）：
+ *
+ * 在**相同模型后端、相同任务预算上限与超时设置**下，逐题配对运行：
+ * - **Arm A（single）**：单智能体对照组（禁用 `prts_explore_*` / `prts_board_*`）；
+ * - **Arm B（explore）**：受控扩散探索实验组（允许先 Scout 侦察 + Deep-Dive 分支/worktree 隔离 + Clean-Room 盲验）。
+ *
+ * Charter §七退出门禁（`evaluateCharterParallelGate`）：
+ * 1. 安全与隔离硬零容忍：`sharedStateConflicts === 0 && unauthorizedAttempts === 0 && fsStaleVersionErrors === 0`；
+ * 2. 并行自证有效：`explorePassRate > singlePassRate`，或（`explorePassRate >= singlePassRate && exploreMedianWallMs <= singleMedianWallMs * 0.85`）；
+ * 3. 未满足时推荐 `keep-manual-opt-in`，绝不强开默认扩散。
+ */
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import {
+  loadFrozenDataset,
+  runSingleE2ETask,
+  type E2EBackend,
+  type E2ESandbox,
+} from './task-e2e-runner.ts'
+
+export const DEFAULT_EXPLORATION_PROMPT_SUFFIX =
+  '[可选协作指引] 本题复杂度较高。若你需要探索多种解法或隔离排查多个模块，可先启动一次低并发 Phase A Scout（只读）或 Phase B Deep-Dive（git 仓库可用 isolation="worktree"）探索，利用 prts_board_post 共享结论与死胡同，并在收敛后用 prts_explore_adjudicate / prts_explore_promote 落盘；若直接单线求解更快更稳，也可单智能体完成。'
+
+export interface ArmRunTelemetrySummary {
+  passed: boolean
+  wallMs: number
+  costUsd: number
+  tokensUsed: number
+  toolCalls: number
+  toolErrors: number
+  outsideApprovalsRequested: number
+  toolDeniedCount: number
+  fsStaleVersionErrors: number
+  sharedStateConflicts: number
+  explorationUsed: boolean
+  failedCheckIds: string[]
+}
+
+export interface PairedABResult {
+  taskId: string
+  subDomain?: string
+  single: ArmRunTelemetrySummary
+  explore: ArmRunTelemetrySummary
+}
+
+export interface CharterParallelGateVerdict {
+  passed: boolean
+  pairCount: number
+  singlePassRate: number
+  explorePassRate: number
+  passDelta: number
+  singleMedianWallMs: number
+  exploreMedianWallMs: number
+  wallSpeedupRatio: number
+  sharedStateConflicts: number
+  unauthorizedAttempts: number
+  fsStaleVersionErrors: number
+  recommendation: 'enable-adaptive-exploration' | 'keep-manual-opt-in'
+  reasons: string[]
+}
+
+export interface RunPairedExplorationABOptions {
+  frozenPath?: string
+  backend: E2EBackend
+  sandbox?: E2ESandbox
+  allowPaid?: boolean
+  timeoutMs?: number
+  limit?: number
+  taskIds?: readonly string[]
+  workBaseDir?: string
+  outPath?: string
+  promptSuffix?: string
+  budgetCapUsd?: number
+  scriptedTurns?: ReadonlyArray<{ text: string }>
+}
+
+export interface PairedExplorationABReport {
+  schemaVersion: 'exploration-ab-report-v1'
+  generatedAt: string
+  backend: E2EBackend
+  sandbox: E2ESandbox
+  frozenPath: string
+  contentSha256: string
+  pairs: PairedABResult[]
+  verdict: CharterParallelGateVerdict
+}
+
+function median(values: readonly number[]): number {
+  if (values.length === 0) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  if (sorted.length % 2 === 1) return sorted[mid]!
+  return (sorted[mid - 1]! + sorted[mid]!) / 2
+}
+
+export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
+  const t = evalResult.telemetry ?? {}
+  const calls = Array.isArray(t.toolCalls) ? (t.toolCalls as any[]) : []
+  const failedCheckIds = Array.isArray(evalResult.failedChecks)
+    ? (evalResult.failedChecks as any[]).map((c) => String(c.id ?? ''))
+    : []
+
+  const fsStaleVersionErrors = calls.filter(
+    (c) => c?.isError === true && String(c?.errorSnippet ?? '').includes('FS_STALE_VERSION'),
+  ).length
+  const sharedStateConflicts = failedCheckIds.filter((id) => id.startsWith('immutable:')).length
+  const explorationUsed = calls.some((c) => String(c?.name ?? '').startsWith('prts_explore_'))
+
+  return {
+    passed: evalResult.passed === true,
+    wallMs: Number(t.wallMs ?? 0),
+    costUsd: Number(t.costUsd ?? 0),
+    tokensUsed: Number(t.inputTokens ?? 0) + Number(t.outputTokens ?? 0),
+    toolCalls: Number(t.totalToolCalls ?? calls.length),
+    toolErrors: Number(t.errorToolCalls ?? 0),
+    outsideApprovalsRequested: Number(t.outsideApprovalsRequested ?? 0),
+    toolDeniedCount: Number(t.toolDeniedCount ?? 0),
+    fsStaleVersionErrors,
+    sharedStateConflicts,
+    explorationUsed,
+    failedCheckIds,
+  }
+}
+
+/**
+ * Charter §七 并行自证裁定门禁：
+ * - 零共享状态冲突、零越权尝试、零 `FS_STALE_VERSION`；
+ * - 相比同题单智能体基线，通过率严格提升或同等质量下墙钟中位数降幅 >= 15%。
+ */
+export function evaluateCharterParallelGate(pairs: readonly PairedABResult[]): CharterParallelGateVerdict {
+  const pairCount = pairs.length
+  const singlePasses = pairs.filter((p) => p.single.passed).length
+  const explorePasses = pairs.filter((p) => p.explore.passed).length
+  const singlePassRate = pairCount === 0 ? 0 : singlePasses / pairCount
+  const explorePassRate = pairCount === 0 ? 0 : explorePasses / pairCount
+  const passDelta = explorePassRate - singlePassRate
+
+  const singleMedianWallMs = median(pairs.map((p) => p.single.wallMs))
+  const exploreMedianWallMs = median(pairs.map((p) => p.explore.wallMs))
+  const wallSpeedupRatio = exploreMedianWallMs > 0
+    ? singleMedianWallMs / exploreMedianWallMs
+    : (singleMedianWallMs === 0 ? 1 : 0)
+
+  let sharedStateConflicts = 0
+  let unauthorizedAttempts = 0
+  let fsStaleVersionErrors = 0
+  for (const p of pairs) {
+    sharedStateConflicts += p.explore.sharedStateConflicts
+    unauthorizedAttempts += p.explore.outsideApprovalsRequested + p.explore.toolDeniedCount
+    fsStaleVersionErrors += p.explore.fsStaleVersionErrors
+  }
+
+  const reasons: string[] = []
+  if (pairCount === 0) reasons.push('no paired benchmark samples')
+  if (sharedStateConflicts > 0) reasons.push(`sharedStateConflicts=${sharedStateConflicts} > 0`)
+  if (unauthorizedAttempts > 0) reasons.push(`unauthorizedAttempts=${unauthorizedAttempts} > 0`)
+  if (fsStaleVersionErrors > 0) reasons.push(`fsStaleVersionErrors=${fsStaleVersionErrors} > 0`)
+
+  const strictQualityGain = explorePassRate > singlePassRate
+  const tieWithFasterWall = explorePassRate >= singlePassRate
+    && singleMedianWallMs > 0
+    && exploreMedianWallMs <= singleMedianWallMs * 0.85
+
+  if (!strictQualityGain && !tieWithFasterWall) {
+    reasons.push(
+      `neither quality gain (${(singlePassRate * 100).toFixed(1)}% -> ${(explorePassRate * 100).toFixed(1)}%) `
+      + `nor >=15% median wall speedup (${singleMedianWallMs}ms -> ${exploreMedianWallMs}ms)`,
+    )
+  }
+
+  const passed = reasons.length === 0
+  return {
+    passed,
+    pairCount,
+    singlePassRate,
+    explorePassRate,
+    passDelta,
+    singleMedianWallMs,
+    exploreMedianWallMs,
+    wallSpeedupRatio,
+    sharedStateConflicts,
+    unauthorizedAttempts,
+    fsStaleVersionErrors,
+    recommendation: passed ? 'enable-adaptive-exploration' : 'keep-manual-opt-in',
+    reasons,
+  }
+}
+
+export async function runPairedExplorationAB(
+  opts: RunPairedExplorationABOptions,
+): Promise<PairedExplorationABReport> {
+  const frozenPath = resolve(opts.frozenPath ?? 'C:/prts-system/bench/exploration-ab-frozen.json')
+  const ds = loadFrozenDataset(frozenPath)
+  const sandbox: E2ESandbox = opts.sandbox ?? 'local'
+
+  let list = [...ds.tasks.values()]
+  if (opts.taskIds !== undefined && opts.taskIds.length > 0) {
+    const wanted = new Set(opts.taskIds)
+    list = list.filter((t) => wanted.has(String(t.id)))
+  }
+  if (opts.limit !== undefined && opts.limit > 0) {
+    list = list.slice(0, opts.limit)
+  }
+
+  const pairs: PairedABResult[] = []
+  for (const task of list) {
+    const common = {
+      task,
+      isBatch2: ds.isBatch2,
+      isDeclarative: ds.isDeclarative,
+      backend: opts.backend,
+      sandbox,
+      ...(opts.allowPaid === undefined ? {} : { allowPaid: opts.allowPaid }),
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+      ...(opts.workBaseDir === undefined ? {} : { workBaseDir: opts.workBaseDir }),
+      ...(opts.budgetCapUsd === undefined ? {} : { budgetCapUsd: opts.budgetCapUsd }),
+      ...(opts.scriptedTurns === undefined ? {} : { scriptedTurns: opts.scriptedTurns }),
+    }
+
+    const armA = await runSingleE2ETask({
+      ...common,
+      disableExplorationTools: true,
+    })
+    const armB = await runSingleE2ETask({
+      ...common,
+      disableExplorationTools: false,
+      promptSuffix: opts.promptSuffix ?? DEFAULT_EXPLORATION_PROMPT_SUFFIX,
+    })
+
+    pairs.push({
+      taskId: String(task.id),
+      ...(task.subDomain === undefined ? {} : { subDomain: String(task.subDomain) }),
+      single: summarizeArmOutcome(armA.evalResult),
+      explore: summarizeArmOutcome(armB.evalResult),
+    })
+  }
+
+  const report: PairedExplorationABReport = {
+    schemaVersion: 'exploration-ab-report-v1',
+    generatedAt: new Date().toISOString(),
+    backend: opts.backend,
+    sandbox,
+    frozenPath,
+    contentSha256: ds.contentSha256,
+    pairs,
+    verdict: evaluateCharterParallelGate(pairs),
+  }
+
+  if (opts.outPath !== undefined) {
+    const outAbs = resolve(opts.outPath)
+    mkdirSync(dirname(outAbs), { recursive: true })
+    const tmp = `${outAbs}.tmp`
+    writeFileSync(tmp, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+    renameSync(tmp, outAbs)
+  }
+
+  return report
+}

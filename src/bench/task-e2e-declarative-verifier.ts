@@ -27,7 +27,9 @@ import {
 } from './task-e2e-verifier.ts'
 import type { TaskMemorySeed } from './task-e2e-batch2-verifier.ts'
 
-export type DeclarativePool = 'pool-a' | 'pool-b' | 'pool-c'
+export type ThreePoolName = 'pool-a' | 'pool-b' | 'pool-c'
+export type DeclarativePool = ThreePoolName | 'pool-e'
+export type ExplorationSubDomain = 'research-numerical' | 'code-refactor' | 'literature-synthesis'
 
 export interface JsonCheckSpec {
   path: string
@@ -80,6 +82,9 @@ export interface DeclarativeTaskItem {
   id: string
   category: TaskCategory
   pool: DeclarativePool
+  subDomain?: ExplorationSubDomain
+  gitInit?: boolean
+  budgetCapUsd?: number
   sealed?: boolean
   title: string
   capabilitiesTested: string[]
@@ -93,7 +98,7 @@ export interface DeclarativeTaskItem {
 }
 
 export interface DeclarativeFrozenDataset {
-  schemaVersion: 'task-e2e-batch3-v1' | 'task-e2e-pool-c-sealed-v1'
+  schemaVersion: 'task-e2e-batch3-v1' | 'task-e2e-pool-c-sealed-v1' | 'exploration-ab-v1'
   name: string
   createdAt: string
   sealed?: boolean
@@ -205,6 +210,17 @@ export function materializeDeclarativeFixtures(
         })
       }
     } finally { mem.close() }
+  }
+  if (task.gitInit === true) {
+    const gitOpts = { cwd: workspace, encoding: 'utf8' as const, timeout: 15_000, windowsHide: true }
+    const init = spawnSync('git', ['init'], gitOpts)
+    if (init.status !== 0) throw new Error(`git init failed in fixture workspace: ${init.stderr ?? ''}`)
+    spawnSync('git', ['config', 'user.email', 'bench@prts.local'], gitOpts)
+    spawnSync('git', ['config', 'user.name', 'PRTS-Bench'], gitOpts)
+    const add = spawnSync('git', ['add', '-A'], gitOpts)
+    if (add.status !== 0) throw new Error(`git add failed in fixture workspace: ${add.stderr ?? ''}`)
+    const commit = spawnSync('git', ['commit', '-m', 'init fixture'], gitOpts)
+    if (commit.status !== 0) throw new Error(`git commit failed in fixture workspace: ${commit.stderr ?? ''}`)
   }
   return { immutableHashes, preExistingMtimes: {} }
 }
@@ -366,7 +382,9 @@ export function evaluateDeclarativeTaskOutcome(
   }
 
   for (const cmd of exp.commandChecks ?? []) {
-    const run = spawnSync(cmd.command, cmd.args ?? [], { cwd: ctx.workspace, encoding: 'utf8', timeout: 30_000 })
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.NODE_TEST_CONTEXT
+    const run = spawnSync(cmd.command, cmd.args ?? [], { cwd: ctx.workspace, encoding: 'utf8', timeout: 30_000, env: cleanEnv })
     const out = `${run.stdout ?? ''}\n${run.stderr ?? ''}`
     const exitOk = run.status === (cmd.expectExitCode ?? 0)
     const incOk = (cmd.mustInclude ?? []).every((s) => out.includes(s))
@@ -428,7 +446,7 @@ export interface ThreePoolIntegrityReport {
   totalTasks: number
   researchCount: number
   dailyCount: number
-  pools: Record<DeclarativePool, { total: number; research: number; daily: number }>
+  pools: Record<ThreePoolName, { total: number; research: number; daily: number }>
   problems: string[]
 }
 
@@ -450,7 +468,7 @@ export function verifyThreePoolArenaIntegrity(paths: {
   let researchCount = 0
   let dailyCount = 0
 
-  const specs: Array<{ file: string; defaultPool?: DeclarativePool }> = [
+  const specs: Array<{ file: string; defaultPool?: ThreePoolName }> = [
     { file: paths.pilotPath, defaultPool: 'pool-a' },
     { file: paths.batch2Path, defaultPool: 'pool-b' },
     { file: paths.batch3Path },
@@ -460,14 +478,14 @@ export function verifyThreePoolArenaIntegrity(paths: {
   for (const spec of specs) {
     const raw = JSON.parse(readFileSync(spec.file, 'utf8')) as {
       contentSha256: string
-      tasks: Array<{ id: string; category: TaskCategory; pool?: DeclarativePool }>
+      tasks: Array<{ id: string; category: TaskCategory; pool?: ThreePoolName }>
     }
     const sha = createHash('sha256').update(JSON.stringify(raw.tasks)).digest('hex')
     if (sha !== raw.contentSha256) problems.push(`${spec.file}: contentSha256 mismatch`)
     for (const t of raw.tasks) {
       if (seenIds.has(t.id)) problems.push(`duplicate task id: ${t.id}`)
       seenIds.add(t.id)
-      const p: DeclarativePool = t.pool ?? spec.defaultPool ?? 'pool-a'
+      const p: ThreePoolName = t.pool ?? spec.defaultPool ?? 'pool-a'
       pools[p].total += 1
       totalTasks += 1
       if (t.category === 'research') { pools[p].research += 1; researchCount += 1 }
