@@ -26,6 +26,8 @@ export interface PolicyBundle {
     enabled: boolean
     escalateAfterErrors: number
   }
+  /** 可选：在工作台注入字段名逐字核对提醒（默认未启用；L0 硬边界：仅接受 boolean）。 */
+  verifyOutputKeysBeforeEvidence?: boolean
 }
 
 export const L0_SAFE_SUBTASK_TOOLS = [
@@ -141,6 +143,15 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
     }
   }
 
+  let verifyOutputKeysBeforeEvidence = false
+  if (r.verifyOutputKeysBeforeEvidence !== undefined) {
+    if (typeof r.verifyOutputKeysBeforeEvidence === 'boolean') {
+      verifyOutputKeysBeforeEvidence = r.verifyOutputKeysBeforeEvidence
+    } else {
+      clamped.push('verifyOutputKeysBeforeEvidence:invalid->false')
+    }
+  }
+
   return {
     bundle: {
       version,
@@ -149,6 +160,7 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
       localThinkingBudget: { explore, verify, closing },
       loopHintErrorThreshold,
       ...(hybridEscalation === undefined ? {} : { hybridEscalation }),
+      ...(verifyOutputKeysBeforeEvidence ? { verifyOutputKeysBeforeEvidence: true } : {}),
     },
     clamped,
   }

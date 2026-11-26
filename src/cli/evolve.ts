@@ -13,11 +13,12 @@
  *                        [--allow-paid] [--out receipt.json] [--json]
  *   prts evolve sweep    --data-root <d> [--dry-run] [--json]
  *   prts evolve status   --data-root <d> [--json]
+ *   prts evolve propose-policy --data-root <d> --title <t> --policy-json <json-or-path> --domains <csv> [--summary <s>] [--json]
  *
  * 退出码：0 成功 / 1 门禁未通过或失败 / 2 用法错误 / 75 评估分片暂停（缓存续跑）。
  * 数据根只读写 `--data-root` 指定目录；拒绝受保护的 `C:\prts-data` / `C:\prts-workspace`。
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AuditLog } from '../audit/index.ts'
 import { initCoreDb } from '../core/init.ts'
@@ -27,12 +28,14 @@ import { EpisodeStore } from '../runtime/episode-recorder.ts'
 import { createLocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { assertNotProtectedPath, loadFrozenDataset } from '../bench/task-e2e-runner.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
+import { buildPolicyBundleProposal } from '../skills/policy-bundle.ts'
 import type { ReplaySample } from '../skills/evolution-gate.ts'
 import {
   createE2ESampleEvaluator,
   diagnoseEpisodes,
   EvalPausedError,
   importBenchmarkReportAsEpisodes,
+  isSealedPoolCRef,
   loadBaselineFromReport,
   proposeDiagnosisAssets,
   runRsiEvolutionCycle,
@@ -51,7 +54,7 @@ function emit(args: string[], data: unknown, human: string): void {
 }
 
 function usage(): number {
-  console.error('usage: prts evolve <diagnose|run|sweep|status> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
+  console.error('usage: prts evolve <diagnose|run|sweep|status|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
   return 2
 }
 
@@ -282,6 +285,37 @@ async function status(args: string[], dataRoot: string): Promise<number> {
   }
 }
 
+async function proposePolicy(args: string[], dataRoot: string): Promise<number> {
+  const title = opt(args, '--title')
+  const policyRawArg = opt(args, '--policy-json')
+  const domains = csv(opt(args, '--domains'))
+  if (title === undefined || policyRawArg === undefined || domains.length === 0) return usage()
+  if (domains.some((d) => isSealedPoolCRef(d))) {
+    console.error('refusing to propose policy for sealed Pool C domain')
+    return 2
+  }
+  const rawText = policyRawArg.trim().startsWith('{') ? policyRawArg : readFileSync(policyRawArg, 'utf8')
+  const parsed = JSON.parse(rawText) as unknown
+  const { proposal, clamped } = buildPolicyBundleProposal(parsed, {
+    title,
+    summary: opt(args, '--summary') ?? title,
+    sourceDomains: domains,
+    canaryWindowRuns: 3,
+  })
+  const { graph, audit } = openGraph(dataRoot)
+  try {
+    const asset = graph.propose({ kind: 'owner' }, proposal)
+    const bundleStep = asset.steps.find((s) => s.startsWith('policy-bundle:'))
+    const bundle = bundleStep === undefined ? undefined : JSON.parse(bundleStep.slice('policy-bundle:'.length))
+    emit(args, { assetId: asset.id, phase: asset.phase, clamped, bundle },
+      `已提交 L2 PolicyBundle 候选：${asset.id}（${asset.title}，clamped=${clamped.length}）`)
+    return 0
+  } finally {
+    graph.close()
+    audit.close()
+  }
+}
+
 export async function evolveCommand(args: string[]): Promise<number> {
   const sub = args[0]
   const dataRoot = opt(args, '--data-root')
@@ -292,5 +326,6 @@ export async function evolveCommand(args: string[]): Promise<number> {
   if (sub === 'run') return run(args, dataRoot)
   if (sub === 'sweep') return sweep(args, dataRoot)
   if (sub === 'status') return status(args, dataRoot)
+  if (sub === 'propose-policy') return proposePolicy(args, dataRoot)
   return usage()
 }

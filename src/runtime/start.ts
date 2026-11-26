@@ -1521,7 +1521,12 @@ async function wireBootedRuntime(params: {
       ctx as unknown as {
         on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
       },
-      { ledger, workspace: o.workspace, maxEntries: policyBundle.workbenchMaxEntries },
+      {
+        ledger,
+        workspace: o.workspace,
+        maxEntries: policyBundle.workbenchMaxEntries,
+        ...(policyBundle.verifyOutputKeysBeforeEvidence === true ? { verifyOutputKeysBeforeEvidence: true } : {}),
+      },
     )
   const loopHint = process.env.PRTS_LOOP_HINT === 'off'
     ? undefined

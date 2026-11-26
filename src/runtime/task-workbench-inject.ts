@@ -23,6 +23,8 @@ export interface TaskWorkbenchDeps {
   workspace: string
   /** 工作区输入清单展示上限（L2 PolicyBundle 可调，L0 硬边界 1..40；默认 16）。 */
   maxEntries?: number
+  /** 可选（L2 PolicyBundle）：在 active 相位追加顶层键名/表头回读核对提醒。 */
+  verifyOutputKeysBeforeEvidence?: boolean
 }
 
 export interface TaskWorkbenchInjection {
@@ -160,6 +162,11 @@ export function attachTaskWorkbenchInjection(
           + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
           + '（遇缺条件/无法完成时调用 prts_task_block）。',
         )
+        if (deps.verifyOutputKeysBeforeEvidence === true) {
+          lines.push(
+            '字段核对: 若任务指定了 JSON 键名、CSV 表头或数值字段，输出必须逐字照抄顶层键名（勿改名、勿嵌套），写入后先用脚本回读核对全部键名与非空数值，无误再登记证据。',
+          )
+        }
       } else if (task.phase === 'verifying') {
         lines.push(
           '收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本；'

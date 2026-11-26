@@ -123,3 +123,37 @@ test('PB4 task-workbench-inject 消费 maxEntries 上限', async () => {
     assert.match(text, /f01\.txt, f02\.txt, f03\.txt 等共 10 项/)
   } finally { t.cleanup() }
 })
+
+test('PB5 verifyOutputKeysBeforeEvidence 经 L0 布尔校验并在 active 工作台注入字段核对提示', async () => {
+  const invalid = validateAndClampPolicyBundle({ verifyOutputKeysBeforeEvidence: 'yes' })
+  assert.equal(invalid.bundle.verifyOutputKeysBeforeEvidence, undefined)
+  assert.ok(invalid.clamped.includes('verifyOutputKeysBeforeEvidence:invalid->false'))
+
+  const valid = validateAndClampPolicyBundle({ verifyOutputKeysBeforeEvidence: true })
+  assert.equal(valid.bundle.verifyOutputKeysBeforeEvidence, true)
+  assert.deepEqual(valid.clamped, [])
+
+  const t = makeTmp('prts-pb-5-')
+  try {
+    const ws = join(t.dir, 'ws')
+    mkdirSync(ws, { recursive: true })
+    let handler: ((p: unknown, n: () => Promise<unknown>) => Promise<unknown>) | undefined
+    attachTaskWorkbenchInjection(
+      { on: (_n, fn) => { handler = fn; return () => {} } },
+      {
+        workspace: ws,
+        verifyOutputKeysBeforeEvidence: valid.bundle.verifyOutputKeysBeforeEvidence,
+        ledger: {
+          taskForSession: () => ({ id: 't1', phase: 'active', title: 't', objective: 'o', resume: { next: null, open: [] } }) as never,
+          steps: () => [],
+          evidence: () => [],
+        },
+      },
+    )
+    const res = await handler!({ agent: { session: { id: 's1' } } }, async () => ({ kind: 'enter', messages: [] })) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+    }
+    const text = res.messages[0]!.content[0]!.text
+    assert.match(text, /字段核对:/)
+  } finally { t.cleanup() }
+})
