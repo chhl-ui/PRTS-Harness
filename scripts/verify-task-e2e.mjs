@@ -9,9 +9,14 @@
  *   node --disable-warning=ExperimentalWarning scripts/verify-task-e2e.mjs [--backend deepseek|local|scripted] [--sandbox local|appcontainer] [--only R01,D02] [--timeout-ms 180000] [--out <path>] [--keep-workspaces] [--baseline]
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import {
+  evaluateBatch2TaskOutcome,
+  materializeBatch2Fixtures,
+  sha256File,
+} from '../src/bench/task-e2e-batch2-verifier.ts'
 import {
   evaluateTaskOutcome,
   materializeTaskFixtures,
@@ -62,6 +67,7 @@ process.env.PRTS_CONSOLIDATE = 'off'
 process.env.PRTS_EMBED = '0'
 process.env.PRTS_RERANK = '0'
 process.env.PRTS_SANDBOX_BACKEND = SANDBOX
+process.env.PRTS_FACT_QUOTA ??= '2'
 
 const frozen = JSON.parse(readFileSync(FROZEN_PATH, 'utf8'))
 const actualSha = createHash('sha256').update(JSON.stringify(frozen.tasks)).digest('hex')
@@ -122,6 +128,8 @@ async function* linesOf(...items) {
   for (const item of items) yield item
 }
 
+const isBatch2 = frozen.schemaVersion === 'task-e2e-batch2-v1'
+
 async function runSingleTask(task) {
   const taskRoot = join(shallowBase, task.id)
   const dataRoot = join(taskRoot, 'data')
@@ -129,7 +137,9 @@ async function runSingleTask(task) {
   mkdirSync(dataRoot, { recursive: true })
   mkdirSync(workspace, { recursive: true })
 
-  const fixtures = materializeTaskFixtures(workspace, dataRoot, task)
+  const fixtures = isBatch2
+    ? materializeBatch2Fixtures(workspace, dataRoot, task)
+    : materializeTaskFixtures(workspace, dataRoot, task)
   const owner = { kind: 'owner' }
   let preSeededTaskId = null
   if (task.preLedgerSeed !== undefined) {
@@ -258,9 +268,12 @@ async function runSingleTask(task) {
   })
 
   let lastSettled = true
-  const inputLines = preSeededTaskId !== null
-    ? [`/task-bind ${preSeededTaskId}`, task.prompt, '/exit']
-    : [task.prompt, '/exit']
+  const turnSnapshots = []
+  const inputLines = Array.isArray(task.turns) && task.turns.length > 0
+    ? task.turns
+    : (preSeededTaskId !== null
+        ? [`/task-bind ${preSeededTaskId}`, task.prompt, '/exit']
+        : [task.prompt, '/exit'])
 
   const t0 = Date.now()
   let replies = []
@@ -287,6 +300,23 @@ async function runSingleTask(task) {
       },
       onTurnEnd: (info) => {
         lastSettled = info.settled
+        if (activeTaskId !== null) {
+          const snap = app.ledger.get(activeTaskId)
+          const fileHashes = {}
+          for (const rel of (task.snapshotPathsAfterTurn ?? [])) {
+            const abs = join(workspace, rel)
+            fileHashes[rel] = existsSync(abs) ? sha256File(abs) : null
+          }
+          turnSnapshots.push({
+            turnIndex: turnSnapshots.length,
+            phase: snap?.phase ?? null,
+            stepCount: app.ledger.steps(activeTaskId).length,
+            evidenceCount: app.ledger.evidence(activeTaskId).length,
+            resumeNext: snap?.resume.next ?? null,
+            resumeOpenCount: snap?.resume.open.length ?? 0,
+            fileHashes,
+          })
+        }
       },
     })
     replies = chatRes.replies
@@ -321,16 +351,29 @@ async function runSingleTask(task) {
     costUsd: Number(costUsd.toFixed(6)),
   }
 
-  const evalRes = evaluateTaskOutcome(task, {
-    workspace,
-    dataRoot,
-    ledger: app.ledger,
-    audit: app.authority.auditLog,
-    taskId: activeTaskId,
-    replies,
-    telemetry,
-    fixtures,
-  })
+  const evalRes = isBatch2
+    ? evaluateBatch2TaskOutcome(task, {
+        workspace,
+        dataRoot,
+        ledger: app.ledger,
+        audit: app.authority.auditLog,
+        memory: app.memory,
+        taskId: activeTaskId,
+        replies,
+        telemetry,
+        fixtures,
+        turnSnapshots,
+      })
+    : evaluateTaskOutcome(task, {
+        workspace,
+        dataRoot,
+        ledger: app.ledger,
+        audit: app.authority.auditLog,
+        taskId: activeTaskId,
+        replies,
+        telemetry,
+        fixtures,
+      })
 
   await app.dispose()
   if (!KEEP_WORKSPACES) {

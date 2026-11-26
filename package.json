@@ -23,6 +23,7 @@
     "verify:a10": "node --disable-warning=ExperimentalWarning scripts/verify-budget-a10.mjs",
     "verify:a11": "node --disable-warning=ExperimentalWarning scripts/verify-migration-a11.mjs",
     "verify:e2e": "node --disable-warning=ExperimentalWarning scripts/verify-task-e2e.mjs",
+    "verify:e2e:batch2": "node --disable-warning=ExperimentalWarning scripts/verify-task-e2e.mjs --backend local --frozen C:/prts-system/bench/task-e2e-batch2-frozen.json --out C:/prts-benchmark/task-e2e-batch2-2026-11-26/verify-result-local.json",
     "verify:charter": "node --disable-warning=ExperimentalWarning scripts/verify-charter.mjs",
     "trial:report": "node --disable-warning=ExperimentalWarning src/cli/prts.ts trial report",
     "secret:set": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/set-secret.ps1",
