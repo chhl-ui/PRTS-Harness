@@ -33,6 +33,7 @@ export interface EvolutionSchedulerDeps {
   episodes: EpisodeStore
   events?: { on(name: string, fn: (payload: unknown) => void): () => void }
   gpuMutex?: LocalGpuMutex
+  hasActiveBackgroundWork?: () => boolean
   arbiter?: CostArbiter
   cost?: Pick<CostStore, 'summary'>
   monthlyCapUsd?: number
@@ -48,6 +49,7 @@ export interface EvolutionSchedulerStats {
   sweepsApplied: number
   proposalsCreated: number
   gpuDeferred: number
+  workDeferred: number
   budgetSkipped: number
   lastRunAtMs: number | null
   lastError: string | null
@@ -67,7 +69,7 @@ export function attachEvolutionScheduler(deps: EvolutionSchedulerDeps): Evolutio
   const log = deps.log ?? ((m: string) => console.error(m))
 
   const stats: EvolutionSchedulerStats = {
-    runs: 0, sweepsApplied: 0, proposalsCreated: 0, gpuDeferred: 0, budgetSkipped: 0,
+    runs: 0, sweepsApplied: 0, proposalsCreated: 0, gpuDeferred: 0, workDeferred: 0, budgetSkipped: 0,
     lastRunAtMs: null, lastError: null, running: false,
   }
 
@@ -86,6 +88,13 @@ export function attachEvolutionScheduler(deps: EvolutionSchedulerDeps): Evolutio
   const execute = async (): Promise<void> => {
     if (disposed) return
     const nowMs = now()
+
+    // 0. 活跃后台任务/探索期间让路
+    if (deps.hasActiveBackgroundWork?.() === true) {
+      stats.workDeferred += 1
+      schedule(idleMs)
+      return
+    }
 
     // 1. 硬件闸：前台忙碌立即让路并延后重排
     let releaseGpu: (() => void) | undefined

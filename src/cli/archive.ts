@@ -53,6 +53,13 @@ const SKILLS_TABLES = ['skill_events', 'skills']
 const KB_TABLES = ['kb_documents', 'kb_chunks']
 const EMOTION_TABLES = ['emotion_events', 'emotion_state']
 const META_ASSETS_TABLES = ['meta_asset_events', 'meta_assets']
+const EXPLORATION_TABLES = [
+  'bg_jobs',
+  'exploration_runs',
+  'exploration_branches',
+  'blackboard_entries',
+  'exploration_episode_links',
+]
 
 /**
  * 人格设定的快照。
@@ -295,6 +302,14 @@ export function exportArchive(input: {
     for (const t of KB_TABLES) counts[t] = countIn(dest, t)
   }
 
+  const explorationDbSrc = join(input.dataRoot, 'exploration.sqlite')
+  if (existsSync(explorationDbSrc)) {
+    const dest = join(input.outDir, 'exploration.sqlite')
+    vacuumInto(explorationDbSrc, dest)
+    sha256['exploration.sqlite'] = sha256File(dest)
+    for (const t of EXPLORATION_TABLES) counts[t] = countIn(dest, t)
+  }
+
   // 人格快照：整份 profile 文件复制进归档。人设嵌在其中的 agent-preset.persona 里，
   // 单独抽出来需要 YAML 解析 + 回写，格式一漂移人设就失效；整份存 + 哈希比对更稳。
   let persona: PersonaSnapshot | null = null
@@ -395,9 +410,13 @@ export function importArchive(input: {
     join(input.dataRoot, 'meta-assets.sqlite'), META_ASSETS_TABLES, manifest.counts, counts,
     (p) => verifySingleChain(p, (x) => MetaAssetGraph.open(x)), '导入后核对失败：meta-assets.sqlite 事件链在',
   )
-  // KB 无链：sha 已在落地前逐文件核对，这里只核对条数（文件不存在则跳过）。
+  // KB / Exploration 无链：sha 已在落地前逐文件核对，这里只核对条数（文件不存在则跳过）。
   verifyImportedStore(
     join(input.dataRoot, 'kb.sqlite'), KB_TABLES, manifest.counts, counts,
+    () => ({ ok: true }), '',
+  )
+  verifyImportedStore(
+    join(input.dataRoot, 'exploration.sqlite'), EXPLORATION_TABLES, manifest.counts, counts,
     () => ({ ok: true }), '',
   )
 

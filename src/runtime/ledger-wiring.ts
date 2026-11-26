@@ -9,11 +9,11 @@
  */
 import type { Authority } from '../authority/index.ts'
 import { priceOf, type CostStore, type PriceTable } from '../cost/index.ts'
-import type { Ledger, TaskId } from '../ledger/index.ts'
+import { usageExceeded, type Ledger, type TaskId, type TaskSnapshot } from '../ledger/index.ts'
 import { isLedgerTool, type StepAllocator } from './task-tools.ts'
 import { isSandboxDenial } from './tool-denial.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
-import { ToolLoopGuard, type LoopHintEvent } from './tool-loop-guard.ts'
+import { ToolLoopGuard, type LoopHintEvent, type SuspectEvent } from './tool-loop-guard.ts'
 
 export interface LedgerHooksDeps {
   ctx: {
@@ -37,6 +37,12 @@ export interface LedgerHooksDeps {
     cacheReadTokens?: number
     cacheWriteTokens?: number
   }) => void
+  /** 将未直接绑定的子会话/后台会话映射到父任务 ID（修复 F4 子会话用量归属）。 */
+  resolveParentTaskId?: (sessionId: string) => TaskId | undefined
+  /** 任务累计用量超限并自动转 blocked 时触发（用于联动取消该任务下后台作业）。 */
+  onBudgetExceeded?: (taskId: TaskId, snap: TaskSnapshot) => void
+  /** `ToolLoopGuard` 触发疑似循环时回调（供后台 Actor 自动止损）。 */
+  onLoopSuspected?: (e: SuspectEvent) => void
 }
 
 export interface LedgerHooks {
@@ -121,6 +127,15 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
               `[prts] tool loop suspected: ${exec.name} 连续 ${verdict.count} 次相同参数`
               + `（session ${loopSessionId}，指纹 ${verdict.fingerprint}）`,
             )
+            try {
+              deps.onLoopSuspected?.({
+                kind: 'tool.loop.suspected',
+                sessionId: loopSessionId,
+                tool: exec.name,
+                count: verdict.count,
+                fingerprint: verdict.fingerprint,
+              })
+            } catch { /* 循环止损回调失败不阻断工具结果 */ }
           }
         }
       } catch { /* 循环检测是观测，失败静默 */ }
@@ -208,13 +223,25 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
       toolLoopGuard.reset(sessionId)
       const acc = turnUsage.get(sessionId)
       turnUsage.delete(sessionId)
-      const task = ledger.taskForSession(sessionId)
+      let task = ledger.taskForSession(sessionId)
+      if (task === undefined && deps.resolveParentTaskId !== undefined) {
+        const parentTaskId = deps.resolveParentTaskId(sessionId)
+        if (parentTaskId !== undefined) {
+          try { task = ledger.get(parentTaskId) } catch { task = undefined }
+        }
+      }
       if (task === undefined) return
-      ledger.chargeUsage(task.id, {
+      if (task.phase === 'done' || task.phase === 'cancelled') return
+      const updated = ledger.chargeUsage(task.id, {
         rounds: 1,
         ms: acc === undefined ? 0 : Math.max(0, Date.now() - acc.startedAtMs),
         costUsd: acc?.usd ?? 0,
       })
+      if (usageExceeded(updated.usage, updated.budget).length > 0) {
+        try {
+          deps.onBudgetExceeded?.(updated.id, updated)
+        } catch { /* 预算超限联动回调失败不阻断主流程 */ }
+      }
     } catch (error) {
       console.error(`[prts] task usage charge failed: ${error instanceof Error ? error.message : String(error)}`)
     }

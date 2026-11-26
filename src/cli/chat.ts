@@ -224,10 +224,13 @@ export async function waitIdle(
   agent: { status: string },
   ms = resolveTurnTimeoutMs(),
   onStall?: (elapsedMs: number) => void,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) return false
   await new Promise((r) => setTimeout(r, 150))
   const t0 = Date.now()
   while (Date.now() - t0 < ms) {
+    if (signal?.aborted) return false
     if (agent.status === 'idle' && Date.now() - t0 > 200) return true
     const elapsed = Date.now() - t0
     if (onStall !== undefined) {

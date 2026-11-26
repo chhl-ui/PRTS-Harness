@@ -459,7 +459,7 @@ export async function runBackgroundJobs(deps: ChatDeps, arg: string): Promise<vo
               : j.prompt.slice(0, 40)
         deps.out(`  ${j.jobId}  ${j.status.padEnd(10)} ${j.taskId}  ${detail}\n`)
       }
-      deps.out('  取消排队/运行中作业：/bg cancel <jobId>；解除阻塞：批准动作卡或 /task-approve · 工作台直操\n')
+      deps.out('  取消作业：/bg cancel <jobId>；恢复挂起/中断作业：/bg resume <jobId> [--approve]\n')
     }
     deps.onIdle?.()
     return
@@ -477,7 +477,25 @@ export async function runBackgroundJobs(deps: ChatDeps, arg: string): Promise<vo
     deps.onIdle?.()
     return
   }
-  deps.out('[prts] 用法：/bg [list | cancel <jobId>]\n')
+  if (trimmed === 'resume' || trimmed.startsWith('resume ')) {
+    const tokens = trimmed.slice('resume'.length).trim().split(/\s+/).filter(Boolean)
+    const approveActionCard = tokens.includes('--approve')
+    const jobId = tokens.find((t) => !t.startsWith('--')) ?? ''
+    if (jobId === '') {
+      deps.out('[prts] 用法：/bg resume <jobId> [--approve]\n')
+      deps.onIdle?.()
+      return
+    }
+    try {
+      const job = pool.resume(jobId, { approveActionCard })
+      deps.out(`[prts] 已恢复后台作业 ${job.jobId}（状态：${job.status}；task=${job.taskId}）\n`)
+    } catch (error) {
+      deps.out(`[prts] 恢复后台作业失败：${error instanceof Error ? error.message : String(error)}\n`)
+    }
+    deps.onIdle?.()
+    return
+  }
+  deps.out('[prts] 用法：/bg [list | cancel <jobId> | resume <jobId> [--approve]]\n')
   deps.onIdle?.()
 }
 

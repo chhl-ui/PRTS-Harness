@@ -134,7 +134,7 @@ export function evaluateClosureHealth(
       set.add(r.tier1Version)
       tier1VersionsBySession.set(r.sessionId, set)
     }
-    if (r.cacheReadTokens !== undefined && r.tierTokens !== undefined) {
+    if (r.cacheReadTokens !== undefined && r.tierTokens !== undefined && !r.sessionId.startsWith('subtask-')) {
       const denom = r.tierTokens.tier0 + r.tierTokens.tier1 + r.tierTokens.tier2
       if (denom > 0) {
         const hitRate = Math.max(0, Math.min(1, r.cacheReadTokens / denom))

@@ -53,6 +53,7 @@ const ALL_BACKUP_DBS: readonly string[] = [
   'reminders.sqlite',
   'cost.sqlite',
   'meta-assets.sqlite',
+  'exploration.sqlite',
 ]
 
 const TABLE_GROUPS: Record<string, readonly string[]> = {
@@ -72,6 +73,13 @@ const TABLE_GROUPS: Record<string, readonly string[]> = {
   'skills.sqlite': ['skill_events', 'skills'],
   'emotion.sqlite': ['emotion_events', 'emotion_state'],
   'meta-assets.sqlite': ['meta_asset_events', 'meta_assets'],
+  'exploration.sqlite': [
+    'bg_jobs',
+    'exploration_runs',
+    'exploration_branches',
+    'blackboard_entries',
+    'exploration_episode_links',
+  ],
 }
 
 export interface BackupFileEntry {

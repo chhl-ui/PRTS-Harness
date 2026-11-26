@@ -21,6 +21,7 @@ import type { Authority } from '../authority/index.ts'
 import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
 import { prematerializeLocalWriteGrant } from '../sandbox/workspace-acl.ts'
 import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
+import { createWorkerAgent, type WorkerAgentsService } from './worker-agent.ts'
 
 export interface SubtaskPlan {
   /** 规范化后的 taskId（已过白名单）。 */
@@ -78,6 +79,8 @@ export const DEFAULT_SUBTASK_ALLOWED_TOOLS = [
   'bash',
   'prts_artifact_check',
   'prts_doc_inspect',
+  'prts_board_post',
+  'prts_board_read',
 ] as const
 
 type SubtaskScopedTools = {
@@ -288,7 +291,7 @@ export async function spawnSubtask(
   }
   ensureSubtaskDir(plan)
 
-  const agents = deps.ctx.get('agents') as { create(o: unknown): Promise<AgentHandleLike> } | undefined
+  const agents = deps.ctx.get('agents') as WorkerAgentsService | undefined
   if (agents === undefined) throw new Error('subtask: agents service unavailable')
 
   // 先注册后创建：反过来会留一个「已创建但未注册」的窗口。
@@ -302,29 +305,17 @@ export async function spawnSubtask(
   } else {
     deps.authority.registerSessionRoots(plan.sessionId, [plan.dir], deps.parentSessionId)
   }
-  const subtaskEffort = resolveSubtaskReasoningEffort()
   let handle: AgentHandleLike
   try {
-    handle = await agents.create({
+    handle = await createWorkerAgent({
+      agents,
       sessionId: plan.sessionId,
-      meta: {
-        cwd: plan.dir,
-        origin: 'subagent',
-        parentSession: deps.parentSessionId,
-        delegationDepth: 1,
-      },
-      agentOptions: {
-        provider: deps.provider,
-        model: deps.model,
-        ...(subtaskEffort === undefined ? {} : { reasoningEffort: subtaskEffort }),
-      },
-      ...(process.env.PRTS_SUBTASK_TOOLS === 'off'
-        ? {}
-        : {
-            setup: (agentCtx: { get(name: string): unknown }): void => {
-              applySubtaskToolPolicy(agentCtx.get('tools'), deps.allowedTools)
-            },
-          }),
+      cwd: plan.dir,
+      parentSessionId: deps.parentSessionId,
+      provider: deps.provider,
+      model: deps.model,
+      allowedTools: deps.allowedTools,
+      role: mode === 'verify' ? 'verify' : 'general',
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)
