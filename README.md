@@ -140,16 +140,16 @@ src\
   persona\      人格预设      emotion\  情感状态      skills\  进化：候选 / 评估 / 采用 / 回退
   proactive\    前瞻回忆      reminders\ 任务提醒        cost\    费用计量
   spill\        工具输出卸载：超阈值落文件与多尺度视觉卸载，read 可回读
-  artifacts\    交付物确定性结构校验器（.xlsx 公式/错误码、.docx 标题层级/表格列宽/媒体完整性）
+  artifacts\    交付物确定性结构校验器（.xlsx/.docx/.png/.pdf 校验与 `prts_doc_inspect` 探针）
   archive\      加密增量备份与冷热分层（`prts backup`）
   devices\      物理设备 Digital Twin 核对与安全联锁（面板协议已接，真实驱动源冻结）
   kb\           外部静态知识库：页段级引用 + 只读工具 + 外部污点（T2-a）
   runtime\      start.ts（boot + 接线）、assembly.ts（注入链）、task-tools、subtask、
                 background-actors、clean-room-verifier、terminal-server、owner-protocol、
                 owner-query、owner-mutate、各 *-tools、tool-loop-guard
-  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact）
+  cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact / evolve）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           275 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           312 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -162,6 +162,7 @@ test\           275 个测试文件；test\support\ 是驱动、脚本化模型�
 | `memory.sqlite` | 长期记忆：片段、事实、认知编译投影（PolicyMem / Timeline / WorldModel）、向量索引、巩固与纠正记录 |
 | `persona.sqlite` | 人格预设与当前 active |
 | `skills.sqlite` · `emotion.sqlite` · `meta-assets.sqlite` | 技能库、情感状态、跨领域演进资产哈希链库（均纳入 `prts archive` 与 `prts backup` 全链校验） |
+| `episodes.sqlite` | 任务轨迹回放与 Soft-RSI 诊断日志（`privacyTier` 默认 `private` 隔离） |
 | `proactive.sqlite` · `reminders.sqlite` · `cost.sqlite` | 主动性/留言、任务提醒、费用计量辅助库 |
 | `model-profile.json` | `/model` 写入的后端预设；两个入口（`chat:serve` / `prts chat`）启动时读并覆盖 env |
 | `terminal.endpoint` | 所有者通道的管道名（listen 成功之后才原子发布） |
@@ -183,7 +184,7 @@ test\           275 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`npm test` 本机实测 **1317 passed / 0 failed**（2026-11-14 晚，236 个测试文件；从 pwsh 7 直接跑、PSModulePath 未清洗也全绿——该污染的根因已修，见 `docs\TODO.md` §C）。`package.json` 的 `npm test` 已默认带上 `--test-concurrency=4`（防止 16 核默认并发争用 runtime/pwsh 偶发挂起；单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
+- **测试**：`node --test` 全量实测 **1610 passed / 0 failed**（2026-11-26，312 个测试文件分两组全覆盖跑通；`npm run typecheck` 零错误）。`package.json` 的 `npm test` 已默认带上 `--test-concurrency=4`（防止 16 核默认并发争用 runtime/pwsh 偶发挂起；单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 9 项（含 V1-08 上下文）、机制级 1 项（V1-05）、部分 2 项、未验 5 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。

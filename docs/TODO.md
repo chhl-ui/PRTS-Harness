@@ -1,6 +1,6 @@
 # PRTS 待办清单
 
-> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-24（PLAN-10 Wave 0–1 收官 + 首版工程冻结套件 A03/A06/A07/A09/A10/A11 全部 PASS + `forgetSessionTurns` 级联删除落地 + 只读 `prts trial report` 上线：A03 40/40+10/10；A04 10/10+3/3；A05 11/12；A06 20/20；A07 30/30；A09 反馈 P95 0.23ms/停止 50/50<=359ms；A10 10/10+10/10；A11 10/10；全量 296 文件 1526 用例 0 失败）
+> 详细判据与恢复命令见 `docs/PENDING-2026-11-05.md`；下一阶段探索拓扑计划见 `C:\Users\Administrator\Desktop\设计和计划\PRTS-PLAN-10-EXPLORATION-TOPOLOGY-2026-11-23.md`。最后更新：2026-11-26（Non-Parametric RSI Stage 0–3 全部落地，模型后训练 L5 按博士决定冻结；L2 `PolicyBundle` 候选 `ast-a9ff9088` 经 Gen 4 门禁晋升 `canary`；Charter `A01` 60 题三池一次性终审 PASS：总分 54/60=90.0%、科研 26/30=86.7%、日常 28/30=93.3%、Pool C 18/20=90.0%；全量 312 文件 1610 用例 0 失败、`npm run typecheck` 0 错误）
 
 ## 0. 初版范围变更
 
@@ -103,8 +103,10 @@
 - **`A09` 前台反馈 P95 与硬停机时延（`npm run verify:a09`）**：`bench/responsiveness-a09-frozen.json`（50 管道查询 + 50 停止试次含 Windows Supervisor Job Object S2/S3，守卫单测 `test/bench/responsiveness-a09-frozen.test.ts`），实测 **反馈 P95 = 0.229ms（max 0.933ms）· 停止 50 / 50（P95 = 134.896ms，max 358.899ms ≤ 2000ms）PASS**，证据 `C:/prts-benchmark/responsiveness-a09-2026-11-24/verify-result.json`。
 - **`A10` 预算内完成与超预算停在边界（`npm run verify:a10`）**：`bench/budget-a10-frozen.json`（10 within + 10 over，守卫单测 `test/bench/budget-a10-frozen.test.ts`），覆盖 `maxCostUsd`/`maxRounds`/`maxMs`、`priceOf`、`CostStore` 双账户分账、本地预设零单价守卫、`checkCostGate` 与 `CostArbiter` 五路仲裁，**within 10 / 10 + over 10 / 10 PASS**，证据 `C:/prts-benchmark/budget-a10-2026-11-24/verify-result.json`。
 - **`A11` 完整备份恢复与组件替换演练（`npm run verify:a11`）**：`bench/migration-a11-frozen.json`（5 backup-restore + 5 component-swap，守卫单测 `test/bench/migration-a11-frozen.test.ts`），覆盖全 10 库加密增量灾备/还原、明文归档往返、6 链库与 6 字段 `repro` 核对及 `deepseek <-> llama-sage-q4/q8` 切换演练，**10 / 10 PASS**，证据 `C:/prts-benchmark/migration-a11-2026-11-24/verify-result.json`。
-- **`verify:charter` 总控成绩单**：`scripts/verify-charter.mjs`（`C:/prts-benchmark/charter-scorecard-2026-11-24.json`）汇总 `A01–A12`：工程/模型实测 **PASS 9 项**（`A02–A07`、`A09–A11`）、Wave 2 冻结 **1 项**（`A08`）、待真实试用 **2 项**（`A01`、`A12`）。
+- **`verify:charter` 总控成绩单**：`scripts/verify-charter.mjs`（`C:/prts-benchmark/charter-scorecard-2026-11-24.json`）汇总 `A01–A12`：工程/模型实测 **PASS 10 项**（`A01` 60 题 2026-11-26 PASS、`A02–A07`、`A09–A11`）、Wave 2 冻结 **1 项**（`A08`）、待真实试用 **1 项**（`A12`）。
 - **`T0-a` 7 天试用核销只读报表（`npm run trial:report` / `prts trial report`）**：`src/cli/trial.ts`（`TR1–TR3`），严格只读汇总 `V1-07/12/13/16` 与 `T3-a` 门槛进度。
+- **Non-Parametric RSI（Stage 0–3，2026-11-26 全部落地，模型后训练 L5 按博士决定冻结）**：`docs/design-rsi-closed-loop-2026-11-26.md`、`EpisodeStore`（`episodes.sqlite`）+ `MetaAssetGraph` 瞬态尾块注入 + `prts evolve`（`diagnose|run|sweep|status|propose-policy`）、L2 `PolicyBundle`（L0 裁剪 + `verifyOutputKeysBeforeEvidence`，候选 `ast-a9ff9088` 经 Gen 4 门禁晋升 `canary`）、`.png`/`.pdf` 校验、`prts_doc_inspect`、`apply_patch` K2a 全路径守卫、L3 `cordis-plugin` V1-09 演练、受控混合路由与空闲进化调度器（月度硬上限 `$5.00`）。
+- **`A01` 60 题三池竞技场一次性终审（2026-11-26，本地 `sage-a1.5-q4`，零付费 API，PASS）**：`verifyThreePoolArenaIntegrity` 校验 60 题（30R+30D，Pool A/B/C 各 20）完整；Pool C（`bench/sealed/task-e2e-pool-c-sealed.json`）一次性启封 `18/20 (90.0%)`；`evaluateCharterA01Gate` 裁定 **总分 `54/60 (90.0% ≥ 85%)`、科研 `26/30 (86.7% ≥ 80%)`、日常 `28/30 (93.3% ≥ 80%)`、Pool C `18/20 (90.0% ≥ 80%)` → PASS**（证据 `C:/prts-benchmark/charter-a01-pool-c-2026-11-26/charter-a01-60-report.json`；次要参考含 Gen 4 `l2-policy-v2` 10 题缓存为 `56/60 = 93.3%`）。
 
 ## B. 等博士（判据是主观认定，无法代做）
 
