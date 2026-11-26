@@ -125,27 +125,56 @@ async function run(args: string[], dataRoot: string): Promise<number> {
   const backend = (opt(args, '--backend') ?? 'local') as 'local' | 'scripted' | 'deepseek'
   const sandbox = (opt(args, '--sandbox') ?? 'local') as 'local' | 'appcontainer'
   if (!['local', 'scripted', 'deepseek'].includes(backend) || !['local', 'appcontainer'].includes(sandbox)) return usage()
-  const devPrefix = opt(args, '--dev-prefix') ?? 'pilot'
-  const holdoutPrefix = opt(args, '--holdout-prefix') ?? 'batch2'
-  const dev = loadFrozenDataset(frozenDev)
-  const hold = loadFrozenDataset(frozenHoldout)
+  const devPrefixes = csv(opt(args, '--dev-prefix'))
+  const holdoutPrefixes = csv(opt(args, '--holdout-prefix'))
+  const devDatasets = csv(frozenDev).map((p) => loadFrozenDataset(p))
+  const holdDatasets = csv(frozenHoldout).map((p) => loadFrozenDataset(p))
+  if (devDatasets.length === 0 || holdDatasets.length === 0) return usage()
+  for (const ds of [...devDatasets, ...holdDatasets]) {
+    if (ds.isSealed) {
+      console.error(`refusing to run RSI evolution against sealed Pool C dataset: ${ds.path}`)
+      return 2
+    }
+  }
 
-  const mk = (ids: string[], kind: ReplaySample['kind'], ds: typeof dev, prefix: string): ReplaySample[] =>
-    ids.map((id) => {
+  const resolveIn = (
+    datasets: typeof devDatasets,
+    prefixes: string[],
+    fallbackPrefix: string,
+    id: string,
+  ): { ds: (typeof devDatasets)[number]; task: any; prefix: string } => {
+    for (let i = 0; i < datasets.length; i += 1) {
+      const ds = datasets[i]!
       const t = ds.tasks.get(id)
-      if (t === undefined) throw new Error(`task ${id} not in ${ds.path}`)
+      if (t !== undefined) {
+        return { ds, task: t, prefix: prefixes[i] ?? prefixes[0] ?? fallbackPrefix }
+      }
+    }
+    throw new Error(`task ${id} not found in any loaded dataset`)
+  }
+
+  const mk = (
+    ids: string[],
+    kind: ReplaySample['kind'],
+    datasets: typeof devDatasets,
+    prefixes: string[],
+    fallbackPrefix: string,
+  ): ReplaySample[] =>
+    ids.map((id) => {
+      const { task: t, prefix } = resolveIn(datasets, prefixes, fallbackPrefix, id)
       return { id, domain: `${prefix}-${String(t.category)}`, kind, input: String(t.title) }
     })
+
   const samples: ReplaySample[] = [
-    ...mk(csv(opt(args, '--only-target')), 'target', dev, devPrefix),
-    ...mk(csv(opt(args, '--only-regression')), 'regression', hold, holdoutPrefix),
-    ...mk(csv(opt(args, '--only-holdout')), 'holdout', hold, holdoutPrefix),
+    ...mk(csv(opt(args, '--only-target')), 'target', devDatasets, devPrefixes, 'pilot'),
+    ...mk(csv(opt(args, '--only-regression')), 'regression', holdDatasets, holdoutPrefixes, 'batch2'),
+    ...mk(csv(opt(args, '--only-holdout')), 'holdout', holdDatasets, holdoutPrefixes, 'batch2'),
   ]
   if (samples.length === 0) { console.error('至少需要一个 --only-target/--only-holdout/--only-regression'); return 2 }
 
   const baseline = new Map<string, any>()
-  for (const p of [opt(args, '--baseline-dev'), opt(args, '--baseline-holdout')]) {
-    if (p !== undefined) for (const [k, v] of loadBaselineFromReport(p)) baseline.set(k, v)
+  for (const p of [...csv(opt(args, '--baseline-dev')), ...csv(opt(args, '--baseline-holdout'))]) {
+    for (const [k, v] of loadBaselineFromReport(p)) baseline.set(k, v)
   }
 
   const { graph, audit } = openGraph(dataRoot)
@@ -154,8 +183,18 @@ async function run(args: string[], dataRoot: string): Promise<number> {
     const asset = graph.get(assetId)
     if (asset === undefined) { console.error(`asset ${assetId} not found`); return 2 }
     const maxBudget = opt(args, '--max-budget-usd') === undefined ? 0.5 : Number(opt(args, '--max-budget-usd'))
+    const devIdToPrefix = new Map<string, string>()
+    devDatasets.forEach((ds, i) => {
+      const p = devPrefixes[i] ?? devPrefixes[0] ?? 'pilot'
+      for (const id of ds.tasks.keys()) devIdToPrefix.set(id, p)
+    })
+    const holdIdToPrefix = new Map<string, string>()
+    holdDatasets.forEach((ds, i) => {
+      const p = holdoutPrefixes[i] ?? holdoutPrefixes[0] ?? 'batch2'
+      for (const id of ds.tasks.keys()) holdIdToPrefix.set(id, p)
+    })
     const evaluator = createE2ESampleEvaluator({
-      datasets: [dev, hold],
+      datasets: [...devDatasets, ...holdDatasets],
       backend, sandbox,
       allowPaid: flag(args, '--allow-paid'),
       ...(opt(args, '--timeout-ms') === undefined ? {} : { timeoutMs: Number(opt(args, '--timeout-ms')) }),
@@ -165,7 +204,7 @@ async function run(args: string[], dataRoot: string): Promise<number> {
       ...(opt(args, '--max-fresh-evals') === undefined ? {} : { maxFreshEvals: Number(opt(args, '--max-fresh-evals')) }),
       gpuMutex: createLocalGpuMutex({ enabled: backend === 'local' }),
       episodes,
-      domainPrefixFor: (id) => (dev.tasks.has(id) ? devPrefix : holdoutPrefix),
+      domainPrefixFor: (id) => devIdToPrefix.get(id) ?? holdIdToPrefix.get(id) ?? 'bench',
     })
     let res
     try {

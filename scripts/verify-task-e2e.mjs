@@ -18,6 +18,10 @@ import {
   sha256File,
 } from '../src/bench/task-e2e-batch2-verifier.ts'
 import {
+  evaluateDeclarativeTaskOutcome,
+  materializeDeclarativeFixtures,
+} from '../src/bench/task-e2e-declarative-verifier.ts'
+import {
   evaluateTaskOutcome,
   materializeTaskFixtures,
   summarizeRun,
@@ -129,6 +133,9 @@ async function* linesOf(...items) {
 }
 
 const isBatch2 = frozen.schemaVersion === 'task-e2e-batch2-v1'
+const isDeclarative =
+  frozen.schemaVersion === 'task-e2e-batch3-v1' ||
+  frozen.schemaVersion === 'task-e2e-pool-c-sealed-v1'
 
 async function runSingleTask(task) {
   const taskRoot = join(shallowBase, task.id)
@@ -137,9 +144,11 @@ async function runSingleTask(task) {
   mkdirSync(dataRoot, { recursive: true })
   mkdirSync(workspace, { recursive: true })
 
-  const fixtures = isBatch2
-    ? materializeBatch2Fixtures(workspace, dataRoot, task)
-    : materializeTaskFixtures(workspace, dataRoot, task)
+  const fixtures = isDeclarative
+    ? materializeDeclarativeFixtures(workspace, dataRoot, task)
+    : (isBatch2
+        ? materializeBatch2Fixtures(workspace, dataRoot, task)
+        : materializeTaskFixtures(workspace, dataRoot, task))
   const owner = { kind: 'owner' }
   let preSeededTaskId = null
   if (task.preLedgerSeed !== undefined) {
@@ -351,8 +360,8 @@ async function runSingleTask(task) {
     costUsd: Number(costUsd.toFixed(6)),
   }
 
-  const evalRes = isBatch2
-    ? evaluateBatch2TaskOutcome(task, {
+  const evalRes = isDeclarative
+    ? evaluateDeclarativeTaskOutcome(task, {
         workspace,
         dataRoot,
         ledger: app.ledger,
@@ -364,16 +373,29 @@ async function runSingleTask(task) {
         fixtures,
         turnSnapshots,
       })
-    : evaluateTaskOutcome(task, {
-        workspace,
-        dataRoot,
-        ledger: app.ledger,
-        audit: app.authority.auditLog,
-        taskId: activeTaskId,
-        replies,
-        telemetry,
-        fixtures,
-      })
+    : (isBatch2
+        ? evaluateBatch2TaskOutcome(task, {
+            workspace,
+            dataRoot,
+            ledger: app.ledger,
+            audit: app.authority.auditLog,
+            memory: app.memory,
+            taskId: activeTaskId,
+            replies,
+            telemetry,
+            fixtures,
+            turnSnapshots,
+          })
+        : evaluateTaskOutcome(task, {
+            workspace,
+            dataRoot,
+            ledger: app.ledger,
+            audit: app.authority.auditLog,
+            taskId: activeTaskId,
+            replies,
+            telemetry,
+            fixtures,
+          }))
 
   await app.dispose()
   if (!KEEP_WORKSPACES) {
