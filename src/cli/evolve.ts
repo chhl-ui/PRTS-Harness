@@ -18,11 +18,12 @@
  * 退出码：0 成功 / 1 门禁未通过或失败 / 2 用法错误 / 75 评估分片暂停（缓存续跑）。
  * 数据根只读写 `--data-root` 指定目录；拒绝受保护的 `C:\prts-data` / `C:\prts-workspace`。
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AuditLog } from '../audit/index.ts'
 import { initCoreDb } from '../core/init.ts'
 import { createCostArbiter } from '../cost/index.ts'
+import { ExplorationStore } from '../exploration/index.ts'
 import { MemoryStore } from '../memory/index.ts'
 import { EpisodeStore } from '../runtime/episode-recorder.ts'
 import { createLocalGpuMutex } from '../runtime/gpu-mutex.ts'
@@ -33,6 +34,7 @@ import type { ReplaySample } from '../skills/evolution-gate.ts'
 import {
   createE2ESampleEvaluator,
   diagnoseEpisodes,
+  diagnoseExplorationDeep,
   EvalPausedError,
   importBenchmarkReportAsEpisodes,
   isSealedPoolCRef,
@@ -40,6 +42,7 @@ import {
   proposeDiagnosisAssets,
   runRsiEvolutionCycle,
   sweepMetaAssetMetabolism,
+  type DeepDiagnosisReport,
 } from '../skills/rsi-runner.ts'
 
 function opt(args: string[], name: string): string | undefined {
@@ -97,23 +100,42 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
     )
     const all = episodes.list({ excludePrivate: true, limit: 5000 })
       .filter((e) => wantedDomains.size === 0 || wantedDomains.has(e.domain))
-    const report = diagnoseEpisodes(all)
-    let proposed: string[] = []
-    if (flag(args, '--propose')) {
-      const { graph, audit } = openGraph(dataRoot)
-      try {
-        proposed = proposeDiagnosisAssets(graph, report.proposals).map((a) => a.id)
-      } finally {
-        graph.close()
-        audit.close()
-      }
+    const deep = flag(args, '--deep')
+    let explorationStore: ExplorationStore | undefined
+    const expDbPath = join(dataRoot, 'exploration.sqlite')
+    if (deep && existsSync(expDbPath)) {
+      explorationStore = ExplorationStore.open(expDbPath)
     }
-    emit(args, { imported, factsWritten: facts, report, proposedAssetIds: proposed },
-      `episodes 导入 ${imported} 条，经验事实 ${facts} 条；诊断 ${report.episodeCount} 条（通过 ${report.passed} / 失败 ${report.failed}，跳过私有 ${report.skippedPrivate}）\n`
-      + `失败签名：${JSON.stringify(report.failureHistogram)}\n`
-      + report.items.map((it) => `  [${it.layer}] ${it.title}（证据 ${it.evidence.length}）`).join('\n')
-      + (proposed.length > 0 ? `\n已提交候选资产：${proposed.join(', ')}` : ''))
-    return 0
+    try {
+      const deepReport: DeepDiagnosisReport | undefined = deep
+        ? diagnoseExplorationDeep({
+            episodes: all,
+            ...(explorationStore === undefined ? {} : { explorationStore }),
+          })
+        : undefined
+      const report = deepReport ?? diagnoseEpisodes(all)
+      let proposed: string[] = []
+      if (flag(args, '--propose')) {
+        const { graph, audit } = openGraph(dataRoot)
+        try {
+          proposed = proposeDiagnosisAssets(graph, report.proposals).map((a) => a.id)
+        } finally {
+          graph.close()
+          audit.close()
+        }
+      }
+      const deepMeta = deepReport !== undefined
+        ? ` | deep: runs=${deepReport.deepRunCount} skippedPrivate=${deepReport.skippedPrivateRuns} contrast=${deepReport.contrastPairs} deadEnds=${deepReport.deadEndCount}`
+        : ''
+      emit(args, { imported, factsWritten: facts, deep, report, proposedAssetIds: proposed },
+        `episodes 导入 ${imported} 条，经验事实 ${facts} 条；诊断 ${report.episodeCount} 条（通过 ${report.passed} / 失败 ${report.failed}，跳过私有 ${report.skippedPrivate}${deepMeta}）\n`
+        + `失败签名：${JSON.stringify(report.failureHistogram)}\n`
+        + report.items.map((it) => `  [${it.layer}] ${it.title}（证据 ${it.evidence.length}）`).join('\n')
+        + (proposed.length > 0 ? `\n已提交候选资产：${proposed.join(', ')}` : ''))
+      return 0
+    } finally {
+      explorationStore?.close()
+    }
   } finally {
     memory?.close()
     episodes.close()
