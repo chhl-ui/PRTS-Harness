@@ -54,6 +54,13 @@ import type {
 
 const OWNER: AssetActor = { kind: 'owner' }
 
+const SEALED_POOL_C_RE = /(?:^|[\\/._-])(pool-c|task-e2e-pool-c-sealed|bench[\\/]sealed)(?:$|[\\/._-])/i
+
+/** Pool C 封印评估集防泄露判定：严禁进入任何进化诊断或候选提炼。 */
+export function isSealedPoolCRef(value: string): boolean {
+  return SEALED_POOL_C_RE.test(value)
+}
+
 // ───────────────────────── 基准报告 → episodes ─────────────────────────
 
 export interface ImportReportOptions {
@@ -74,6 +81,9 @@ export function importBenchmarkReportAsEpisodes(
   store: EpisodeStore,
   opts: ImportReportOptions = {},
 ): ImportReportResult {
+  if (isSealedPoolCRef(reportPath) || (opts.domainPrefix !== undefined && isSealedPoolCRef(opts.domainPrefix))) {
+    throw new Error(`refusing to import sealed Pool C dataset into episodes: ${reportPath}`)
+  }
   const report = JSON.parse(readFileSync(reportPath, 'utf8')) as {
     generatedAt?: string
     model?: string
@@ -160,6 +170,7 @@ export interface DiagnosisItem {
 export interface DiagnosisReport {
   episodeCount: number
   skippedPrivate: number
+  skippedSealed: number
   passed: number
   failed: number
   failureHistogram: Record<string, number>
@@ -174,9 +185,11 @@ export function diagnoseEpisodes(
 ): DiagnosisReport {
   const slowMs = opts.slowMs ?? 100_000
   const heavy = opts.toolHeavyCalls ?? 20
-  // 硬隐私边界：私有 episode 一律不进诊断。
-  const eps = episodes.filter((e) => e.privacyTier !== 'private')
-  const skippedPrivate = episodes.length - eps.length
+  // 硬隐私边界 + Pool C 封印隔离：私有与 Pool C 一律不进诊断。
+  const nonPrivate = episodes.filter((e) => e.privacyTier !== 'private')
+  const skippedPrivate = episodes.length - nonPrivate.length
+  const eps = nonPrivate.filter((e) => !isSealedPoolCRef(e.domain) && !isSealedPoolCRef(e.transcriptRef))
+  const skippedSealed = nonPrivate.length - eps.length
   const hist: Record<string, number> = {}
   const bottlenecks: DiagnosisReport['bottlenecks'] = []
   for (const e of eps) {
@@ -284,6 +297,7 @@ export function diagnoseEpisodes(
   return {
     episodeCount: eps.length,
     skippedPrivate,
+    skippedSealed,
     passed: eps.filter((e) => e.outcomeVerdict === 'pass').length,
     failed: eps.filter((e) => e.outcomeVerdict === 'fail').length,
     failureHistogram: hist,
@@ -380,7 +394,7 @@ export function createE2ESampleEvaluator(opts: E2EEvaluatorOptions): SampleEvalu
     if (opts.maxFreshEvals !== undefined && fresh >= opts.maxFreshEvals) throw new EvalPausedError(fresh)
     fresh += 1
     const run = await runSingleE2ETask({
-      task, isBatch2: ds.isBatch2, backend: opts.backend, sandbox: opts.sandbox,
+      task, isBatch2: ds.isBatch2, isDeclarative: ds.isDeclarative, backend: opts.backend, sandbox: opts.sandbox,
       ...(opts.allowPaid === undefined ? {} : { allowPaid: opts.allowPaid }),
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
       ...(withAsset && opts.candidate !== undefined ? { seedMetaAssets: [opts.candidate] } : {}),

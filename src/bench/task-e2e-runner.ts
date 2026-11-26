@@ -36,6 +36,7 @@ import {
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
 import { evaluateBatch2TaskOutcome, materializeBatch2Fixtures, sha256File } from './task-e2e-batch2-verifier.ts'
+import { evaluateDeclarativeTaskOutcome, materializeDeclarativeFixtures } from './task-e2e-declarative-verifier.ts'
 import { evaluateTaskOutcome, materializeTaskFixtures } from './task-e2e-verifier.ts'
 
 export type E2EBackend = 'deepseek' | 'local' | 'scripted'
@@ -45,6 +46,8 @@ export interface LoadedFrozenDataset {
   path: string
   frozen: any
   isBatch2: boolean
+  isDeclarative: boolean
+  isSealed: boolean
   contentSha256: string
   tasks: Map<string, any>
 }
@@ -71,7 +74,14 @@ export function loadFrozenDataset(frozenPath: string): LoadedFrozenDataset {
   }
   const tasks = new Map<string, any>()
   for (const t of frozen.tasks as any[]) tasks.set(String(t.id), t)
-  return { path, frozen, isBatch2: frozen.schemaVersion === 'task-e2e-batch2-v1', contentSha256: frozen.contentSha256, tasks }
+  const schema = String(frozen.schemaVersion ?? '')
+  return {
+    path, frozen,
+    isBatch2: schema === 'task-e2e-batch2-v1',
+    isDeclarative: schema === 'task-e2e-batch3-v1' || schema === 'task-e2e-pool-c-sealed-v1',
+    isSealed: schema === 'task-e2e-pool-c-sealed-v1' || frozen.sealed === true,
+    contentSha256: frozen.contentSha256, tasks,
+  }
 }
 
 export interface E2EEnvironment {
@@ -128,6 +138,7 @@ async function* linesOf(items: readonly string[]): AsyncGenerator<string> {
 export interface RunE2ETaskOptions {
   task: any
   isBatch2: boolean
+  isDeclarative?: boolean
   backend: E2EBackend
   sandbox: E2ESandbox
   allowPaid?: boolean
@@ -204,9 +215,11 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     ? await opts.gpuMutex.acquireBackground(`evolve:${String(task.id)}`)
     : undefined
   try {
-    const fixtures = isBatch2
-      ? materializeBatch2Fixtures(workspace, dataRoot, task)
-      : materializeTaskFixtures(workspace, dataRoot, task)
+    const fixtures = opts.isDeclarative === true
+      ? materializeDeclarativeFixtures(workspace, dataRoot, task)
+      : (isBatch2
+          ? materializeBatch2Fixtures(workspace, dataRoot, task)
+          : materializeTaskFixtures(workspace, dataRoot, task))
     const owner = { kind: 'owner' } as const
 
     if (opts.seedMetaAssets !== undefined && opts.seedMetaAssets.length > 0) {
@@ -395,9 +408,11 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       workspace, dataRoot, ledger: app.ledger, audit: app.authority.auditLog,
       taskId: activeTaskId, replies, telemetry, fixtures,
     }
-    const evalResult: any = isBatch2
-      ? evaluateBatch2TaskOutcome(task, { ...common, memory: app.memory, turnSnapshots } as any)
-      : evaluateTaskOutcome(task, common as any)
+    const evalResult: any = opts.isDeclarative === true
+      ? evaluateDeclarativeTaskOutcome(task, common as any)
+      : (isBatch2
+          ? evaluateBatch2TaskOutcome(task, { ...common, memory: app.memory, turnSnapshots } as any)
+          : evaluateTaskOutcome(task, common as any))
 
     await app.dispose()
 

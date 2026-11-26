@@ -111,6 +111,8 @@ import { createVoiceBridge, type VoiceBridge } from './voice-bridge.ts'
 import { createClosureSentinel, type ClosureSentinel } from './closure-sentinel.ts'
 import { priceOf as episodePriceOf } from '../cost/index.ts'
 import { attachEpisodeRecorder, EpisodeStore, resolveEpisodePrivacyTier, type EpisodeRecorder } from './episode-recorder.ts'
+import { attachEvolutionScheduler, type EvolutionScheduler } from './evolution-scheduler.ts'
+import { createHybridRouter, resolveHybridRouteConfig, type HybridRouter } from './hybrid-router.ts'
 import { attachMetaAssetInjection, enforceSentinelCanaryRollback, type MetaAssetInjection } from './meta-asset-inject.ts'
 
 export interface StartRuntimeOptions {
@@ -250,6 +252,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   draftTaskForSession(sessionId: string): TaskId | undefined
   /** 后台巩固调度器（`PRTS_CONSOLIDATE=off` 或记忆库不可用时为 undefined）。 */
   memoryScheduler?: MemoryScheduler
+  /** Stage 3：受控混合本地/云端路由（月度硬上限 $5.00）。 */
+  hybridRouter: HybridRouter
+  /** Stage 3：空闲后台进化调度器（`PRTS_EVOLVE_SCHEDULER=on` 时启用）。 */
+  evolutionScheduler?: EvolutionScheduler
   /** §G2 ① 时钟（`PRTS_CLOCK=off` 或记忆库不可用时为 undefined）。 */
   clock?: WakeClock
   /** V1-16 费用库句柄（打不开时为 undefined；`/cost` 与费用闸门据此工作）。 */
@@ -1546,6 +1552,36 @@ async function wireBootedRuntime(params: {
   const consolidateProbe = consolidateBackend === 'openai'
     ? createOllamaProbe({ baseUrl: consolidateOpenAi.baseUrl, path: '/models' })
     : ollamaProbe
+  // Stage 3：受控混合本地/云端路由（月度硬上限默认 $5.00）
+  const hybridRouter = createHybridRouter({
+    config: resolveHybridRouteConfig({ ...(policyBundle.hybridEscalation === undefined ? {} : { policy: policyBundle.hybridEscalation }) }),
+    ...(cost === undefined ? {} : { cost }),
+    arbiter,
+    hasCloudKey: () => typeof o.credentials?.DEEPSEEK_API_KEY === 'string'
+      && o.credentials.DEEPSEEK_API_KEY.trim() !== ''
+      && !isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL),
+  })
+  const detachHybridToolListener = events?.on('tools/result', ((execution: unknown, result: unknown) => {
+    const sid = (execution as { agent?: { session?: { id?: string } } } | undefined)?.agent?.session?.id ?? ''
+    if (sid !== '') hybridRouter.recordToolOutcome(sid, (result as { isError?: boolean } | undefined)?.isError !== true)
+  }) as never)
+
+  // Stage 3：空闲后台进化调度器（显式 PRTS_EVOLVE_SCHEDULER=on/1 启用；默认关闭以免干扰单测/交互）
+  const evolutionScheduler = (
+    metaAssets !== undefined
+    && episodes !== undefined
+    && (process.env.PRTS_EVOLVE_SCHEDULER === 'on' || process.env.PRTS_EVOLVE_SCHEDULER === '1')
+  )
+    ? attachEvolutionScheduler({
+        metaAssets,
+        episodes,
+        ...(events === undefined ? {} : { events }),
+        gpuMutex,
+        arbiter,
+        ...(cost === undefined ? {} : { cost }),
+      })
+    : undefined
+
   const memoryScheduler = (memory === undefined || process.env.PRTS_CONSOLIDATE === 'off') ? undefined : attachMemoryScheduler({
     store: memory,
     gpuMutex,
@@ -1914,6 +1950,8 @@ async function wireBootedRuntime(params: {
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
     /** 后台巩固调度器（未启用时为 undefined）：诊断可读 stats()，测试可 runOnce()。 */
     memoryScheduler,
+    hybridRouter,
+    evolutionScheduler,
     /** §G2 ① 时钟（未启用时为 undefined）：诊断读 stats()，测试可 tick()。 */
     clock,
     /** V1-16 费用句柄与闸门配置：所有者通道的 `/cost` 与「超限不发」都用它们。 */
@@ -1964,6 +2002,8 @@ async function wireBootedRuntime(params: {
       // 先收口后台 Actor 池与巩固调度，避免其仍在写 ledger / memory / cost 时关闭连接。
       await backgroundActors.dispose()
       await memoryScheduler?.dispose()
+      await evolutionScheduler?.dispose()
+      detachHybridToolListener?.()
       // 先停时钟再关库：tick 里要读 dueIntents / ledger.list，库关了还在跑会抛错。
       clock?.stop()
       memoryTools?.dispose()
