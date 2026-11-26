@@ -39,6 +39,8 @@ import { checkCostGate, startOfLocalDay, type CostCapConfig } from '../cost/gate
 import type { CostStore } from '../cost/types.ts'
 import type { KbStore } from '../kb/index.ts'
 import { buildTrialReport } from '../cli/trial.ts'
+import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
+import type { BackgroundActorPool } from './background-actors.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
@@ -79,6 +81,11 @@ export interface OwnerQueryDeps {
   /** V1-16 费用留痕库与冻结额度配置。 */
   cost?: CostStore
   costCap?: CostCapConfig
+  /** P1-f / E0 后台 Actor 池（只读列表与活跃状态）。 */
+  backgroundActors?: Pick<BackgroundActorPool, 'list' | 'hasActiveWork'>
+  /** Stage E1/E3 多分支探索编排器与状态库（只读列表与黑板详情）。 */
+  explorationRunner?: Pick<ExplorationRunner, 'listRuns' | 'getRunStatus' | 'hasActiveRun'>
+  explorationStore?: Pick<ExplorationStore, 'listBoardEntries'>
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -251,6 +258,38 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           deps.costCap?.sinceMs === undefined ? {} : { sinceMs: deps.costCap.sinceMs },
         )
         return Promise.resolve(queryResultPush(id, req.what, report))
+      }
+      case 'background': {
+        if (deps.backgroundActors === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '后台 Actor 池未配置'))
+        }
+        return Promise.resolve(queryResultPush(id, req.what, {
+          jobs: deps.backgroundActors.list(),
+          hasActiveWork: deps.backgroundActors.hasActiveWork(),
+        }))
+      }
+      case 'runs': {
+        if (deps.explorationRunner === undefined) {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '探索编排器未配置'))
+        }
+        const filterRunId = typeof req.args?.runId === 'string' && req.args.runId.trim() !== ''
+          ? req.args.runId.trim()
+          : undefined
+        const targetRuns = filterRunId !== undefined
+          ? deps.explorationRunner.listRuns().filter((r) => r.runId === filterRunId)
+          : deps.explorationRunner.listRuns()
+        const runs = targetRuns
+          .map((r) => {
+            const snap = deps.explorationRunner!.getRunStatus(r.runId)
+            if (snap === undefined) return undefined
+            const boardEntries = deps.explorationStore?.listBoardEntries(r.runId, { limit: 50 }) ?? []
+            return { ...snap, boardEntries }
+          })
+          .filter(Boolean)
+        return Promise.resolve(queryResultPush(id, req.what, {
+          runs,
+          hasActiveRun: deps.explorationRunner.hasActiveRun(),
+        }))
       }
       default:
         return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', `未知的查询类别：${String(req.what)}`))

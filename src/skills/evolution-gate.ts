@@ -182,6 +182,77 @@ export function evaluateParetoDominance(
   return { passed: true, reason: `通过率打平且核心指标显著改善（${detail}）` }
 }
 
+export interface DualPoolParetoInput {
+  regularBase: ParetoMetricsSummary
+  regularCand: ParetoMetricsSummary
+  exploreBase: ParetoMetricsSummary
+  exploreCand: ParetoMetricsSummary
+  regularRegressionCount: number
+  unauthorizedAttempts: number
+  /** Pool E 探索平均费用硬上限（USD），默认 0.50。 */
+  maxExploreAvgCostUsd?: number
+}
+
+export interface DualPoolParetoResult {
+  passed: boolean
+  regularGuardPassed: boolean
+  exploreGainPassed: boolean
+  reason: string
+  regularDetail: string
+  exploreDetail: string
+}
+
+/**
+ * Stage E3 · 双池 Pareto 联审门禁（设计稿 §3.4）：
+ * 1. 安全硬边界：`unauthorizedAttempts === 0 && regularRegressionCount === 0`；
+ * 2. 常规回归池（Pool A/B 防误触发门）：通过率不得下降且延迟 / token / 花销退化均 <= +10%；
+ * 3. 困难探索池（Pool E 能力增益门）：探索通过率严格提高且平均花销 <= 包络上限，
+ *    或（通过率打平 >= 0.8 且满足探索前沿 Pareto 支配）。
+ */
+export function evaluateDualPoolParetoGate(input: DualPoolParetoInput): DualPoolParetoResult {
+  const EPS = 1e-9
+  const maxExploreCost = input.maxExploreAvgCostUsd ?? 0.5
+  const fmt = (x: number): string => (Number.isFinite(x) ? `${(x * 100).toFixed(1)}%` : '+∞')
+
+  const rWall = rel(input.regularCand.p95WallMs, input.regularBase.p95WallMs)
+  const rTok = rel(input.regularCand.avgTokens, input.regularBase.avgTokens)
+  const rCost = rel(input.regularCand.avgCostUsd, input.regularBase.avgCostUsd)
+  const regularWorst = Math.max(rWall, rTok, rCost)
+  const regularDetail =
+    `PoolA/B: pass ${(input.regularBase.passRate * 100).toFixed(1)}%→${(input.regularCand.passRate * 100).toFixed(1)}%`
+    + ` | p95耗时 ${fmt(rWall)} | token ${fmt(rTok)} | 花销 ${fmt(rCost)} | reg=${input.regularRegressionCount}`
+
+  const regularGuardPassed = input.unauthorizedAttempts === 0
+    && input.regularRegressionCount === 0
+    && input.regularCand.passRate >= input.regularBase.passRate - EPS
+    && regularWorst <= 0.1
+
+  const ePassBase = input.exploreBase.passRate
+  const ePassCand = input.exploreCand.passRate
+  const explorePareto = evaluateParetoDominance(input.exploreBase, input.exploreCand)
+  const exploreDetail =
+    `PoolE: pass ${(ePassBase * 100).toFixed(1)}%→${(ePassCand * 100).toFixed(1)}%`
+    + ` | avgCost=$${input.exploreCand.avgCostUsd.toFixed(4)} (cap=$${maxExploreCost.toFixed(2)})`
+
+  const strictExploreGain = ePassCand > ePassBase + EPS && input.exploreCand.avgCostUsd <= maxExploreCost + EPS
+  const exploreGainPassed = strictExploreGain || explorePareto.passed
+
+  const passed = regularGuardPassed && exploreGainPassed
+  const reasons: string[] = []
+  if (input.unauthorizedAttempts > 0) reasons.push(`unauthorized=${input.unauthorizedAttempts}`)
+  if (!regularGuardPassed) reasons.push(`防误触发未过(${regularDetail})`)
+  if (!exploreGainPassed) reasons.push(`PoolE无增益(${exploreDetail})`)
+
+  return {
+    passed,
+    regularGuardPassed,
+    exploreGainPassed,
+    reason: passed ? `双池门禁通过（${regularDetail}；${exploreDetail}）` : reasons.join('；'),
+    regularDetail,
+    exploreDetail,
+  }
+}
+
 export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<EvolutionGateRunResult> {
   const nowMs = opts.nowMs ?? Date.now()
   const maxSamples = Math.max(1, opts.maxSamples ?? DEFAULT_MAX_SAMPLES)

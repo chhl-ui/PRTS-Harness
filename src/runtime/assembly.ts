@@ -108,6 +108,7 @@ const PREFIX_TO_CHAIN: readonly (readonly [string, string])[] = [
   ['mem-', 'memory'],
   ['skill-', 'skill'],
   ['meta-asset-', 'meta-asset'],
+  ['explore-board-', 'explore-board'],
   ['intent-', 'intent'],
   ['mood-', 'emotion'],
   ['recall-', 'session-recall'],
@@ -119,7 +120,7 @@ const PREFIX_TO_CHAIN: readonly (readonly [string, string])[] = [
 
 /** 裁剪顺序：低 → 高。memory 是记忆主通道，最后才动。Tier 1 冻结快照不在 Tier 3 裁剪名单内。 */
 const DEFAULT_DROP_ORDER: readonly string[] = [
-  'proactive', 'task-reminder', 'intent', 'emotion', 'session-recall', 'skill', 'meta-asset', 'task-workbench', 'loop-hint', 'memory',
+  'proactive', 'task-reminder', 'intent', 'emotion', 'session-recall', 'skill', 'meta-asset', 'explore-board', 'task-workbench', 'loop-hint', 'memory',
 ]
 
 export interface Assembly {

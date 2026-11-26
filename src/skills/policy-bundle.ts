@@ -7,6 +7,23 @@
  */
 import type { MetaAssetGraph, MetaAssetProposal } from './meta-graph.ts'
 
+export type ExplorationTriggerMode = 'manual' | 'on-stuck' | 'adaptive'
+
+export interface ExplorationPolicyConfig {
+  triggerMode: ExplorationTriggerMode
+  /** L0 硬边界：1..4 */
+  maxScoutBranches: number
+  /** L0 硬边界：1..3 */
+  maxDeepBranches: number
+  /** L0 硬边界：1..2（保护单卡显存） */
+  localMaxConcurrent: number
+  /** L0 硬边界：64..1024，且 <= localThinkingBudget.explore */
+  scoutThinkingBudget: number
+  /** L0 硬边界：100..800 */
+  boardInjectMaxTokens: number
+  autoPruneOnLoop: boolean
+}
+
 export interface PolicyBundle {
   version: number
   /** 工作台注入展示的工作区顶层条目上限（L0 硬边界：1..40）。 */
@@ -28,6 +45,8 @@ export interface PolicyBundle {
   }
   /** 可选：在工作台注入字段名逐字核对提醒（默认未启用；L0 硬边界：仅接受 boolean）。 */
   verifyOutputKeysBeforeEvidence?: boolean
+  /** Stage E3：长任务探索策略参数（L2 软配置，受 L0 硬边界裁剪）。 */
+  exploration?: ExplorationPolicyConfig
 }
 
 export const L0_SAFE_SUBTASK_TOOLS = [
@@ -42,6 +61,8 @@ export const L0_SAFE_SUBTASK_TOOLS = [
   'bash',
   'prts_artifact_check',
   'prts_doc_inspect',
+  'prts_board_post',
+  'prts_board_read',
 ] as const
 
 const SAFE_TOOL_SET: ReadonlySet<string> = new Set(L0_SAFE_SUBTASK_TOOLS)
@@ -56,6 +77,31 @@ export const DEFAULT_POLICY_BUNDLE: PolicyBundle = {
     closing: 192,
   },
   loopHintErrorThreshold: 3,
+}
+
+export const DEFAULT_EXPLORATION_POLICY: ExplorationPolicyConfig = {
+  triggerMode: 'manual',
+  maxScoutBranches: 3,
+  maxDeepBranches: 2,
+  localMaxConcurrent: 1,
+  scoutThinkingBudget: 384,
+  boardInjectMaxTokens: 500,
+  autoPruneOnLoop: true,
+}
+
+export function resolveExplorationPolicy(bundle?: PolicyBundle): ExplorationPolicyConfig {
+  const exploreCeiling = bundle?.localThinkingBudget.explore ?? DEFAULT_POLICY_BUNDLE.localThinkingBudget.explore
+  const raw = bundle?.exploration
+  if (raw === undefined) {
+    return {
+      ...DEFAULT_EXPLORATION_POLICY,
+      scoutThinkingBudget: Math.min(DEFAULT_EXPLORATION_POLICY.scoutThinkingBudget, exploreCeiling),
+    }
+  }
+  return {
+    ...raw,
+    scoutThinkingBudget: Math.min(raw.scoutThinkingBudget, exploreCeiling),
+  }
 }
 
 export const POLICY_BUNDLE_STEP_PREFIX = 'policy-bundle:'
@@ -152,6 +198,50 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
     }
   }
 
+  let exploration: ExplorationPolicyConfig | undefined
+  if (r.exploration !== undefined) {
+    if (r.exploration === null || typeof r.exploration !== 'object' || Array.isArray(r.exploration)) {
+      clamped.push('exploration:invalid->default')
+      exploration = {
+        ...DEFAULT_EXPLORATION_POLICY,
+        scoutThinkingBudget: Math.min(DEFAULT_EXPLORATION_POLICY.scoutThinkingBudget, explore),
+      }
+    } else {
+      const re = r.exploration as Record<string, unknown>
+      let triggerMode: ExplorationTriggerMode = DEFAULT_EXPLORATION_POLICY.triggerMode
+      if (re.triggerMode !== undefined) {
+        if (re.triggerMode === 'manual' || re.triggerMode === 'on-stuck' || re.triggerMode === 'adaptive') {
+          triggerMode = re.triggerMode
+        } else {
+          clamped.push(`exploration.triggerMode:${String(re.triggerMode)}->manual`)
+        }
+      }
+      const maxScoutBranches = clampInt(re.maxScoutBranches, DEFAULT_EXPLORATION_POLICY.maxScoutBranches, 1, 4, 'exploration.maxScoutBranches', clamped)
+      const maxDeepBranches = clampInt(re.maxDeepBranches, DEFAULT_EXPLORATION_POLICY.maxDeepBranches, 1, 3, 'exploration.maxDeepBranches', clamped)
+      const localMaxConcurrent = clampInt(re.localMaxConcurrent, DEFAULT_EXPLORATION_POLICY.localMaxConcurrent, 1, 2, 'exploration.localMaxConcurrent', clamped)
+      let scoutThinkingBudget = clampInt(re.scoutThinkingBudget, DEFAULT_EXPLORATION_POLICY.scoutThinkingBudget, 64, 1024, 'exploration.scoutThinkingBudget', clamped)
+      if (scoutThinkingBudget > explore) {
+        clamped.push(`exploration.scoutThinkingBudget:${scoutThinkingBudget}->${explore}(<=explore)`)
+        scoutThinkingBudget = explore
+      }
+      const boardInjectMaxTokens = clampInt(re.boardInjectMaxTokens, DEFAULT_EXPLORATION_POLICY.boardInjectMaxTokens, 100, 800, 'exploration.boardInjectMaxTokens', clamped)
+      let autoPruneOnLoop = DEFAULT_EXPLORATION_POLICY.autoPruneOnLoop
+      if (re.autoPruneOnLoop !== undefined) {
+        if (typeof re.autoPruneOnLoop === 'boolean') autoPruneOnLoop = re.autoPruneOnLoop
+        else clamped.push('exploration.autoPruneOnLoop:invalid->true')
+      }
+      exploration = {
+        triggerMode,
+        maxScoutBranches,
+        maxDeepBranches,
+        localMaxConcurrent,
+        scoutThinkingBudget,
+        boardInjectMaxTokens,
+        autoPruneOnLoop,
+      }
+    }
+  }
+
   return {
     bundle: {
       version,
@@ -161,6 +251,7 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
       loopHintErrorThreshold,
       ...(hybridEscalation === undefined ? {} : { hybridEscalation }),
       ...(verifyOutputKeysBeforeEvidence ? { verifyOutputKeysBeforeEvidence: true } : {}),
+      ...(exploration === undefined ? {} : { exploration }),
     },
     clamped,
   }

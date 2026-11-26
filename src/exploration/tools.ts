@@ -1,0 +1,559 @@
+/**
+ * Stage E1 · 探索与共享黑板模型侧工具面（§4.3）：
+ *
+ * 注册 7 个工具，严格分层授权：
+ * - 仅主会话可用（5 个，子会话调用一律 `FORBIDDEN` — 深度上限恒为 1）：
+ *   1. `prts_explore_start`
+ *   2. `prts_explore_status`
+ *   3. `prts_explore_board`
+ *   4. `prts_explore_prune`
+ *   5. `prts_explore_promote`
+ * - 主会话 + 探索分支共享（2 个，探索分支强制锁定所属 `runId` / `branchId` 且继承污点）：
+ *   6. `prts_board_post`
+ *   7. `prts_board_read`
+ */
+import type { Authority } from '../authority/index.ts'
+import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
+import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'
+import type { MetaAssetInjection } from '../runtime/meta-asset-inject.ts'
+import type { ToolRegistry } from '../runtime/task-tools.ts'
+import { adjudicateExplorationRun, type BranchCandidateInput } from './adjudicate.ts'
+import type { ExplorationBlackboard } from './blackboard.ts'
+import { promoteBranchArtifact } from './promote.ts'
+import type { ExplorationRunner } from './runner.ts'
+import type { ExplorationStore } from './store.ts'
+import {
+  BOARD_ENTRY_KINDS,
+  type BoardEntryKind,
+  type BranchSpec,
+  type ExplorationBudgetEnvelope,
+} from './types.ts'
+
+export interface ExplorationToolsDeps {
+  runner: ExplorationRunner
+  blackboard: ExplorationBlackboard
+  store: ExplorationStore
+  ledger: Ledger
+  authority: Pick<Authority, 'isSubagentSession' | 'protectedRootPaths'>
+  workspace: string
+  metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
+  ctx?: { get(name: string): unknown }
+  dataRoot?: string
+  provider?: string
+  model?: string
+  adjudicateVerifyFn?: typeof runCleanRoomVerification
+}
+
+export interface ExplorationTools {
+  names: readonly string[]
+  dispose(): void
+}
+
+function sessionOf(exec: unknown): string {
+  const sid = (exec as { agent?: { session?: { id?: unknown } } } | undefined)?.agent?.session?.id
+  return typeof sid === 'string' ? sid.trim() : ''
+}
+
+function requirePrimarySession(
+  authority: Pick<Authority, 'isSubagentSession'>,
+  exec: unknown,
+  toolName: string,
+): string {
+  const sid = sessionOf(exec)
+  if (sid === '') throw new Error(`prts: ${toolName} 无法确定当前会话，拒绝执行`)
+  if (authority.isSubagentSession(sid)) {
+    throw new Error(`FORBIDDEN: 子会话不能调用 ${toolName}（探索派生深度上限为 1）`)
+  }
+  return sid
+}
+
+function requireNonEmptyStr(v: unknown, label: string): string {
+  if (typeof v !== 'string' || v.trim() === '') {
+    throw new Error(`prts: ${label} 必须是非空字符串`)
+  }
+  return v.trim()
+}
+
+function genericOutput() {
+  return {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args: unknown, value: unknown): { type: 'text'; text: string }[] => [
+      { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) },
+    ],
+  }
+}
+
+export function createExplorationTools(
+  tools: ToolRegistry,
+  deps: ExplorationToolsDeps,
+): ExplorationTools {
+  const names: string[] = []
+  const disposers: Array<() => void> = []
+
+  const reg = (def: Record<string, unknown> & { name: string }): void => {
+    disposers.push(tools.register({
+      output: genericOutput(),
+      ...def,
+    }))
+    names.push(def.name)
+  }
+
+  reg({
+    name: 'prts_explore_start',
+    description:
+      '对当前已激活（active）任务启动或追加多分支探索（Phase A Scout 只读侦察 / Phase B Deep-Dive 深潜），'
+      + '每个分支必须声明互斥的 angle 与证伪条件 falsificationCriterion；默认非阻塞返回 runId。',
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: '本次探索目标概述（新建 runId 时必填）' },
+        taskId: { type: 'string', description: '可选：显式指定 active 任务 ID（缺省取当前会话绑定任务）' },
+        runId: { type: 'string', description: '可选：向已有未终结 runId 追加分支（如从 Scout 晋级 Deep-Dive）' },
+        phase: { type: 'string', enum: ['scout', 'deep'], description: '可选：当前探索阶段' },
+        branches: {
+          type: 'array',
+          description: '分支列表（每条须含 role/angle/falsificationCriterion/prompt）',
+          items: {
+            type: 'object',
+            properties: {
+              branchId: { type: 'string' },
+              role: { type: 'string', enum: ['scout', 'deep'] },
+              angle: { type: 'string' },
+              falsificationCriterion: { type: 'string' },
+              prompt: { type: 'string' },
+              contextFiles: { type: 'array', items: { type: 'string' } },
+              isolation: {
+                type: 'string',
+                enum: ['subtask-dir', 'worktree'],
+                description: '可选：仅 role=deep 且在 git 仓库中可用 worktree 写隔离',
+              },
+            },
+            required: ['role', 'angle', 'falsificationCriterion', 'prompt'],
+          },
+        },
+        budget: {
+          type: 'object',
+          properties: {
+            maxBranches: { type: 'number' },
+            maxConcurrent: { type: 'number' },
+            maxRoundsPerBranch: { type: 'number' },
+            maxTotalCostUsd: { type: 'number' },
+            maxWallMs: { type: 'number' },
+          },
+        },
+        wait: { type: 'boolean', description: '可选：是否等待本批分支全部收敛后再返回（默认 false 非阻塞）' },
+      },
+      required: ['branches'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = requirePrimarySession(deps.authority, exec, 'prts_explore_start')
+      const a = (args ?? {}) as {
+        goal?: unknown
+        taskId?: unknown
+        runId?: unknown
+        phase?: unknown
+        branches?: unknown
+        budget?: unknown
+        wait?: unknown
+      }
+      if (!Array.isArray(a.branches) || a.branches.length === 0) {
+        throw new Error('prts: branches 必须是非空分支数组')
+      }
+      const branches = a.branches as BranchSpec[]
+      const existingRunId = typeof a.runId === 'string' && a.runId.trim() !== '' ? a.runId.trim() : undefined
+
+      let runId: string
+      if (existingRunId !== undefined) {
+        const nextPhase = a.phase === 'scout' || a.phase === 'deep' ? a.phase : undefined
+        const added = deps.runner.addBranches(existingRunId, branches, nextPhase)
+        runId = existingRunId
+        if (a.wait === true) {
+          return deps.runner.waitForRun(runId)
+        }
+        return { runId, addedBranches: added }
+      }
+
+      const goal = requireNonEmptyStr(a.goal, 'goal')
+      let resolvedTaskId: TaskId
+      if (typeof a.taskId === 'string' && a.taskId.trim() !== '') {
+        resolvedTaskId = a.taskId.trim() as TaskId
+      } else {
+        const bound = deps.ledger.taskForSession(sessionId)
+        if (bound === undefined) {
+          throw new Error('prts: 当前会话未绑定任务，请先创建/激活并绑定任务，或显式传 taskId')
+        }
+        resolvedTaskId = bound.id
+      }
+      const phase = a.phase === 'scout' || a.phase === 'deep' ? a.phase : undefined
+      const res = deps.runner.startRun({
+        taskId: resolvedTaskId,
+        parentSessionId: sessionId,
+        goal,
+        ...(phase === undefined ? {} : { phase }),
+        branches,
+        ...(a.budget !== undefined && typeof a.budget === 'object' ? { budget: a.budget as Partial<ExplorationBudgetEnvelope> } : {}),
+      })
+      runId = res.run.runId
+      if (a.wait === true) {
+        return deps.runner.waitForRun(runId)
+      }
+      return res
+    },
+  })
+
+  reg({
+    name: 'prts_explore_status',
+    description: '只读查询某次多分支探索的阶段、预算花费与全部自分支状态。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: '探索主单 runId' },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      requirePrimarySession(deps.authority, exec, 'prts_explore_status')
+      const a = (args ?? {}) as { runId?: unknown }
+      const runId = requireNonEmptyStr(a.runId, 'runId')
+      const snap = deps.runner.getRunStatus(runId)
+      if (snap === undefined) {
+        throw new Error(`prts: exploration run ${runId} does not exist`)
+      }
+      return snap
+    },
+  })
+
+  reg({
+    name: 'prts_explore_board',
+    description: '主会话只读读取指定探索单的共享黑板条目（含 findings / dead_ends / artifact_candidates）；若命中外部不可信来源条目将自动标记会话污点。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        afterSeq: { type: 'number' },
+        kind: { type: 'string', enum: [...BOARD_ENTRY_KINDS] },
+        limit: { type: 'number' },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = requirePrimarySession(deps.authority, exec, 'prts_explore_board')
+      const a = (args ?? {}) as { runId?: unknown; afterSeq?: unknown; kind?: unknown; limit?: unknown }
+      const runId = requireNonEmptyStr(a.runId, 'runId')
+      return deps.blackboard.read({
+        runId,
+        readerSessionId: sessionId,
+        ...(typeof a.afterSeq === 'number' ? { afterSeq: a.afterSeq } : {}),
+        ...(typeof a.kind === 'string' ? { kind: a.kind as BoardEntryKind } : {}),
+        ...(typeof a.limit === 'number' ? { limit: a.limit } : {}),
+      })
+    },
+  })
+
+  reg({
+    name: 'prts_explore_prune',
+    description: '剪枝终止一条探索分支并保留其状态（不删除历史样本）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        branchId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+      required: ['runId', 'branchId'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      requirePrimarySession(deps.authority, exec, 'prts_explore_prune')
+      const a = (args ?? {}) as { runId?: unknown; branchId?: unknown; reason?: unknown }
+      const runId = requireNonEmptyStr(a.runId, 'runId')
+      const branchId = requireNonEmptyStr(a.branchId, 'branchId')
+      const reason = typeof a.reason === 'string' && a.reason.trim() !== '' ? a.reason.trim() : undefined
+      return deps.runner.pruneBranch(runId, branchId, reason)
+    },
+  })
+
+  reg({
+    name: 'prts_explore_promote',
+    description: '经 Promotion Gate 对胜出分支产物执行边界校验与结构核验后原子晋升至主工作区并登记 K1 证据。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        branchId: { type: 'string' },
+        sourcePath: { type: 'string', description: '分支隔离目录内产物的相对或绝对路径' },
+        destRelPath: { type: 'string', description: '可选：主工作区目标相对路径（默认 out/<文件名>）' },
+        requireFormula: { type: 'boolean' },
+        requireRepro: { type: 'boolean' },
+        repro: { type: 'object' },
+        overwrite: { type: 'boolean' },
+        finalizeRun: { type: 'boolean' },
+      },
+      required: ['runId', 'branchId', 'sourcePath'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = requirePrimarySession(deps.authority, exec, 'prts_explore_promote')
+      const a = (args ?? {}) as {
+        runId?: unknown
+        branchId?: unknown
+        sourcePath?: unknown
+        destRelPath?: unknown
+        requireFormula?: unknown
+        requireRepro?: unknown
+        repro?: unknown
+        overwrite?: unknown
+        finalizeRun?: unknown
+      }
+      return promoteBranchArtifact(
+        {
+          store: deps.store,
+          ledger: deps.ledger,
+          authority: deps.authority,
+          workspace: deps.workspace,
+          ...(deps.metaAssetInjection === undefined ? {} : { metaAssetInjection: deps.metaAssetInjection }),
+        },
+        {
+          runId: requireNonEmptyStr(a.runId, 'runId'),
+          branchId: requireNonEmptyStr(a.branchId, 'branchId'),
+          sourcePath: requireNonEmptyStr(a.sourcePath, 'sourcePath'),
+          ...(typeof a.destRelPath === 'string' ? { destRelPath: a.destRelPath } : {}),
+          actor: { kind: 'model', sessionId },
+          ...(a.requireFormula === true ? { requireFormula: true } : {}),
+          ...(a.requireRepro === true ? { requireRepro: true } : {}),
+          ...(a.repro !== undefined && typeof a.repro === 'object' ? { repro: a.repro as ReproCapsule } : {}),
+          ...(a.overwrite === true ? { overwrite: true } : {}),
+          ...(a.finalizeRun === false ? { finalizeRun: false } : {}),
+        },
+      )
+    },
+  })
+
+  reg({
+    name: 'prts_explore_adjudicate',
+    description:
+      '在收敛阶段对多个探索分支的候选产物执行结构校验与同基准 Clean-Room 盲验（源码读隔离），生成对比矩阵并给出推荐分支（或全部拒批）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        problemSpec: { type: 'string', description: '原始问题定义/方程/验收规范（严禁混入求解源码）' },
+        candidates: {
+          type: 'array',
+          description: '可选：显式指定待验分支列表（缺省自动从黑板 artifact_candidate 收集）',
+          items: {
+            type: 'object',
+            properties: {
+              branchId: { type: 'string' },
+              artifactPaths: { type: 'array', items: { type: 'string' } },
+              workerSourcePaths: { type: 'array', items: { type: 'string' } },
+              metricValue: { type: 'number' },
+            },
+            required: ['branchId'],
+          },
+        },
+        benchmarkPaths: { type: 'array', items: { type: 'string' } },
+        tolerance: { type: ['string', 'number'] },
+        requireFormula: { type: 'boolean' },
+        requireReproCapsule: { type: 'boolean' },
+        lowerIsBetter: { type: 'boolean' },
+        postToBoard: { type: 'boolean' },
+      },
+      required: ['runId', 'problemSpec'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = requirePrimarySession(deps.authority, exec, 'prts_explore_adjudicate')
+      if (deps.adjudicateVerifyFn === undefined && (deps.ctx === undefined || deps.dataRoot === undefined)) {
+        throw new Error('prts: prts_explore_adjudicate 缺少 runtime ctx / dataRoot 依赖')
+      }
+      const a = (args ?? {}) as {
+        runId?: unknown
+        problemSpec?: unknown
+        candidates?: unknown
+        benchmarkPaths?: unknown
+        tolerance?: unknown
+        requireFormula?: unknown
+        requireReproCapsule?: unknown
+        lowerIsBetter?: unknown
+        postToBoard?: unknown
+      }
+      const candidates = Array.isArray(a.candidates) ? a.candidates as BranchCandidateInput[] : undefined
+      const benchmarkPaths = Array.isArray(a.benchmarkPaths)
+        ? a.benchmarkPaths.filter((p): p is string => typeof p === 'string')
+        : undefined
+      const tolerance = typeof a.tolerance === 'string' || typeof a.tolerance === 'number'
+        ? a.tolerance
+        : undefined
+
+      return adjudicateExplorationRun(
+        {
+          ctx: deps.ctx ?? { get: () => undefined },
+          store: deps.store,
+          blackboard: deps.blackboard,
+          authority: deps.authority as Authority,
+          ledger: deps.ledger,
+          workspace: deps.workspace,
+          dataRoot: deps.dataRoot ?? deps.workspace,
+          provider: deps.provider ?? 'deepseek-official',
+          model: deps.model ?? 'deepseek-chat',
+          ...(deps.metaAssetInjection === undefined ? {} : { metaAssetInjection: deps.metaAssetInjection }),
+          ...(deps.adjudicateVerifyFn === undefined ? {} : { verifyFn: deps.adjudicateVerifyFn }),
+        },
+        {
+          runId: requireNonEmptyStr(a.runId, 'runId'),
+          problemSpec: requireNonEmptyStr(a.problemSpec, 'problemSpec'),
+          ...(candidates === undefined ? {} : { candidates }),
+          ...(benchmarkPaths === undefined ? {} : { benchmarkPaths }),
+          ...(tolerance === undefined ? {} : { tolerance }),
+          ...(a.requireFormula === true ? { requireFormula: true } : {}),
+          ...(a.requireReproCapsule === true ? { requireReproCapsule: true } : {}),
+          ...(a.lowerIsBetter === false ? { lowerIsBetter: false } : {}),
+          ...(a.postToBoard === false ? { postToBoard: false } : {}),
+          parentSessionId: sessionId,
+        },
+      )
+    },
+  })
+
+  reg({
+    name: 'prts_explore_steer',
+    description: '在探索分支运行或排队期间注入中段引导指令（走 agent.steer 或追加排队上下文），仅主会话可用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string' },
+        branchId: { type: 'string' },
+        instruction: { type: 'string', description: '纠偏/补充引导文本（1..1000 字符）' },
+      },
+      required: ['runId', 'branchId', 'instruction'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      requirePrimarySession(deps.authority, exec, 'prts_explore_steer')
+      const a = (args ?? {}) as { runId?: unknown; branchId?: unknown; instruction?: unknown }
+      return deps.runner.steerBranch(
+        requireNonEmptyStr(a.runId, 'runId'),
+        requireNonEmptyStr(a.branchId, 'branchId'),
+        requireNonEmptyStr(a.instruction, 'instruction'),
+        { actor: 'lead' },
+      )
+    },
+  })
+
+  reg({
+    name: 'prts_board_post',
+    description:
+      '向所属探索的共享黑板写入一条结构化条目（hypothesis / finding / dead_end / artifact_candidate / question_for_owner），'
+      + '正文硬限 500 字符。探索分支只能写自己所属 runId。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: '主会话必填；探索分支可省略（自动锁定所属 runId）' },
+        kind: { type: 'string', enum: [...BOARD_ENTRY_KINDS] },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        evidenceRefs: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['kind', 'title', 'content'],
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = sessionOf(exec)
+      if (sessionId === '') throw new Error('prts: prts_board_post 无法确定当前会话')
+      const a = (args ?? {}) as {
+        runId?: unknown
+        kind?: unknown
+        title?: unknown
+        content?: unknown
+        evidenceRefs?: unknown
+      }
+
+      const branch = deps.runner.branchForSession(sessionId)
+      let runId: string
+      let branchId: string
+      if (branch !== undefined) {
+        if (typeof a.runId === 'string' && a.runId.trim() !== '' && a.runId.trim() !== branch.runId) {
+          throw new Error(`FORBIDDEN: 分支 ${branch.branchId} 只能写入所属探索 ${branch.runId} 的黑板`)
+        }
+        runId = branch.runId
+        branchId = branch.branchId
+      } else {
+        if (deps.authority.isSubagentSession(sessionId)) {
+          throw new Error('FORBIDDEN: 非探索分支子会话不能写入探索黑板')
+        }
+        runId = requireNonEmptyStr(a.runId, 'runId')
+        branchId = 'lead'
+      }
+
+      const evidenceRefs = Array.isArray(a.evidenceRefs)
+        ? a.evidenceRefs.filter((v): v is string => typeof v === 'string')
+        : undefined
+
+      return deps.blackboard.post({
+        runId,
+        branchId,
+        sessionId,
+        kind: requireNonEmptyStr(a.kind, 'kind') as BoardEntryKind,
+        title: requireNonEmptyStr(a.title, 'title'),
+        content: requireNonEmptyStr(a.content, 'content'),
+        ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
+      })
+    },
+  })
+
+  reg({
+    name: 'prts_board_read',
+    description: '从所属探索的共享黑板读取最新条目（探索分支只能读自己所属 runId；读取含 external 条目将单调传染会话污点）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: '主会话必填；探索分支可省略（自动锁定所属 runId）' },
+        afterSeq: { type: 'number' },
+        kind: { type: 'string', enum: [...BOARD_ENTRY_KINDS] },
+        limit: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+    execute: async (args: unknown, exec: unknown): Promise<unknown> => {
+      const sessionId = sessionOf(exec)
+      if (sessionId === '') throw new Error('prts: prts_board_read 无法确定当前会话')
+      const a = (args ?? {}) as { runId?: unknown; afterSeq?: unknown; kind?: unknown; limit?: unknown }
+
+      const branch = deps.runner.branchForSession(sessionId)
+      let runId: string
+      if (branch !== undefined) {
+        if (typeof a.runId === 'string' && a.runId.trim() !== '' && a.runId.trim() !== branch.runId) {
+          throw new Error(`FORBIDDEN: 分支 ${branch.branchId} 只能读取所属探索 ${branch.runId} 的黑板`)
+        }
+        runId = branch.runId
+      } else {
+        if (deps.authority.isSubagentSession(sessionId)) {
+          throw new Error('FORBIDDEN: 非探索分支子会话不能读取探索黑板')
+        }
+        runId = requireNonEmptyStr(a.runId, 'runId')
+      }
+
+      return deps.blackboard.read({
+        runId,
+        readerSessionId: sessionId,
+        ...(typeof a.afterSeq === 'number' ? { afterSeq: a.afterSeq } : {}),
+        ...(typeof a.kind === 'string' ? { kind: a.kind as BoardEntryKind } : {}),
+        ...(typeof a.limit === 'number' ? { limit: a.limit } : {}),
+      })
+    },
+  })
+
+  return {
+    names,
+    dispose(): void {
+      for (const off of disposers.splice(0)) {
+        try { off() } catch { /* ignore */ }
+      }
+      names.length = 0
+    },
+  }
+}

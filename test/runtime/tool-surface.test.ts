@@ -37,8 +37,12 @@ test('TS1 toolNames 覆盖全部模型可见的 prts_* 工具（含 prts_subtask
     assert.ok(names.includes('prts_kb_read_chunk'), 'T2-a：知识库读块工具应挂载')
     assert.ok(names.includes('prts_artifact_check'), '交付物自检工具应挂载')
     assert.ok(names.includes('prts_doc_inspect'), '只读文档结构探针工具应挂载')
-    // 14 任务 + 7 技能 + 2 记忆 + 2 会话 + 2 意图 + 2 联网 + 2 知识库 + 1 产物自检 + 1 文档探针 + 1 子任务
-    assert.equal(names.length, 34, `模型可见 prts_* 工具应为 34 个，实得 ${names.length}：${names.join(', ')}`)
+    assert.ok(names.includes('prts_explore_start'), '探索启动工具应挂载')
+    assert.ok(names.includes('prts_explore_adjudicate'), '交叉盲验工具应挂载')
+    assert.ok(names.includes('prts_explore_steer'), '探索中段引导工具应挂载')
+    assert.ok(names.includes('prts_board_post'), '探索黑板写入工具应挂载')
+    // 14 任务 + 7 技能 + 2 记忆 + 2 会话 + 2 意图 + 2 联网 + 2 知识库 + 1 产物自检 + 1 文档探针 + 1 子任务 + 9 探索
+    assert.equal(names.length, 43, `模型可见 prts_* 工具应为 43 个，实得 ${names.length}：${names.join(', ')}`)
   } finally {
     await app.dispose()
     t.cleanup()

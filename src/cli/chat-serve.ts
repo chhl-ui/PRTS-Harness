@@ -103,6 +103,8 @@ const app = await startRuntime({
 // 模型调用的是哪个工具）。纯观测，不进入守卫/审批路径。
 const detachToolFeed = attachToolFeed(app.ctx, term)
 const offActionCards = app.backgroundActors.onActionCard((card) => term.pushActionCard(card))
+const offExploreActionCards = app.explorationRunner?.onActionCard((card) => term.pushActionCard(card))
+const offExploreProgress = app.explorationRunner?.onProgress((ev) => term.pushRunProgress(ev))
 
 // 服务端会话 id：同一进程内多次 accept 共用它（重连沿用同一个会话与 agent），
 // 但**跨进程不能复用**。Windows 会快速回收 pid，「上次 serve 被杀、下次拿到同一个
@@ -131,6 +133,9 @@ handleQuery = createOwnerQuery({
   kb: app.kb,
   cost: app.cost,
   costCap: app.costCap,
+  backgroundActors: app.backgroundActors,
+  ...(app.explorationRunner === undefined ? {} : { explorationRunner: app.explorationRunner }),
+  ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
@@ -144,6 +149,11 @@ handleMutate = createOwnerMutate({
   metaAssets: app.metaAssets,
   devices: app.devices,
   agents: app.ctx.get('agents') as OwnerMutateAgentRegistry | undefined,
+  backgroundActors: app.backgroundActors,
+  ...(app.explorationRunner === undefined ? {} : { explorationRunner: app.explorationRunner }),
+  ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
+  ...(app.metaAssetInjection === undefined ? {} : { metaAssetInjection: app.metaAssetInjection }),
+  workspace,
   dataRoot,
   currentSessionId: () => currentSessionId,
   onPatch: (p) => term.pushStatePatch(p),
@@ -197,6 +207,8 @@ try {
   try { rmSync(endpointPath, { force: true }) } catch { /* 已被删 */ }
   detachToolFeed()
   offActionCards()
+  offExploreActionCards?.()
+  offExploreProgress?.()
   term.close()
   if (process.env.PRTS_DISTILL_ON_EXIT !== '0') {
     try {

@@ -89,6 +89,8 @@ export type QueryWhat =
   | 'kb'
   | 'cost'
   | 'trial'
+  | 'background'
+  | 'runs'
 
 export interface QueryArgs {
   /** `what='memory'` 必填、`what='kb'` 可选：检索词。 */
@@ -99,6 +101,8 @@ export interface QueryArgs {
   limit?: number
   /** `what='kb'`：按 chunkId 精确读回原文全块。 */
   chunkId?: string
+  /** `what='runs'`：可选过滤单个探索运行 ID。 */
+  runId?: string
 }
 
 export type OwnerMutateOp =
@@ -125,6 +129,11 @@ export type OwnerMutateOp =
   | 'device.safe-reset'
   | 'model.select'
   | 'model.effort'
+  | 'bg.cancel'
+  | 'bg.resume'
+  | 'run.steer'
+  | 'run.prune'
+  | 'run.promote'
 
 /**
  * 语音插件 Barge-in 打断请求（ADR-16 / P3-c）：
@@ -266,7 +275,20 @@ export type OwnerMutateResultPush =
     error: { code: MutateErrorCode; message: string }
   }
 
-export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model'
+export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model' | 'background' | 'runs'
+
+export interface RunProgressPush {
+  type: 'run.progress'
+  runId: string
+  taskId: string
+  phase: string
+  branchCount: number
+  completedCount: number
+  blockedCount: number
+  boardCount: number
+  spentUsd: number
+  updatedAtMs: number
+}
 
 export type VoiceState = 'idle' | 'speaking' | 'interrupted'
 
@@ -299,6 +321,7 @@ export type OwnerPush =
   | OwnerMutateResultPush
   | StatePatchPush
   | VoiceStatePush
+  | RunProgressPush
 
 // ---------------------------------------------------------------- 推送构造器
 
@@ -394,6 +417,10 @@ export function voiceStatePush(
   }
 }
 
+export function runProgressPush(ev: Omit<RunProgressPush, 'type'>): RunProgressPush {
+  return { type: 'run.progress', ...ev }
+}
+
 // ---------------------------------------------------------------- 入站校验
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -429,6 +456,9 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
       }
       if (typeof rawArgs?.chunkId === 'string' && rawArgs.chunkId.trim() !== '') {
         args.chunkId = rawArgs.chunkId.trim()
+      }
+      if (typeof rawArgs?.runId === 'string' && rawArgs.runId.trim() !== '') {
+        args.runId = rawArgs.runId.trim()
       }
       // `what` 只校验「是非空字符串」，合法性交给服务端处理器回 `bad-request`——
       // 解码层返回 null 会让调用方回无 id 的 `error`，客户端据此判成

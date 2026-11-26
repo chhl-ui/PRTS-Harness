@@ -32,6 +32,8 @@ export interface MetaAssetInjectionDeps {
   taskForSession?: (sessionId: string) => MetaAssetTaskContext | undefined
   /** 近期工具错误签名（如 FS_STALE_VERSION），用于召回反例/修复类资产。 */
   recentErrorTags?: (sessionId: string) => readonly string[]
+  /** 可选：将探索分支会话映射到 `(taskId, branchId)`，用于分支级资产胜负归因。 */
+  resolveBranchContext?: (sessionId: string) => { taskId: string; branchId: string } | undefined
   limit?: number
   maxTokens?: number
   minSimilarity?: number
@@ -40,8 +42,11 @@ export interface MetaAssetInjectionDeps {
 export interface MetaAssetInjection {
   injectedAssetIdsForSession(sessionId: string): string[]
   injectedAssetIdsForTask(taskId: string): string[]
+  injectedAssetIdsForBranch(taskId: string, branchId: string): string[]
   /** 任务终态后回写资产归因；同一 (task, asset) 只记一次。返回本次实际记录的资产 id。 */
   recordTaskOutcome(taskId: string, success: boolean, sessionId?: string): string[]
+  /** 分支级资产胜负归因；同一 (task, branch, asset) 只记一次。 */
+  recordBranchOutcome(taskId: string, branchId: string, success: boolean, sessionId?: string): string[]
   clearSession(sessionId: string): void
   dispose(): void
 }
@@ -57,6 +62,10 @@ const KEYWORD_TAGS: ReadonlyArray<readonly [RegExp, string]> = [
   [/超时|timeout|限时|time-budget/i, 'time-budgeted'],
   [/子任务|subtask/i, 'subtask-delegation'],
   [/错误|失败|重试|error|fail|stale/i, 'error-recovery'],
+  [/探索|多方案|发散|假设|divergent|explor/i, 'divergent-exploration'],
+  [/多假设|对比|分支|hypothesis|branch/i, 'multi-hypothesis'],
+  [/重构|排错|refactor|debug/i, 'code-refactor'],
+  [/文献|综述|synthesis|literature/i, 'literature-synthesis'],
 ]
 
 /** 从用户消息、任务标题/目标、近期错误签名提取去领域化结构标签（小写、去重、稳定顺序）。 */
@@ -118,7 +127,9 @@ export function attachMetaAssetInjection(
   const minSimilarity = deps.minSimilarity ?? 0.05
   const bySession = new Map<string, Set<string>>()
   const byTask = new Map<string, Set<string>>()
+  const byBranch = new Map<string, Set<string>>()
   const recorded = new Set<string>()
+  const recordedBranch = new Set<string>()
   /** 同会话同任务同标签指纹同资产版本集 → 渲染正文，避免同轮重复检索/渲染。 */
   const cache = new Map<string, { sig: string; text: string; ids: string[] }>()
 
@@ -169,6 +180,13 @@ export function attachMetaAssetInjection(
         for (const id of entry.ids) tset.add(id)
         byTask.set(task.id, tset)
       }
+      const bctx = deps.resolveBranchContext?.(sessionId)
+      if (bctx !== undefined) {
+        const bk = `${bctx.taskId}\u0000${bctx.branchId}`
+        const bset = byBranch.get(bk) ?? new Set<string>()
+        for (const id of entry.ids) bset.add(id)
+        byBranch.set(bk, bset)
+      }
       return {
         ...decision,
         messages: [
@@ -190,6 +208,7 @@ export function attachMetaAssetInjection(
   return {
     injectedAssetIdsForSession: (sid) => [...(bySession.get(sid) ?? [])],
     injectedAssetIdsForTask: (tid) => [...(byTask.get(tid) ?? [])],
+    injectedAssetIdsForBranch: (tid, bid) => [...(byBranch.get(`${tid}\u0000${bid}`) ?? [])],
     recordTaskOutcome(taskId, success, sessionId) {
       const done: string[] = []
       for (const assetId of byTask.get(taskId) ?? []) {
@@ -205,6 +224,22 @@ export function attachMetaAssetInjection(
       }
       return done
     },
+    recordBranchOutcome(taskId, branchId, success, sessionId) {
+      const bk = `${taskId}\u0000${branchId}`
+      const done: string[] = []
+      for (const assetId of byBranch.get(bk) ?? []) {
+        const rk = `${bk}\u0000${assetId}`
+        if (recordedBranch.has(rk)) continue
+        try {
+          deps.graph.recordOutcome({ kind: 'model', sessionId: sessionId ?? 'meta-asset-inject' }, assetId, success)
+          recordedBranch.add(rk)
+          done.push(assetId)
+        } catch (error) {
+          console.error(`[prts] meta-asset branch outcome failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      return done
+    },
     clearSession(sid) {
       bySession.delete(sid)
       for (const k of [...cache.keys()]) if (k.startsWith(`${sid}\u0000`)) cache.delete(k)
@@ -213,7 +248,9 @@ export function attachMetaAssetInjection(
       off()
       bySession.clear()
       byTask.clear()
+      byBranch.clear()
       recorded.clear()
+      recordedBranch.clear()
       cache.clear()
     },
   }

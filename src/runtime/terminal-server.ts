@@ -44,6 +44,7 @@ import type {
   OwnerPush,
   QueryRequest,
   QueryResultPush,
+  RunProgressPush,
   StatePatchPush,
   VoiceBargeInRequest,
   VoiceState,
@@ -60,6 +61,7 @@ import {
   listenPipe,
   ownerMutateErrorPush,
   queryErrorPush,
+  runProgressPush,
   statePatchPush,
   statusPush,
   toolPush,
@@ -98,6 +100,8 @@ export interface TerminalServer {
   pushTool(phase: 'call' | 'result', callId: string, name: string, detail: string, isError?: boolean): void
   /** 后台 Actor 遇未授权动作并自动阻塞时推送非阻塞动作卡（ADR-04 / P1-f）。 */
   pushActionCard(card: Omit<ActionCardPush, 'type'>): void
+  /** 多分支探索运行进度节流推送（Stage E1 / §4.5）。 */
+  pushRunProgress(ev: Omit<RunProgressPush, 'type'>): void
   /** 工作台直操后推送单调增量状态补丁（ADR-14 / P2-a）。 */
   pushStatePatch(patch: Omit<StatePatchPush, 'type' | 'seq'>): StatePatchPush
   /** 语音播报与打断状态推送（ADR-16 / P3-c）。 */
@@ -393,6 +397,10 @@ export function createTerminalServer(
         return
       }
       push(actionCardPush(card))
+    },
+    pushRunProgress(ev: Omit<RunProgressPush, 'type'>): void {
+      if (client === undefined) return
+      push(runProgressPush(ev))
     },
     pushStatePatch(patch: Omit<StatePatchPush, 'type' | 'seq'>): StatePatchPush {
       patchSeq += 1

@@ -1,0 +1,1050 @@
+/**
+ * Stage E1 · 多分支探索编排器（`ExplorationRunner`）：
+ *
+ * 负责 Phase A (Scout) → Phase B (Deep-Dive) → Phase C (Converge) 星型扁平编排：
+ * - 非阻塞入队（`startRun` / `addBranches` 立刻返回 `runId`），支持可选 `waitForRun`；
+ * - 严格复用 `planSubtask` + `registerSessionRoots` + `createWorkerAgent`（F2/F5 契约）：
+ *   - `scout` 角色收窄为 `SCOUT_ALLOWED_TOOLS`（只读 + 共享黑板）；
+ *   - `deep` 角色收窄为 `L0_SAFE_SUBTASK_TOOLS`（含 `prts_board_post` / `prts_board_read`）；
+ *   - 全局 Grant 屏蔽、深度恒为 1；
+ * - **F3 分支隔离阻塞**：单分支遇未授权动作仅标记该分支 `blocked` 并推动作卡，**不阻塞父任务**，
+ *   健康兄弟分支继续执行，且保留该分支 `sessionId`（F1）以便续跑；
+ * - **F4 / 红线 #4 预算熔断**：通过 `abortTaskRuns(taskId)` / `spentUsd >= maxTotalCostUsd` 整批止损；
+ * - **LoopGuard 分支早停**：`handleLoopSuspected` 仅停单条打转分支并向黑板写入 `dead_end`；
+ * - 与 `LocalGpuMutex`、`CostArbiter('background-task')`、`EpisodeStore` 及 `run.progress` 节流推送协同。
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { Authority } from '../authority/index.ts'
+import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
+import type { CostArbiter } from '../cost/index.ts'
+import type { Ledger, TaskId } from '../ledger/index.ts'
+import type { BackgroundActionCard, BackgroundUnauthorizedEvent } from '../runtime/background-actors.ts'
+import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
+import { ensureSubtaskDir, planSubtask, TASK_ID } from '../runtime/subtask.ts'
+import type { SuspectEvent } from '../runtime/tool-loop-guard.ts'
+import { createWorkerAgent, type WorkerAgentHandle, type WorkerAgentsService } from '../runtime/worker-agent.ts'
+import { L0_SAFE_SUBTASK_TOOLS, type ExplorationPolicyConfig } from '../skills/policy-bundle.ts'
+import type { ExplorationBlackboard } from './blackboard.ts'
+import type { ExplorationStore } from './store.ts'
+import {
+  cleanupBranchWorktree,
+  createBranchWorktree,
+  detectGitRepoRoot,
+  type WorktreeDiffSnapshot,
+} from './worktree.ts'
+import {
+  clampExplorationBudget,
+  SCOUT_ALLOWED_TOOLS,
+  type BranchSpec,
+  type BranchStatus,
+  type ExplorationBranch,
+  type ExplorationBudgetEnvelope,
+  type ExplorationPhase,
+  type ExplorationRun,
+  type RunProgressEvent,
+} from './types.ts'
+
+export interface StartExplorationRunInput {
+  taskId: TaskId
+  parentSessionId: string
+  goal: string
+  phase?: 'scout' | 'deep'
+  branches: readonly BranchSpec[]
+  budget?: Partial<ExplorationBudgetEnvelope>
+  runId?: string
+}
+
+export interface RunStatusSnapshot {
+  run: ExplorationRun
+  branches: ExplorationBranch[]
+  boardCount: number
+}
+
+export interface ExplorationRunnerDeps {
+  ctx: { get(name: string): unknown }
+  store: ExplorationStore
+  blackboard: ExplorationBlackboard
+  authority: Authority
+  ledger: Ledger
+  workspace: string
+  dataRoot: string
+  provider: string
+  model: string
+  arbiter?: CostArbiter
+  gpuMutex?: LocalGpuMutex
+  /** Deep 分支基础工具集（会与 L0_SAFE_SUBTASK_TOOLS 取交集并追加黑板工具）。 */
+  allowedTools?: readonly string[]
+  isLocalBackend?: boolean
+  policy?: ExplorationPolicyConfig
+  sandboxBackend?: 'local' | 'appcontainer'
+  appContainerSid?: string
+  worktreeOps?: {
+    detectRepoRoot?: typeof detectGitRepoRoot
+    create?: typeof createBranchWorktree
+    cleanup?: typeof cleanupBranchWorktree
+  }
+  /** 读取某分支会话最近落盘的 episodeId（用于在结束时写入 exploration_episode_links）。 */
+  lastEpisodeIdForSession?: (sessionId: string) => string | undefined
+  timeoutMs?: number
+  summaryWaitMs?: number
+  onActionCard?: (card: BackgroundActionCard) => void
+  onProgress?: (ev: RunProgressEvent) => void
+  log?: (msg: string) => void
+}
+
+export interface SteerBranchResult {
+  runId: string
+  branchId: string
+  delivered: boolean
+  mode: 'live-steer' | 'queued-append'
+  updatedAtMs: number
+}
+
+export interface ExplorationRunner {
+  startRun(input: StartExplorationRunInput): { run: ExplorationRun; branches: ExplorationBranch[] }
+  addBranches(runId: string, branches: readonly BranchSpec[], nextPhase?: 'scout' | 'deep'): ExplorationBranch[]
+  steerBranch(runId: string, branchId: string, instruction: string, opts?: { actor?: 'owner' | 'lead' }): SteerBranchResult
+  pruneBranch(runId: string, branchId: string, reason?: string): ExplorationBranch
+  cleanupBranchWorktree(runId: string, branchId: string): { removed: boolean; diff?: WorktreeDiffSnapshot }
+  abortTaskRuns(taskId: TaskId, reason?: string): number
+  waitForRun(runId: string): Promise<RunStatusSnapshot>
+  getRunStatus(runId: string): RunStatusSnapshot | undefined
+  listRuns(filter?: { taskId?: TaskId; phase?: ExplorationPhase }): ExplorationRun[]
+  handleUnauthorized(req: BackgroundUnauthorizedEvent): boolean
+  handleLoopSuspected(e: SuspectEvent): boolean
+  recordBranchUsage(sessionId: string, costUsd: number): void
+  isExplorationSession(sessionId: string): boolean
+  taskIdForSession(sessionId: string): TaskId | undefined
+  runIdForSession(sessionId: string): string | undefined
+  branchForSession(sessionId: string): ExplorationBranch | undefined
+  hasActiveRun(): boolean
+  onActionCard(fn: (card: BackgroundActionCard) => void): () => void
+  onProgress(fn: (ev: RunProgressEvent) => void): () => void
+  dispose(): Promise<void>
+}
+
+interface LiveBranchState {
+  branch: ExplorationBranch
+  abortController: AbortController
+  handle?: WorkerAgentHandle
+  stoppedEarly: boolean
+  signalStop?: () => void
+}
+
+const DEFAULT_BRANCH_TIMEOUT_MS = 90_000
+const DEFAULT_SUMMARY_WAIT_MS = 2_000
+const DISPOSE_WAIT_MS = 5_000
+const PROGRESS_THROTTLE_MS = 200
+const SAFE_SUBTASK_SET: ReadonlySet<string> = new Set(L0_SAFE_SUBTASK_TOOLS)
+
+function isBranchTerminal(status: BranchStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'pruned'
+}
+
+function sanitizeSubtaskKey(runId: string, branchId: string): string {
+  const combined = `${runId}-${branchId}`.replace(/[^A-Za-z0-9_-]/g, '_')
+  if (TASK_ID.test(combined)) return combined
+  return `exp-${combined.slice(0, 60)}`
+}
+
+function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch): string {
+  const roleDesc = branch.role === 'scout'
+    ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，禁止修改代码/写文件；尽快向共享黑板写入 finding 或 dead_end。'
+    : 'Phase B 深潜验证 Deep-Dive：在你隔离的可写目录内实现方案、运行测试或计算，并向共享黑板写入 finding / dead_end / artifact_candidate。'
+  const lines = [
+    '[探索分支上下文]',
+    `探索单: ${run.runId} | 分支: ${branch.branchId} | 角色: ${branch.role}`,
+    `探索轴 (angle): ${branch.angle}`,
+    `证伪条件 (falsificationCriterion): ${branch.falsificationCriterion}`,
+    `主工作区(只读参考): ${run.goal !== '' ? '' : ''}`,
+    `你的隔离可写目录(cwd): ${branch.workDir}`,
+    roleDesc,
+  ]
+  if (branch.contextFiles !== undefined && branch.contextFiles.length > 0) {
+    lines.push('参考文件(只读):')
+    for (const f of branch.contextFiles) lines.push(`- ${f}`)
+  }
+  lines.push(
+    `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。`,
+    '',
+    '[分支任务]',
+    branch.prompt,
+  )
+  return lines.filter((l, idx) => !(idx === 4 && l.endsWith(': '))).join('\n')
+}
+
+export function createExplorationRunner(deps: ExplorationRunnerDeps): ExplorationRunner {
+  const log = deps.log ?? ((msg: string) => console.error(msg))
+  const defaultBranchTimeoutMs = deps.timeoutMs ?? DEFAULT_BRANCH_TIMEOUT_MS
+  const summaryWaitMs = deps.summaryWaitMs ?? DEFAULT_SUMMARY_WAIT_MS
+
+  const sessionToBranchId = new Map<string, string>()
+  const sessionToRunId = new Map<string, string>()
+  const sessionToTaskId = new Map<string, TaskId>()
+  const liveBranches = new Map<string, LiveBranchState>()
+  const queue: string[] = []
+  const runRunningCount = new Map<string, number>()
+  const runWaiters = new Map<string, Array<(snap: RunStatusSnapshot) => void>>()
+  const lastProgressAt = new Map<string, number>()
+
+  const cardListeners = new Set<(card: BackgroundActionCard) => void>()
+  const progressListeners = new Set<(ev: RunProgressEvent) => void>()
+
+  let totalRunning = 0
+  let disposed = false
+
+  // 从持久库恢复会话索引（不自动重放 interrupted/blocked 分支）
+  try {
+    for (const run of deps.store.listRuns()) {
+      for (const branch of deps.store.listBranches(run.runId)) {
+        sessionToBranchId.set(branch.sessionId, branch.branchId)
+        sessionToRunId.set(branch.sessionId, run.runId)
+        sessionToTaskId.set(branch.sessionId, run.taskId)
+      }
+    }
+  } catch (error) {
+    log(`[prts] exploration-runner hydrate failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const emitCard = (card: BackgroundActionCard): void => {
+    try { deps.onActionCard?.(card) } catch { /* ignore */ }
+    for (const fn of [...cardListeners]) {
+      try { fn(card) } catch { /* ignore */ }
+    }
+  }
+
+  const emitProgress = (runId: string, force = false): void => {
+    const now = Date.now()
+    if (!force && (now - (lastProgressAt.get(runId) ?? 0)) < PROGRESS_THROTTLE_MS) return
+    const run = deps.store.getRun(runId)
+    if (run === undefined) return
+    const branches = deps.store.listBranches(runId)
+    const ev: RunProgressEvent = {
+      runId: run.runId,
+      taskId: run.taskId,
+      phase: run.phase,
+      branchCount: branches.length,
+      completedCount: branches.filter((b) => isBranchTerminal(b.status)).length,
+      blockedCount: branches.filter((b) => b.status === 'blocked').length,
+      boardCount: deps.store.countBoardEntries(runId),
+      spentUsd: run.spentUsd,
+      updatedAtMs: now,
+    }
+    lastProgressAt.set(runId, now)
+    try { deps.onProgress?.(ev) } catch { /* ignore */ }
+    for (const fn of [...progressListeners]) {
+      try { fn(ev) } catch { /* ignore */ }
+    }
+  }
+
+  const resolveDeepAllowedTools = (): readonly string[] => {
+    const base = deps.allowedTools === undefined
+      ? [...L0_SAFE_SUBTASK_TOOLS]
+      : deps.allowedTools.filter((n) => SAFE_SUBTASK_SET.has(n))
+    const merged = new Set(base)
+    merged.add('prts_board_post')
+    merged.add('prts_board_read')
+    return [...merged]
+  }
+
+  const readSummaryBestEffort = async (sessionId: string, signal: AbortSignal): Promise<string> => {
+    const first = assistantAfterSeq(deps.dataRoot, sessionId, 0)
+    if (first.text.trim() !== '') return first.text
+    if (summaryWaitMs <= 0) return ''
+
+    let lastSeq = first.seq
+    let quietTicks = 0
+    const deadline = Date.now() + summaryWaitMs
+    const emptyDeadline = Date.now() + Math.min(summaryWaitMs, 150)
+
+    while (Date.now() < deadline) {
+      if (signal.aborted || disposed) break
+      const read = assistantAfterSeq(deps.dataRoot, sessionId, 0)
+      if (read.text.trim() !== '') return read.text
+      if (read.seq > 0) {
+        if (read.seq === lastSeq) quietTicks += 1
+        else { quietTicks = 0; lastSeq = read.seq }
+        if (quietTicks >= 20) break
+      } else if (Date.now() >= emptyDeadline) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    return ''
+  }
+
+  const safeReleaseSession = (sessionId: string): void => {
+    try {
+      if (deps.authority.hasSessionScope(sessionId)) {
+        deps.authority.releaseSession(sessionId)
+      }
+    } catch { /* ignore */ }
+  }
+
+  const recordEpisodeLinkIfPresent = (branch: ExplorationBranch): void => {
+    try {
+      const epId = deps.lastEpisodeIdForSession?.(branch.sessionId)
+      if (epId === undefined) return
+      const outcome = branch.status === 'pruned'
+        ? 'pruned'
+        : branch.status === 'failed'
+          ? 'failed'
+          : 'completed'
+      deps.store.linkEpisode({
+        episodeId: epId,
+        runId: branch.runId,
+        branchId: branch.branchId,
+        branchRole: branch.role,
+        branchOutcome: outcome,
+        createdAtMs: Date.now(),
+      })
+    } catch (error) {
+      log(`[prts] exploration-runner linkEpisode failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const checkRunSettled = (runId: string): void => {
+    const run = deps.store.getRun(runId)
+    if (run === undefined) return
+    const branches = deps.store.listBranches(runId)
+    const active = branches.some((b) => b.status === 'queued' || b.status === 'running')
+    if (active) return
+    if (run.phase === 'scout' || run.phase === 'deep') {
+      deps.store.upsertRun({
+        ...run,
+        phase: 'converge',
+        updatedAtMs: Date.now(),
+      })
+    }
+    emitProgress(runId, true)
+    const waiters = runWaiters.get(runId)
+    if (waiters !== undefined && waiters.length > 0) {
+      runWaiters.delete(runId)
+      const snap = {
+        run: deps.store.getRun(runId) ?? run,
+        branches,
+        boardCount: deps.store.countBoardEntries(runId),
+      }
+      for (const resolve of waiters) resolve(snap)
+    }
+  }
+
+  const runBranch = async (branchId: string): Promise<void> => {
+    const branch = deps.store.getBranch(branchId)
+    if (branch === undefined) {
+      totalRunning = Math.max(0, totalRunning - 1)
+      return
+    }
+    const run = deps.store.getRun(branch.runId)
+    if (run === undefined) {
+      totalRunning = Math.max(0, totalRunning - 1)
+      return
+    }
+
+    const abortController = new AbortController()
+    const live: LiveBranchState = {
+      branch: { ...branch },
+      abortController,
+      stoppedEarly: false,
+    }
+    liveBranches.set(branch.sessionId, live)
+
+    let arbiterLease: { ok: true; release(): void } | undefined
+    let gpuRelease: (() => void) | undefined
+    let handle: WorkerAgentHandle | undefined
+
+    try {
+      if (disposed || run.phase === 'cancelled' || live.stoppedEarly) {
+        live.branch.status = 'pruned'
+        live.branch.errorCode = live.branch.errorCode ?? 'cancelled-before-start'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
+      if (run.spentUsd >= run.budget.maxTotalCostUsd) {
+        live.branch.status = 'pruned'
+        live.branch.errorCode = 'budget-exceeded'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
+      const elapsedRunMs = Date.now() - run.createdAtMs
+      const remainingWallMs = run.budget.maxWallMs - elapsedRunMs
+      if (remainingWallMs <= 0) {
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'wall-clock-exceeded'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
+      if (deps.arbiter !== undefined) {
+        const lease = deps.arbiter.acquire('background-task')
+        if (!lease.ok) {
+          live.branch.status = 'failed'
+          live.branch.errorCode = lease.reason ?? 'arbiter-rejected'
+          live.branch.finishedAtMs = Date.now()
+          live.branch.updatedAtMs = live.branch.finishedAtMs
+          return
+        }
+        arbiterLease = lease
+      }
+
+      if (deps.gpuMutex !== undefined) {
+        gpuRelease = await deps.gpuMutex.acquireBackground(`exp:${branch.branchId}`, abortController.signal)
+      }
+
+      if (disposed || live.stoppedEarly) {
+        if (live.branch.status === 'queued') {
+          live.branch.status = 'pruned'
+          live.branch.finishedAtMs = Date.now()
+          live.branch.updatedAtMs = live.branch.finishedAtMs
+        }
+        return
+      }
+
+      const agents = deps.ctx.get('agents') as WorkerAgentsService | undefined
+      if (agents === undefined) {
+        throw new Error('exploration-runner: agents service unavailable')
+      }
+
+      if (branch.worktreePath !== undefined) {
+        if (!existsSync(join(branch.worktreePath, '.git'))) {
+          const createWt = deps.worktreeOps?.create ?? createBranchWorktree
+          await createWt({
+            workspace: deps.workspace,
+            targetDir: branch.worktreePath,
+            backend: deps.sandboxBackend ?? 'local',
+            ...(deps.appContainerSid === undefined ? {} : { containerSid: deps.appContainerSid }),
+          })
+        }
+      } else {
+        ensureSubtaskDir({ taskId: branch.branchId, sessionId: branch.sessionId, dir: branch.workDir })
+      }
+
+      const nowMs = Date.now()
+      live.branch.status = 'running'
+      live.branch.startedAtMs = nowMs
+      live.branch.updatedAtMs = nowMs
+      deps.store.upsertBranch(live.branch)
+      emitProgress(run.runId)
+
+      if (!deps.authority.hasSessionScope(branch.sessionId)) {
+        deps.authority.registerSessionRoots(branch.sessionId, [branch.workDir], run.parentSessionId)
+      }
+
+      const allowedTools = branch.role === 'scout'
+        ? [...SCOUT_ALLOWED_TOOLS]
+        : resolveDeepAllowedTools()
+
+      handle = await createWorkerAgent({
+        agents,
+        sessionId: branch.sessionId,
+        cwd: branch.workDir,
+        parentSessionId: run.parentSessionId,
+        provider: deps.provider,
+        model: deps.model,
+        allowedTools,
+        role: branch.role === 'scout' ? 'scout' : 'deep',
+      })
+      live.handle = handle
+
+      if (live.stoppedEarly || disposed) {
+        if (live.branch.status === 'running') {
+          live.branch.status = 'pruned'
+          live.branch.finishedAtMs = Date.now()
+          live.branch.updatedAtMs = live.branch.finishedAtMs
+        }
+        return
+      }
+
+      const stopPromise = new Promise<'stopped'>((resolve) => {
+        live.signalStop = () => resolve('stopped')
+        if (live.stoppedEarly) resolve('stopped')
+      })
+
+      await Promise.resolve(handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch) }],
+        source: { kind: 'user' },
+      })))
+
+      const effectiveTimeoutMs = Math.min(defaultBranchTimeoutMs, Math.max(500, remainingWallMs))
+      const outcome = await Promise.race([
+        waitIdle(handle.agent, effectiveTimeoutMs, undefined, abortController.signal)
+          .then((settled) => ({ kind: 'idle' as const, settled })),
+        stopPromise.then(() => ({ kind: 'stopped' as const })),
+      ])
+
+      const curSt = live.branch.status as BranchStatus
+      if (curSt === 'blocked' || curSt === 'pruned' || curSt === 'failed') {
+        live.branch.finishedAtMs ??= Date.now()
+        live.branch.updatedAtMs = Date.now()
+        return
+      }
+      if (outcome.kind === 'stopped' || disposed) {
+        live.branch.status = 'pruned'
+        live.branch.errorCode = live.branch.errorCode ?? 'stopped-early'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+      if (!outcome.settled) {
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'branch-timeout'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
+      live.branch.summary = await readSummaryBestEffort(branch.sessionId, abortController.signal)
+      live.branch.status = 'completed'
+      live.branch.finishedAtMs = Date.now()
+      live.branch.updatedAtMs = live.branch.finishedAtMs
+    } catch (error) {
+      if (live.branch.status !== 'blocked' && live.branch.status !== 'pruned' && live.branch.status !== 'failed') {
+        live.branch.status = 'failed'
+        live.branch.errorCode = error instanceof Error ? error.message.slice(0, 120) : String(error)
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+      }
+    } finally {
+      liveBranches.delete(branch.sessionId)
+      live.handle = undefined
+      if (handle !== undefined) {
+        try { await handle.dispose() } catch { /* ignore */ }
+      }
+      // F1：blocked / interrupted 保留子会话身份，仅终态释放
+      if (isBranchTerminal(live.branch.status)) {
+        safeReleaseSession(branch.sessionId)
+      }
+      try {
+        deps.store.upsertBranch(live.branch)
+      } catch (error) {
+        log(`[prts] exploration-runner persist branch failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      recordEpisodeLinkIfPresent(live.branch)
+      gpuRelease?.()
+      arbiterLease?.release()
+      runRunningCount.set(branch.runId, Math.max(0, (runRunningCount.get(branch.runId) ?? 1) - 1))
+      totalRunning = Math.max(0, totalRunning - 1)
+      checkRunSettled(branch.runId)
+      pump()
+    }
+  }
+
+  const pump = (): void => {
+    if (disposed || queue.length === 0) return
+    const remaining: string[] = []
+    while (queue.length > 0) {
+      const branchId = queue.shift()!
+      const branch = deps.store.getBranch(branchId)
+      if (branch === undefined || branch.status !== 'queued') continue
+      const run = deps.store.getRun(branch.runId)
+      if (run === undefined || run.phase === 'cancelled' || run.phase === 'done' || run.phase === 'interrupted') {
+        deps.store.upsertBranch({
+          ...branch,
+          status: 'pruned',
+          errorCode: 'run-not-active',
+          finishedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        })
+        checkRunSettled(branch.runId)
+        continue
+      }
+      const inRun = runRunningCount.get(run.runId) ?? 0
+      if (inRun >= run.budget.maxConcurrent) {
+        remaining.push(branchId)
+        continue
+      }
+      if (deps.arbiter !== undefined) {
+        const pre = deps.arbiter.check('background-task')
+        if (!pre.ok && pre.reason === 'concurrency-limit') {
+          remaining.push(branchId)
+          continue
+        }
+      }
+      runRunningCount.set(run.runId, inRun + 1)
+      totalRunning += 1
+      void runBranch(branchId)
+    }
+    if (remaining.length > 0) {
+      queue.unshift(...remaining)
+    }
+  }
+
+  const enqueueSpecs = (run: ExplorationRun, specs: readonly BranchSpec[], existingBranches: readonly ExplorationBranch[]): ExplorationBranch[] => {
+    const usedAngles = new Set(existingBranches.map((b) => b.angle.trim().toLowerCase()))
+    const created: ExplorationBranch[] = []
+    const nowMs = Date.now()
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]!
+      if (spec.role !== 'scout' && spec.role !== 'deep') {
+        throw new Error(`exploration: invalid branch role '${String(spec.role)}'`)
+      }
+      const angle = typeof spec.angle === 'string' ? spec.angle.trim() : ''
+      const falsification = typeof spec.falsificationCriterion === 'string' ? spec.falsificationCriterion.trim() : ''
+      const prompt = typeof spec.prompt === 'string' ? spec.prompt.trim() : ''
+      if (angle === '' || falsification === '' || prompt === '') {
+        throw new Error('exploration: every branch requires non-empty angle, falsificationCriterion, and prompt')
+      }
+      const normAngle = angle.toLowerCase()
+      if (usedAngles.has(normAngle)) {
+        throw new Error(`exploration: duplicate branch angle '${angle}' (angles must be mutually distinct)`)
+      }
+      usedAngles.add(normAngle)
+
+      const branchId = spec.branchId?.trim()
+        ? spec.branchId.trim()
+        : `b${existingBranches.length + i + 1}-${randomUUID().replace(/-/g, '').slice(0, 6)}`
+      const planKey = sanitizeSubtaskKey(run.runId, branchId)
+      const plan = planSubtask(deps.workspace, planKey)
+      let worktreePath: string | undefined
+      if (spec.isolation === 'worktree') {
+        if (spec.role !== 'deep') {
+          throw new Error("exploration: worktree isolation is only allowed for role='deep'")
+        }
+        const detectRepo = deps.worktreeOps?.detectRepoRoot ?? detectGitRepoRoot
+        if (detectRepo(deps.workspace) === undefined) {
+          throw new Error(`exploration: worktree isolation requires a git repository under ${deps.workspace}`)
+        }
+        mkdirSync(dirname(plan.dir), { recursive: true })
+        worktreePath = plan.dir
+      } else {
+        ensureSubtaskDir(plan)
+      }
+
+      const branch: ExplorationBranch = {
+        branchId,
+        runId: run.runId,
+        role: spec.role,
+        sessionId: plan.sessionId,
+        workDir: plan.dir,
+        ...(worktreePath === undefined ? {} : { worktreePath }),
+        angle,
+        falsificationCriterion: falsification,
+        prompt,
+        ...(spec.contextFiles === undefined ? {} : { contextFiles: [...spec.contextFiles] }),
+        status: 'queued',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      }
+      deps.store.upsertBranch(branch)
+      sessionToBranchId.set(branch.sessionId, branch.branchId)
+      sessionToRunId.set(branch.sessionId, run.runId)
+      sessionToTaskId.set(branch.sessionId, run.taskId)
+      queue.push(branch.branchId)
+      created.push(branch)
+    }
+    return created
+  }
+
+  return {
+    startRun(input: StartExplorationRunInput): { run: ExplorationRun; branches: ExplorationBranch[] } {
+      if (disposed) throw new Error('exploration-runner: disposed')
+      if (deps.authority.isSubagentSession(input.parentSessionId)) {
+        throw new Error('FORBIDDEN: 子会话不可派生探索运行（深度上限 1）')
+      }
+      const task = deps.ledger.get(input.taskId)
+      if (task === null) {
+        throw new Error(`exploration-runner: task ${input.taskId} does not exist`)
+      }
+      if (task.phase !== 'active') {
+        throw new Error(`exploration-runner: task ${input.taskId} is '${task.phase}', must be 'active'`)
+      }
+      if (!Array.isArray(input.branches) || input.branches.length === 0) {
+        throw new Error('exploration-runner: branches must be a non-empty array')
+      }
+
+      const rawBudget = input.budget ?? {}
+      const effectiveBudgetInput: Partial<ExplorationBudgetEnvelope> =
+        deps.isLocalBackend === true && rawBudget.maxConcurrent === undefined && deps.policy !== undefined
+          ? { ...rawBudget, maxConcurrent: deps.policy.localMaxConcurrent }
+          : rawBudget
+      const budget = clampExplorationBudget(effectiveBudgetInput, {
+        isLocal: deps.isLocalBackend,
+        maxTaskBudgetUsd: task.budget.maxCostUsd,
+      })
+      if (input.branches.length > budget.maxBranches) {
+        throw new Error(`exploration-runner: branches count (${input.branches.length}) exceeds maxBranches (${budget.maxBranches})`)
+      }
+
+      const nowMs = Date.now()
+      const run: ExplorationRun = {
+        runId: input.runId?.trim() || `exp-${randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        taskId: input.taskId,
+        parentSessionId: input.parentSessionId,
+        goal: input.goal.trim(),
+        phase: input.phase ?? (input.branches.every((b) => b.role === 'scout') ? 'scout' : 'deep'),
+        budget,
+        spentUsd: 0,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      }
+      deps.store.upsertRun(run)
+      const branches = enqueueSpecs(run, input.branches, [])
+      emitProgress(run.runId, true)
+      pump()
+      return { run, branches }
+    },
+
+    addBranches(runId: string, specs: readonly BranchSpec[], nextPhase?: 'scout' | 'deep'): ExplorationBranch[] {
+      if (disposed) throw new Error('exploration-runner: disposed')
+      const run = deps.store.getRun(runId)
+      if (run === undefined) {
+        throw new Error(`exploration-runner: unknown run ${runId}`)
+      }
+      if (run.phase === 'done' || run.phase === 'cancelled' || run.phase === 'interrupted') {
+        throw new Error(`exploration-runner: run ${runId} is '${run.phase}', cannot add branches`)
+      }
+      const existing = deps.store.listBranches(runId)
+      if (!Array.isArray(specs) || specs.length === 0) {
+        throw new Error('exploration-runner: branches must be non-empty')
+      }
+      if (existing.length + specs.length > run.budget.maxBranches) {
+        throw new Error(
+          `exploration-runner: total branches (${existing.length + specs.length}) exceeds maxBranches (${run.budget.maxBranches})`,
+        )
+      }
+      const created = enqueueSpecs(run, specs, existing)
+      deps.store.upsertRun({
+        ...run,
+        phase: nextPhase ?? (specs.some((s) => s.role === 'deep') ? 'deep' : run.phase),
+        updatedAtMs: Date.now(),
+      })
+      emitProgress(run.runId, true)
+      pump()
+      return created
+    },
+
+    steerBranch(
+      runId: string,
+      branchId: string,
+      instruction: string,
+      opts?: { actor?: 'owner' | 'lead' },
+    ): SteerBranchResult {
+      const trimmed = typeof instruction === 'string' ? instruction.trim() : ''
+      if (trimmed === '' || trimmed.length > 1000) {
+        throw new Error('exploration-runner: steer instruction must be 1..1000 non-empty chars')
+      }
+      const run = deps.store.getRun(runId)
+      if (run === undefined) {
+        throw new Error(`exploration-runner: unknown run ${runId}`)
+      }
+      const branch = deps.store.getBranch(branchId)
+      if (branch === undefined || branch.runId !== run.runId) {
+        throw new Error(`exploration-runner: branch ${branchId} not found in run ${runId}`)
+      }
+      if (isBranchTerminal(branch.status)) {
+        throw new Error(`exploration-runner: branch ${branchId} is terminal ('${branch.status}'), cannot steer`)
+      }
+      if (branch.status === 'blocked' || branch.status === 'interrupted') {
+        throw new Error(`exploration-runner: branch ${branchId} is '${branch.status}', resume before steering`)
+      }
+
+      const actorTag = opts?.actor === 'owner' ? '博士中段引导' : '主会话中段引导'
+      const nowMs = Date.now()
+      const live = liveBranches.get(branch.sessionId)
+      if (live !== undefined) {
+        if (typeof live.handle?.agent.steer !== 'function') {
+          throw new Error(`exploration-runner: live agent for branch ${branchId} does not support steer()`)
+        }
+        live.handle.agent.steer(createUserMessage({
+          content: [{ type: 'text', text: `[${actorTag}] ${trimmed}` }],
+          source: { kind: 'user' },
+        }))
+        emitProgress(runId, true)
+        return { runId, branchId, delivered: true, mode: 'live-steer', updatedAtMs: nowMs }
+      }
+
+      if (branch.status === 'queued') {
+        const updated: ExplorationBranch = {
+          ...branch,
+          prompt: `${branch.prompt}\n\n[${actorTag}] ${trimmed}`,
+          updatedAtMs: nowMs,
+        }
+        deps.store.upsertBranch(updated)
+        emitProgress(runId, true)
+        return { runId, branchId, delivered: true, mode: 'queued-append', updatedAtMs: nowMs }
+      }
+
+      throw new Error(`exploration-runner: branch ${branchId} is '${branch.status}' with no live handle`)
+    },
+
+    pruneBranch(runId: string, branchId: string, reason = 'pruned-by-owner-or-lead'): ExplorationBranch {
+      const branch = deps.store.getBranch(branchId)
+      if (branch === undefined || branch.runId !== runId) {
+        throw new Error(`exploration-runner: branch ${branchId} not found in run ${runId}`)
+      }
+      if (isBranchTerminal(branch.status)) {
+        return branch
+      }
+      const nowMs = Date.now()
+      const live = liveBranches.get(branch.sessionId)
+      if (live !== undefined) {
+        live.stoppedEarly = true
+        live.branch.status = 'pruned'
+        live.branch.errorCode = reason
+        live.branch.finishedAtMs = nowMs
+        live.branch.updatedAtMs = nowMs
+        try { live.handle?.agent.cancel?.({ kind: 'owner' }) } catch { /* ignore */ }
+        live.abortController.abort(new Error(reason))
+        live.signalStop?.()
+        deps.store.upsertBranch(live.branch)
+        emitProgress(runId, true)
+        return { ...live.branch }
+      }
+
+      const qIdx = queue.indexOf(branchId)
+      if (qIdx >= 0) queue.splice(qIdx, 1)
+      safeReleaseSession(branch.sessionId)
+      const updated: ExplorationBranch = {
+        ...branch,
+        status: 'pruned',
+        errorCode: reason,
+        finishedAtMs: nowMs,
+        updatedAtMs: nowMs,
+      }
+      deps.store.upsertBranch(updated)
+      checkRunSettled(runId)
+      return updated
+    },
+
+    cleanupBranchWorktree(runId: string, branchId: string): { removed: boolean; diff?: WorktreeDiffSnapshot } {
+      const branch = deps.store.getBranch(branchId)
+      if (branch === undefined || branch.runId !== runId) {
+        throw new Error(`exploration-runner: branch ${branchId} not found in run ${runId}`)
+      }
+      if (!isBranchTerminal(branch.status)) {
+        throw new Error(`exploration-runner: cannot cleanup worktree for non-terminal branch ${branchId} ('${branch.status}')`)
+      }
+      if (branch.worktreePath === undefined) {
+        return { removed: false }
+      }
+      const detectRepo = deps.worktreeOps?.detectRepoRoot ?? detectGitRepoRoot
+      const repoRoot = detectRepo(deps.workspace) ?? deps.workspace
+      const doCleanup = deps.worktreeOps?.cleanup ?? cleanupBranchWorktree
+      return doCleanup(repoRoot, branch.worktreePath, { workspace: deps.workspace })
+    },
+
+    abortTaskRuns(taskId: TaskId, reason = 'task-budget-or-stop'): number {
+      let abortedCount = 0
+      for (const run of deps.store.listRuns({ taskId })) {
+        if (run.phase === 'done' || run.phase === 'cancelled' || run.phase === 'interrupted') continue
+        for (const branch of deps.store.listBranches(run.runId)) {
+          if (!isBranchTerminal(branch.status)) {
+            this.pruneBranch(run.runId, branch.branchId, reason)
+            abortedCount += 1
+          }
+        }
+        deps.store.upsertRun({
+          ...run,
+          phase: 'cancelled',
+          updatedAtMs: Date.now(),
+        })
+        emitProgress(run.runId, true)
+      }
+      return abortedCount
+    },
+
+    waitForRun(runId: string): Promise<RunStatusSnapshot> {
+      const run = deps.store.getRun(runId)
+      if (run === undefined) {
+        return Promise.reject(new Error(`exploration-runner: unknown run ${runId}`))
+      }
+      const branches = deps.store.listBranches(runId)
+      const active = branches.some((b) => b.status === 'queued' || b.status === 'running')
+      if (!active) {
+        return Promise.resolve({
+          run,
+          branches,
+          boardCount: deps.store.countBoardEntries(runId),
+        })
+      }
+      return new Promise<RunStatusSnapshot>((resolve) => {
+        const list = runWaiters.get(runId) ?? []
+        list.push(resolve)
+        runWaiters.set(runId, list)
+      })
+    },
+
+    getRunStatus(runId: string): RunStatusSnapshot | undefined {
+      const run = deps.store.getRun(runId)
+      if (run === undefined) return undefined
+      return {
+        run,
+        branches: deps.store.listBranches(runId),
+        boardCount: deps.store.countBoardEntries(runId),
+      }
+    },
+
+    listRuns(filter?: { taskId?: TaskId; phase?: ExplorationPhase }): ExplorationRun[] {
+      return deps.store.listRuns(filter)
+    },
+
+    /**
+     * F3 分支隔离阻塞：仅阻塞触发未授权调用的单个分支并推送 action.card，
+     * 绝不连带阻塞父任务，同运行内其他健康分支继续执行。
+     */
+    handleUnauthorized(req: BackgroundUnauthorizedEvent): boolean {
+      const live = liveBranches.get(req.sessionId)
+      if (live === undefined) return false
+      if (live.branch.status === 'blocked') return true
+
+      const nowMs = Date.now()
+      const run = deps.store.getRun(live.branch.runId)
+      const card: BackgroundActionCard = {
+        cardId: `card-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId: run?.taskId ?? (sessionToTaskId.get(req.sessionId) ?? ('unknown' as TaskId)),
+        sessionId: req.sessionId,
+        tool: req.tool,
+        capabilities: [...req.capabilities],
+        reason: `[branch ${live.branch.branchId}] ${req.reason}`,
+        phase: 'blocked',
+        createdAtMs: nowMs,
+      }
+
+      live.branch.status = 'blocked'
+      live.branch.errorCode = 'approval-required'
+      live.branch.actionCard = card
+      live.branch.finishedAtMs = nowMs
+      live.branch.updatedAtMs = nowMs
+      live.stoppedEarly = true
+      deps.store.upsertBranch(live.branch)
+      emitCard(card)
+      emitProgress(live.branch.runId, true)
+
+      try { live.handle?.agent.cancel?.({ kind: 'system' }) } catch { /* ignore */ }
+      live.abortController.abort(new Error(`exploration branch ${live.branch.branchId} blocked by authority`))
+      live.signalStop?.()
+      return true
+    },
+
+    /**
+     * ToolLoopGuard 分支级早停：只杀单个打转分支并在黑板记录 dead_end，不伤及主会话。
+     */
+    handleLoopSuspected(e: SuspectEvent): boolean {
+      const live = liveBranches.get(e.sessionId)
+      if (live === undefined || live.branch.status !== 'running') return false
+      if (deps.policy?.autoPruneOnLoop === false) return false
+
+      const nowMs = Date.now()
+      live.stoppedEarly = true
+      live.branch.status = 'failed'
+      live.branch.errorCode = `tool-loop-suspected:${e.tool}:${e.count}`
+      live.branch.finishedAtMs = nowMs
+      live.branch.updatedAtMs = nowMs
+      deps.store.upsertBranch(live.branch)
+
+      try {
+        deps.blackboard.post({
+          runId: live.branch.runId,
+          branchId: live.branch.branchId,
+          sessionId: live.branch.sessionId,
+          kind: 'dead_end',
+          title: `循环检测自动早停 (${e.tool})`,
+          content: `工具 ${e.tool} 以相同参数连续触发 ${e.count} 次（指纹 ${e.fingerprint}），该探索轴已自动终止避免空耗预算。`,
+        })
+      } catch { /* 黑板写入失败不阻断止损 */ }
+
+      try { live.handle?.agent.cancel?.({ kind: 'system' }) } catch { /* ignore */ }
+      live.abortController.abort(new Error(live.branch.errorCode))
+      live.signalStop?.()
+      return true
+    },
+
+    recordBranchUsage(sessionId: string, costUsd: number): void {
+      if (!Number.isFinite(costUsd) || costUsd <= 0) return
+      const runId = sessionToRunId.get(sessionId)
+      if (runId === undefined) return
+      const run = deps.store.getRun(runId)
+      if (run === undefined) return
+      const nextSpent = run.spentUsd + costUsd
+      deps.store.upsertRun({
+        ...run,
+        spentUsd: nextSpent,
+        updatedAtMs: Date.now(),
+      })
+      if (nextSpent >= run.budget.maxTotalCostUsd) {
+        for (const b of deps.store.listBranches(runId)) {
+          if (!isBranchTerminal(b.status)) {
+            this.pruneBranch(runId, b.branchId, 'run-cost-envelope-exceeded')
+          }
+        }
+      }
+    },
+
+    isExplorationSession(sessionId: string): boolean {
+      return liveBranches.has(sessionId)
+    },
+
+    taskIdForSession(sessionId: string): TaskId | undefined {
+      return sessionToTaskId.get(sessionId)
+    },
+
+    runIdForSession(sessionId: string): string | undefined {
+      return sessionToRunId.get(sessionId)
+    },
+
+    branchForSession(sessionId: string): ExplorationBranch | undefined {
+      const branchId = sessionToBranchId.get(sessionId)
+      if (branchId !== undefined) {
+        const live = liveBranches.get(sessionId)
+        if (live !== undefined) return { ...live.branch }
+        return deps.store.getBranch(branchId)
+      }
+      return deps.store.getBranchBySession(sessionId)
+    },
+
+    hasActiveRun(): boolean {
+      return totalRunning > 0 || queue.length > 0
+    },
+
+    onActionCard(fn: (card: BackgroundActionCard) => void): () => void {
+      cardListeners.add(fn)
+      return () => { cardListeners.delete(fn) }
+    },
+
+    onProgress(fn: (ev: RunProgressEvent) => void): () => void {
+      progressListeners.add(fn)
+      return () => { progressListeners.delete(fn) }
+    },
+
+    async dispose(): Promise<void> {
+      disposed = true
+      for (const branchId of queue.splice(0)) {
+        const b = deps.store.getBranch(branchId)
+        if (b !== undefined && b.status === 'queued') {
+          safeReleaseSession(b.sessionId)
+          deps.store.upsertBranch({
+            ...b,
+            status: 'pruned',
+            errorCode: 'runner-disposed',
+            finishedAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+          })
+        }
+      }
+      const abortAll: Promise<void>[] = []
+      for (const live of liveBranches.values()) {
+        live.stoppedEarly = true
+        live.abortController.abort(new Error('exploration-runner disposed'))
+        try { live.handle?.agent.cancel?.({ kind: 'system' }) } catch { /* ignore */ }
+        live.signalStop?.()
+        abortAll.push(this.waitForRun(live.branch.runId).then(() => undefined, () => undefined))
+      }
+      if (abortAll.length > 0) {
+        await Promise.race([
+          Promise.all(abortAll).then(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, DISPOSE_WAIT_MS)),
+        ])
+      }
+      cardListeners.clear()
+      progressListeners.clear()
+    },
+  }
+}

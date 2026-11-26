@@ -22,6 +22,7 @@ export const DEFAULT_EPHEMERAL_CHAINS = [
   'intent',
   'skill',
   'meta-asset',
+  'explore-board',
 ] as const
 
 export interface EphemeralTailContext {

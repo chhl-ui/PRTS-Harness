@@ -33,11 +33,14 @@ export {
 } from './meta-graph.ts'
 export {
   evaluateAssetMetabolism,
+  evaluateDualPoolParetoGate,
+  evaluateParetoDominance,
   runEvolutionGate,
+  summarizeParetoMetrics,
+  type DualPoolParetoInput,
+  type DualPoolParetoResult,
   type EvolutionGateOptions,
   type EvolutionGateRunResult,
-  evaluateParetoDominance,
-  summarizeParetoMetrics,
   type MetabolismAction,
   type MetabolismOptions,
   type MetabolismRecommendation,
@@ -48,10 +51,14 @@ export {
 } from './evolution-gate.ts'
 export {
   buildPolicyBundleProposal,
+  DEFAULT_EXPLORATION_POLICY,
   DEFAULT_POLICY_BUNDLE,
   L0_SAFE_SUBTASK_TOOLS,
   loadActivePolicyBundle,
   POLICY_BUNDLE_STEP_PREFIX,
+  resolveExplorationPolicy,
   validateAndClampPolicyBundle,
+  type ExplorationPolicyConfig,
+  type ExplorationTriggerMode,
   type PolicyBundle,
 } from './policy-bundle.ts'

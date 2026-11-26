@@ -16,6 +16,13 @@ import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
 import type { MetaAssetGraph, SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
+import {
+  promoteBranchArtifact,
+  type ExplorationRunner,
+  type ExplorationStore,
+} from '../exploration/index.ts'
+import type { BackgroundActorPool } from './background-actors.ts'
+import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
 import {
   ownerMutateErrorPush,
@@ -66,6 +73,11 @@ export interface OwnerMutateDeps {
   metaAssets?: MetaAssetGraph
   devices?: DeviceTwinRegistry
   agents?: OwnerMutateAgentRegistry
+  backgroundActors?: Pick<BackgroundActorPool, 'get' | 'cancel' | 'resume'>
+  explorationRunner?: Pick<ExplorationRunner, 'steerBranch' | 'pruneBranch' | 'getRunStatus'>
+  explorationStore?: ExplorationStore
+  metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
+  workspace?: string
   dataRoot?: string
   currentSessionId(): string
   onPatch?: (patch: OwnerMutatePatch) => void
@@ -447,6 +459,115 @@ export function createOwnerMutate(
             ? `已切换模型预设为「${nextProfile.label}」(需重启服务生效)`
             : `已切换模型路由为 ${targetModel} / 思考「${EFFORT_LABEL[targetEffort] ?? targetEffort}」(下一轮生效)`
           return commit(req, 'model', payload, payload, receipt)
+        }
+        case 'bg.cancel': {
+          if (deps.backgroundActors === undefined) throw mutateError('unavailable', '后台 Actor 池未配置')
+          const jobId = requireStr(args, 'jobId')
+          const ok = deps.backgroundActors.cancel(jobId)
+          if (!ok) throw mutateError('bad-request', `无法取消后台作业：${jobId}（不存在或已终态）`)
+          const job = deps.backgroundActors.get(jobId)
+          return commit(req, 'background', { job }, { job }, `后台作业 ${jobId} 已取消`)
+        }
+        case 'bg.resume': {
+          if (deps.backgroundActors === undefined) throw mutateError('unavailable', '后台 Actor 池未配置')
+          const jobId = requireStr(args, 'jobId')
+          const prompt = optionalStr(args, 'prompt')
+          const approveActionCard = args.approveActionCard === undefined ? undefined : requireBool(args, 'approveActionCard')
+          const unblockTask = args.unblockTask === undefined ? undefined : requireBool(args, 'unblockTask')
+          let grantTtlMs: number | null | undefined
+          if (args.grantTtlMs !== undefined) {
+            if (args.grantTtlMs === null) {
+              grantTtlMs = null
+            } else if (typeof args.grantTtlMs === 'number' && Number.isFinite(args.grantTtlMs) && args.grantTtlMs > 0) {
+              grantTtlMs = args.grantTtlMs
+            } else {
+              throw mutateError('bad-request', 'args.grantTtlMs 必须是正数或 null')
+            }
+          }
+          const job = deps.backgroundActors.resume(jobId, {
+            ...(prompt === undefined ? {} : { prompt }),
+            ...(approveActionCard === undefined ? {} : { approveActionCard }),
+            ...(unblockTask === undefined ? {} : { unblockTask }),
+            ...(grantTtlMs === undefined ? {} : { grantTtlMs }),
+          })
+          return commit(req, 'background', { job }, { job }, `后台作业 ${jobId} 已恢复排队执行（task=${job.taskId}）`)
+        }
+        case 'run.steer': {
+          if (deps.explorationRunner === undefined) throw mutateError('unavailable', '探索编排器未配置')
+          const runId = requireStr(args, 'runId')
+          const branchId = requireStr(args, 'branchId')
+          const instruction = requireStr(args, 'instruction')
+          const steer = deps.explorationRunner.steerBranch(runId, branchId, instruction, { actor: 'owner' })
+          const status = deps.explorationRunner.getRunStatus(runId)
+          return commit(
+            req,
+            'runs',
+            { steer, run: status?.run },
+            { steer, run: status?.run },
+            `已向探索分支 ${runId}/${branchId} 发送中段引导（${steer.mode}）`,
+          )
+        }
+        case 'run.prune': {
+          if (deps.explorationRunner === undefined) throw mutateError('unavailable', '探索编排器未配置')
+          const runId = requireStr(args, 'runId')
+          const branchId = requireStr(args, 'branchId')
+          const reason = optionalStr(args, 'reason')
+          const branch = deps.explorationRunner.pruneBranch(runId, branchId, reason)
+          const status = deps.explorationRunner.getRunStatus(runId)
+          return commit(
+            req,
+            'runs',
+            { branch, run: status?.run },
+            { branch, run: status?.run },
+            `已剪枝探索分支 ${runId}/${branchId}`,
+          )
+        }
+        case 'run.promote': {
+          if (deps.explorationStore === undefined || deps.workspace === undefined || deps.workspace.trim() === '') {
+            throw mutateError('unavailable', '探索存储或工作区未配置')
+          }
+          const ledger = requireLedger()
+          if (deps.authority === undefined) throw mutateError('unavailable', '授权器未配置')
+          const authority = deps.authority
+          const runId = requireStr(args, 'runId')
+          const branchId = requireStr(args, 'branchId')
+          const sourcePath = requireStr(args, 'sourcePath')
+          const destRelPath = optionalStr(args, 'destRelPath')
+          const requireFormula = args.requireFormula === true
+          const requireRepro = args.requireRepro === true
+          const overwrite = args.overwrite === true
+          const finalizeRun = args.finalizeRun === undefined ? true : requireBool(args, 'finalizeRun')
+          const repro = (args.repro !== undefined && typeof args.repro === 'object' && !Array.isArray(args.repro))
+            ? (args.repro as Record<string, unknown>)
+            : undefined
+          const result = promoteBranchArtifact(
+            {
+              store: deps.explorationStore,
+              ledger,
+              authority,
+              workspace: deps.workspace,
+              ...(deps.metaAssetInjection === undefined ? {} : { metaAssetInjection: deps.metaAssetInjection }),
+            },
+            {
+              runId,
+              branchId,
+              sourcePath,
+              ...(destRelPath === undefined ? {} : { destRelPath }),
+              actor: OWNER,
+              requireFormula,
+              requireRepro,
+              ...(repro === undefined ? {} : { repro: repro as never }),
+              overwrite,
+              finalizeRun,
+            },
+          )
+          return commit(
+            req,
+            'runs',
+            { promotion: result },
+            { promotion: result },
+            `已将探索分支 ${runId}/${branchId} 产物晋升至 ${result.destPath}`,
+          )
         }
         default:
           return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)

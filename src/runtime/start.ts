@@ -50,6 +50,16 @@ import { attachLoopHintInjection } from './loop-hint-inject.ts'
 import { createSubtaskTool } from './subtask.ts'
 import { createBackgroundActorPool, type BackgroundActorPool } from './background-actors.ts'
 import {
+  attachExploreBoardInjection,
+  createExplorationBlackboard,
+  createExplorationRunner,
+  createExplorationTools,
+  ExplorationStore,
+  type ExplorationBlackboard,
+  type ExplorationRunner,
+} from '../exploration/index.ts'
+import { priceOf } from '../cost/index.ts'
+import {
   attachForegroundGpuLock, createLocalGpuMutex, shouldEnableLocalGpuMutex,
   type LocalGpuMutex,
 } from './gpu-mutex.ts'
@@ -99,7 +109,7 @@ import { openCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
 import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, distillSessionOnEnd, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
 import type { SessionDistillRow, TextGenerator } from '../memory/index.ts'
-import { loadActivePolicyBundle, MetaAssetGraph, SkillStore, type PolicyBundle } from '../skills/index.ts'
+import { loadActivePolicyBundle, MetaAssetGraph, resolveExplorationPolicy, SkillStore, type PolicyBundle } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
 import { KbStore } from '../kb/index.ts'
@@ -287,6 +297,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   closureSentinel: ClosureSentinel
   /** 后台 Actor 池与非阻塞挂起调度器（ADR-04 / P1-f）。 */
   backgroundActors: BackgroundActorPool
+  /** Stage E1：独立探索存储、共享黑板与多分支编排器。 */
+  explorationStore?: ExplorationStore
+  explorationBlackboard?: ExplorationBlackboard
+  explorationRunner?: ExplorationRunner
   /** 所有者直操控制面板的 Tier 2 同步回执队列（ADR-14 / P2-a）。 */
   ownerUiReceipts: OwnerUiReceiptQueue
   /**
@@ -472,6 +486,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     return await wireBootedRuntime({
       o,
       backend,
+      aclContainerSids,
       setThinkingPolicy: (p) => { activeThinkingPolicy = p },
       appContainerProfile,
       persona,
@@ -489,6 +504,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
 async function wireBootedRuntime(params: {
   o: StartRuntimeOptions
   backend: 'local' | 'appcontainer'
+  aclContainerSids: readonly string[]
   setThinkingPolicy?: (p: LocalThinkingPolicy) => void
   appContainerProfile: string
   persona: PersonaStore | undefined
@@ -498,7 +514,7 @@ async function wireBootedRuntime(params: {
   disposeSseCompat: () => void
 }) {
   const {
-    o, backend, appContainerProfile, persona, backendLine, bootPatches, modelProbe, disposeSseCompat,
+    o, backend, aclContainerSids, appContainerProfile, persona, backendLine, bootPatches, modelProbe, disposeSseCompat,
   } = params
   const appReady = createAppReady()
   const ctx = await bootWithDiagnostics(() => boot('prts', o.configPath, bootPatches as never, async (hostCtx: Context) => {
@@ -724,6 +740,7 @@ async function wireBootedRuntime(params: {
   }
   const loadedPolicy = loadActivePolicyBundle(metaAssets)
   const policyBundle = loadedPolicy.bundle
+  const explorationPolicy = resolveExplorationPolicy(policyBundle)
   params.setThinkingPolicy?.(policyBundle.localThinkingBudget)
   const devices: DeviceTwinRegistry = createDeviceTwinRegistry({ auditLog: authority.auditLog })
   if (netAllowHosts.length > 0) {
@@ -749,6 +766,40 @@ async function wireBootedRuntime(params: {
   const gpuMutex = createLocalGpuMutex({
     enabled: shouldEnableLocalGpuMutex(o.dataRoot),
   })
+  let explorationStore: ExplorationStore | undefined
+  try {
+    explorationStore = ExplorationStore.open(join(o.dataRoot, 'exploration.sqlite'))
+  } catch (error) {
+    console.error(`[prts] exploration store unavailable: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const activeProfile = readProfileIfPresent(o.dataRoot)
+  const costPrice = resolveActiveModelPrice(Boolean(activeProfile && activeProfile.placeholderKey !== ''))
+  const isLocalModel = isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL)
+  let episodeRecorder: ReturnType<typeof attachEpisodeRecorder> | undefined
+  const explorationBlackboard = explorationStore === undefined
+    ? undefined
+    : createExplorationBlackboard({ store: explorationStore, authority })
+  const explorationRunner = explorationStore === undefined || explorationBlackboard === undefined
+    ? undefined
+    : createExplorationRunner({
+        ctx: ctx as unknown as { get(name: string): unknown },
+        store: explorationStore,
+        blackboard: explorationBlackboard,
+        authority,
+        ledger,
+        workspace: o.workspace,
+        dataRoot: o.dataRoot,
+        provider: 'deepseek-official',
+        model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+        arbiter,
+        gpuMutex,
+        allowedTools: policyBundle.subtaskAllowedTools,
+        isLocalBackend: isLocalModel,
+        policy: explorationPolicy,
+        sandboxBackend: backend,
+        ...(aclContainerSids[0] === undefined ? {} : { appContainerSid: aclContainerSids[0] }),
+        lastEpisodeIdForSession: (sid) => episodeRecorder?.lastEpisodeId(sid),
+      })
   const backgroundActors = createBackgroundActorPool({
     ctx: ctx as unknown as { get(name: string): unknown },
     authority,
@@ -759,17 +810,23 @@ async function wireBootedRuntime(params: {
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
     arbiter,
     gpuMutex,
+    ...(explorationStore === undefined ? {} : { store: explorationStore }),
+    allowedTools: policyBundle.subtaskAllowedTools,
   })
   const foregroundGpuLock = attachForegroundGpuLock(
     ctx as unknown as { on(name: string, fn: (...args: any[]) => any, options?: { global?: boolean; prepend?: boolean }): () => void },
     gpuMutex,
-    { isBackgroundSession: (sid) => backgroundActors.isBackgroundSession(sid) },
+    {
+      isBackgroundSession: (sid) =>
+        backgroundActors.isBackgroundSession(sid) || (explorationRunner?.isExplorationSession(sid) ?? false),
+    },
   )
 
   const egressFirewall = createEgressFirewall({ dataRoot: o.dataRoot })
   // K2a 守卫 + read-only 档位拦截 + E3 审批桥 + 后台 Actor 非阻塞挂起 + P2-d 污点/Egress（实现见 src/runtime/authority-wiring.ts）。
   const authorityWiring = attachAuthorityGuard(ctx, tools, authority, {
-    onBackgroundUnauthorized: (req) => backgroundActors.handleUnauthorized(req),
+    onBackgroundUnauthorized: (req) =>
+      (explorationRunner?.handleUnauthorized(req) ?? false) || backgroundActors.handleUnauthorized(req),
     egressFirewall,
     defaultCwd: o.workspace,
   })
@@ -780,8 +837,6 @@ async function wireBootedRuntime(params: {
   const events = (ctx as unknown as {
     events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
   }).events
-  const activeProfile = readProfileIfPresent(o.dataRoot)
-  const costPrice = resolveActiveModelPrice(Boolean(activeProfile && activeProfile.placeholderKey !== ''))
   const lastCacheReadBySession = new Map<string, number>()
   // K1 自动记账 + 工具循环检测 + 沙箱拒绝审计补写 + D5 回合边界计费（实现见 src/runtime/ledger-wiring.ts）。
   const ledgerHooks = attachLedgerHooks({
@@ -795,6 +850,31 @@ async function wireBootedRuntime(params: {
     loopHintErrorThreshold: policyBundle.loopHintErrorThreshold,
     onUsage: (u) => {
       if (u.cacheReadTokens !== undefined) lastCacheReadBySession.set(u.sessionId, u.cacheReadTokens)
+      if (explorationRunner !== undefined && explorationRunner.isExplorationSession(u.sessionId)) {
+        const usd = priceOf(u, costPrice)
+        if (usd > 0) explorationRunner.recordBranchUsage(u.sessionId, usd)
+      }
+    },
+    resolveParentTaskId: (sid) => {
+      const expTask = explorationRunner?.taskIdForSession(sid)
+      if (expTask !== undefined) return expTask
+      const bgTask = backgroundActors.taskIdForSession(sid)
+      if (bgTask !== undefined) return bgTask
+      if (!sid.startsWith('subtask-')) return undefined
+      const row = authority.auditLog.listSessions().find((s) => s.sessionId === sid)
+      return row?.parentSession ? ledger.taskForSession(row.parentSession)?.id : undefined
+    },
+    onBudgetExceeded: (taskId, snap) => {
+      const reason = `task budget exceeded (${snap.blockedReason?.message ?? 'budget-exceeded'})`
+      const expCancelled = explorationRunner?.abortTaskRuns(taskId, reason) ?? 0
+      const n = backgroundActors.cancelByTask(taskId, reason)
+      if (n + expCancelled > 0) {
+        console.error(`[prts] budget exceeded for ${taskId}: cancelled ${n} background job(s), ${expCancelled} branch(es)`)
+      }
+    },
+    onLoopSuspected: (ev) => {
+      if (explorationRunner?.handleLoopSuspected(ev) === true) return
+      backgroundActors.handleLoopSuspected(ev)
     },
   })
 
@@ -1211,7 +1291,71 @@ async function wireBootedRuntime(params: {
       ctx as unknown as {
         on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
       },
-      { graph: metaAssets, taskForSession: (sid) => ledger.taskForSession(sid) },
+      {
+        graph: metaAssets,
+        taskForSession: (sid) => {
+          const direct = ledger.taskForSession(sid)
+          if (direct !== undefined) return direct
+          const tid = explorationRunner?.taskIdForSession(sid)
+          if (tid === undefined) return undefined
+          try { return ledger.get(tid) } catch { return undefined }
+        },
+        ...(explorationRunner === undefined
+          ? {}
+          : {
+              resolveBranchContext: (sid) => {
+                const b = explorationRunner.branchForSession(sid)
+                const tid = explorationRunner.taskIdForSession(sid)
+                return b === undefined || tid === undefined ? undefined : { taskId: tid, branchId: b.branchId }
+              },
+            }),
+      },
+    )
+  // Stage E1：多分支探索模型侧工具（7 个）与探索共享黑板瞬态注入（explore-board-*）。
+  const explorationTools = (
+    explorationStore === undefined
+    || explorationBlackboard === undefined
+    || explorationRunner === undefined
+  )
+    ? undefined
+    : createExplorationTools(tools, {
+        runner: explorationRunner,
+        blackboard: explorationBlackboard,
+        store: explorationStore,
+        ledger,
+        authority,
+        workspace: o.workspace,
+        ctx: ctx as unknown as { get(name: string): unknown },
+        dataRoot: o.dataRoot,
+        provider: 'deepseek-official',
+        model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+        ...(metaAssetInjection === undefined ? {} : { metaAssetInjection }),
+      })
+  const exploreBoardInjection = (
+    explorationBlackboard === undefined
+    || explorationRunner === undefined
+  )
+    ? undefined
+    : attachExploreBoardInjection(
+      ctx as unknown as {
+        on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
+      },
+      {
+        blackboard: explorationBlackboard,
+        maxTokens: explorationPolicy.boardInjectMaxTokens,
+        resolveRunForSession: (sid) => {
+          const runId = explorationRunner.runIdForSession(sid)
+          if (runId !== undefined) {
+            const branch = explorationRunner.branchForSession(sid)
+            return { runId, ...(branch === undefined ? {} : { branchId: branch.branchId }) }
+          }
+          const bound = ledger.taskForSession(sid)
+          if (bound === undefined) return undefined
+          const runs = explorationRunner.listRuns({ taskId: bound.id })
+          const active = [...runs].reverse().find((r) => r.phase === 'scout' || r.phase === 'deep' || r.phase === 'converge')
+          return active === undefined ? undefined : { runId: active.runId }
+        },
+      },
     )
   // RSI Stage 1：黑匣子。默认 privacyTier='private'（真实博士对话不得流出到诊断）。
   let episodes: EpisodeStore | undefined
@@ -1220,7 +1364,7 @@ async function wireBootedRuntime(params: {
   } catch (error) {
     console.error(`[prts] episodes store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const episodeRecorder = episodes === undefined || process.env.PRTS_EPISODES === 'off'
+  episodeRecorder = episodes === undefined || process.env.PRTS_EPISODES === 'off'
     ? undefined
     : attachEpisodeRecorder({
       ctx: ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
@@ -1228,7 +1372,13 @@ async function wireBootedRuntime(params: {
       store: episodes,
       modelProfileId: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
       privacyTier: resolveEpisodePrivacyTier(process.env.PRTS_EPISODE_PRIVACY_TIER),
-      taskForSession: (sid) => ledger.taskForSession(sid),
+      taskForSession: (sid) => {
+        const direct = ledger.taskForSession(sid)
+        if (direct !== undefined) return direct
+        const tid = explorationRunner?.taskIdForSession(sid)
+        if (tid === undefined) return undefined
+        try { return ledger.get(tid) } catch { return undefined }
+      },
       priceUsd: (u) => episodePriceOf(u, costPrice),
       getInjectedAssetIds: (sid) => metaAssetInjection?.injectedAssetIdsForSession(sid) ?? [],
     })
@@ -1290,6 +1440,7 @@ async function wireBootedRuntime(params: {
     ...artifactTools.names,
     ...docInspectTool.names,
     ...subtaskTool.names,
+    ...(explorationTools?.names ?? []),
   ].length
 
   // M→E「顾虑」（DESIGN-07）：提到收尾连败 ≥2 的项目 → 前瞻性沉重。
@@ -1582,6 +1733,8 @@ async function wireBootedRuntime(params: {
         episodes,
         ...(events === undefined ? {} : { events }),
         gpuMutex,
+        hasActiveBackgroundWork: () =>
+          backgroundActors.hasActiveWork() || (explorationRunner?.hasActiveRun() ?? false),
         arbiter,
         ...(cost === undefined ? {} : { cost }),
       })
@@ -1950,6 +2103,7 @@ async function wireBootedRuntime(params: {
       ...artifactTools.names,
       ...docInspectTool.names,
       ...subtaskTool.names,
+      ...(explorationTools?.names ?? []),
     ],
     /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
@@ -1976,6 +2130,9 @@ async function wireBootedRuntime(params: {
     voiceBridge,
     closureSentinel,
     backgroundActors,
+    explorationStore,
+    explorationBlackboard,
+    explorationRunner,
     ownerUiReceipts,
     /** 模型后端探活：启动时已探过一次，chat 的停滞提示复用它。 */
     probeModelBackend: modelProbe,
@@ -2004,8 +2161,12 @@ async function wireBootedRuntime(params: {
       taskWorkbench?.dispose()
       loopHint?.dispose()
       reminders?.close()
+      exploreBoardInjection?.dispose()
+      explorationTools?.dispose()
       // 先收口后台 Actor 池与巩固调度，避免其仍在写 ledger / memory / cost 时关闭连接。
       await backgroundActors.dispose()
+      await explorationRunner?.dispose()
+      explorationStore?.close()
       await memoryScheduler?.dispose()
       await evolutionScheduler?.dispose()
       detachHybridToolListener?.()
