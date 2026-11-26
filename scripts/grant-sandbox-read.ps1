@@ -23,11 +23,11 @@
   Directories to grant. Default: node and git install locations.
 
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\grant-sandbox-read.ps1
+  pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\grant-sandbox-read.ps1
 
 .EXAMPLE
-  # from an elevated PowerShell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\grant-sandbox-read.ps1
+  # from an elevated PowerShell 7
+  pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\grant-sandbox-read.ps1
 #>
 param(
   [string]$ProfileName = 'PRTS.Sandbox',

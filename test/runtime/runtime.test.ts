@@ -11,6 +11,7 @@ import type { ScriptedStep } from '../support/scripted-llm.ts'
 import { runTurn } from '../support/drive.ts'
 import { makeTmp } from '../support/tmp.ts'
 import type { Context } from '@deepseek-ai/cordis'
+import { resolvePwshExecutable } from '../../src/sandbox/pwsh-bin.ts'
 
 const WIN = process.platform === 'win32'
 const prtsYml = fileURLToPath(new URL('../../config/prts.yml', import.meta.url))
@@ -93,7 +94,7 @@ test('R2+网络对照：pwsh 沙箱写区内 OK/区外拒 + LanguageMode + TLS �
     const net = transcript.match(/HTTP-STATUS=\w+/)
     console.log('sandboxed Invoke-WebRequest:', net?.[0] ?? 'no result found')
     // 网络对照：沙箱内 pwsh 经 DSH runner（这里直接复用工具的 sandbox 不可达——用 AclSandbox 直起对照）
-    const psh = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    const psh = resolvePwshExecutable()
     const netCmd = `[Net.ServicePointManager]::SecurityProtocol='Tls12'; try{ $r=Invoke-WebRequest 'https://api.deepseek.com' -UseBasicParsing -TimeoutSec 5; 'NET-OK '+$r.StatusCode }catch{ 'NET-FAIL '+$_.Exception.Message }`
     const r = spawnSync(psh, ['-NoProfile', '-Command', netCmd], { encoding: 'utf8', timeout: 20000 })
     console.log('NET control (no sandbox):', (r.stdout + r.stderr).trim().slice(0, 300))
@@ -206,7 +207,7 @@ test('R5: killAllJobs 杀后台作业+子进程；cancelAllTurns 中断挂起轮
     const detach = jobs.attachController('prts-test')
     // a) 自起后台作业：长睡 powershell
     const { spawn } = await import('node:child_process')
-    const cp = spawn('C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep 600'])
+    const cp = spawn(resolvePwshExecutable(), ['-NoProfile', '-Command', 'Start-Sleep 600'])
     sleepPid = cp.pid ?? -1
     const jid = jobs.start({ kind: 'test-sleep', label: 'sleeper', run() {
       return {

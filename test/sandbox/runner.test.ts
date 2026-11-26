@@ -12,6 +12,7 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { resolvePwshExecutable } from '../../src/sandbox/pwsh-bin.ts'
 
 const RUNNER = fileURLToPath(new URL('../../src/sandbox/runner.ts', import.meta.url))
 const CMD = 'C:\\Windows\\System32\\cmd.exe'
@@ -93,7 +94,7 @@ test('runner: cwd 设到工作区——pwsh 能执行（继承错目录会报「
   // 这是一个真实踩到的缺陷：runner 起初没给 spawn 传 cwd，子进程继承 runner 的
   // 当前目录（仓库根），AppContainer 对它没有 traverse。cmd 不敏感所以看不出，
   // pwsh 直接报「当前目录无效」而根本不执行命令。用相对路径写文件来钉住它。
-  const PWSH = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+  const PWSH = resolvePwshExecutable()
   // 必须用**浅层**目录：workspace 放在 %TEMP% 下时，PowerShell 解析相对路径要
   // realpath 整条祖先链，而 AppData / Temp 对 AppContainer 没有 traverse 权限，
   // 于是报「对路径 … 的访问被拒绝」。cmd 不做 realpath 所以看不出来。

@@ -24,6 +24,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { AclWriteGrant, workspaceWriteSid } from '@deepseek-ai/dsh-sandbox-windows-acl'
+import { resolvePwshExecutable } from './pwsh-bin.ts'
 
 export type AclOutcome = 'applied' | 'already' | 'absent' | 'skipped'
 export type AclExec = (argv: string[], env?: Record<string, string>) => Promise<{ code: number; out: string }>
@@ -93,7 +94,7 @@ const READ_PS =
 
 /** Get-Acl 结构化读回；任何失败（退出码/JSON）都 throw——读回是安全证据，不能降级。 */
 export async function readAcl(target: string, o?: AclOpts): Promise<AclSnapshot> {
-  const r = await exec(o)(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', READ_PS], { PRTS_ACL_PATH: target })
+  const r = await exec(o)([resolvePwshExecutable(), '-NoProfile', '-NonInteractive', '-Command', READ_PS], { PRTS_ACL_PATH: target })
   if (r.code !== 0) throw new Error(`workspace-acl：Get-Acl 读回失败 ${target} rc=${r.code} ${r.out.slice(0, 300)}`)
   let j: { protected?: boolean; rules?: unknown }
   try { j = JSON.parse(r.out.trim()) } catch { throw new Error(`workspace-acl：读回 JSON 解析失败 ${target}：${r.out.slice(0, 200)}`) }
@@ -112,7 +113,7 @@ const TAKE_OWNERSHIP = 0x80000
 const OICI = 0x3
 
 const ps = async (script: string, env: Record<string, string>, o?: AclOpts): Promise<void> => {
-  const r = await exec(o)(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], env)
+  const r = await exec(o)([resolvePwshExecutable(), '-NoProfile', '-NonInteractive', '-Command', script], env)
   if (r.code !== 0) throw new Error(`workspace-acl：PowerShell 失败 rc=${r.code}：${r.out.slice(0, 300)}`)
 }
 const icaclsDo = async (args: string[], o?: AclOpts): Promise<void> => {

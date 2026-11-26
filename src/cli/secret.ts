@@ -15,6 +15,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { resolvePwshExecutable } from '../sandbox/pwsh-bin.ts'
+import { aclChildEnv } from '../sandbox/workspace-acl.ts'
 
 export interface SecretDeps {
   /** 从凭据管理器读；undefined 表示没有或该平台不可用。可抛错，会被降级处理。 */
@@ -92,10 +94,11 @@ function readCredentialViaPowerShell(target: string): string | undefined {
     `[PrtsCredReader]::Get('${target}')`,
   ].join('\n')
 
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+  const r = spawnSync(resolvePwshExecutable(), ['-NoProfile', '-NonInteractive', '-Command', script], {
     encoding: 'utf8',
     timeout: 20000,
     windowsHide: true,
+    env: aclChildEnv(),
   })
   if (r.status !== 0) return undefined
   return nonEmpty(r.stdout ?? undefined)
