@@ -27,6 +27,8 @@ export interface LedgerHooksDeps {
   authority: Pick<Authority, 'auditLog'>
   cost?: CostStore
   costPrice: PriceTable
+  /** 连续报错软提示阈值（L2 PolicyBundle 可调，L0 硬边界 2..6；默认 3）。 */
+  loopHintErrorThreshold?: number
   /** 用量旁路观测（P1-b：同步 cacheReadTokens 给 Context Manifest），抛错自吞。 */
   onUsage?: (info: {
     sessionId: string
@@ -91,7 +93,11 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
     return next()
   })
 
-  const toolLoopGuard = new ToolLoopGuard()
+  const toolLoopGuard = new ToolLoopGuard(
+    deps.loopHintErrorThreshold === undefined
+      ? {}
+      : { consecutiveErrorThreshold: deps.loopHintErrorThreshold },
+  )
   const detachToolLoopAudit = attachToolLoopAudit(toolLoopGuard, authority.auditLog)
   const offToolResult = events?.on('tools/result', ((execution: unknown, result: unknown) => {
     try {

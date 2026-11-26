@@ -31,8 +31,8 @@ export function createArtifactTools(tools: ToolRegistry, deps: ArtifactToolDeps)
   const off = tools.register({
     name: 'prts_artifact_check',
     description:
-      '对工作区内的交付物（.xlsx / .docx / .md / .json / .csv）执行确定性结构与语法检查：'
-      + '检查 Excel 公式错误码/空表头/缺失公式、Word 标题跳级/空表头/断链媒体、JSON BOM/语法、CSV 列数一致等。'
+      '对工作区内的交付物（.xlsx / .docx / .md / .json / .csv / .png / .pdf）执行确定性结构与语法检查：'
+      + '检查 Excel 公式错误码/空表头/缺失公式、Word 标题跳级/空表头/断链媒体、PNG 签名/尺寸/非空白像素、PDF 签名/页数/EOF、JSON BOM/语法、CSV 列数一致等。'
       + '建议在 prts_task_add_evidence 或 prts_task_claim_done 之前调用自检。',
     parameters: {
       type: 'object',

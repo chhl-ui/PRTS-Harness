@@ -159,6 +159,12 @@ const EFFORT_THINKING_BUDGET: Record<string, number> = {
 
 export type LocalStepPhase = 'default' | 'follow-up' | 'evidence-ready' | 'closing'
 
+export interface LocalThinkingPolicy {
+  explore: number
+  verify: number
+  closing: number
+}
+
 function extractTextFromBlocks(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -264,6 +270,7 @@ export function classifyLocalStepPhase(messages: unknown): LocalStepPhase {
 export function normalizeAnthropicRequestBody(
   rawBody: string,
   env: NodeJS.ProcessEnv = process.env,
+  thinkingPolicy?: LocalThinkingPolicy,
 ): string {
   const overrideRaw = env.PRTS_LOCAL_THINKING_BUDGET?.trim().toLowerCase()
   if (overrideRaw === 'off' || overrideRaw === 'unlimited') return rawBody
@@ -299,13 +306,18 @@ export function normalizeAnthropicRequestBody(
     const effort = (outCfg !== null && typeof outCfg === 'object' && !Array.isArray(outCfg))
       ? String((outCfg as { effort?: unknown }).effort ?? 'high').toLowerCase()
       : 'high'
-    budget = EFFORT_THINKING_BUDGET[effort] ?? 1024
+    const base = effort === 'high' && thinkingPolicy !== undefined
+      ? thinkingPolicy.explore
+      : (EFFORT_THINKING_BUDGET[effort] ?? 1024)
+    budget = base
   }
   if (!hasExplicitOverride) {
     const phase = classifyLocalStepPhase(body.messages)
-    if (phase === 'closing') budget = Math.min(budget, 192)
-    else if (phase === 'evidence-ready') budget = Math.min(budget, 384)
-    else if (phase === 'follow-up') budget = Math.min(budget, 640)
+    const verifyCap = thinkingPolicy?.verify ?? 640
+    const closingCap = thinkingPolicy?.closing ?? 192
+    if (phase === 'closing') budget = Math.min(budget, closingCap)
+    else if (phase === 'evidence-ready') budget = Math.min(budget, Math.min(verifyCap, 384))
+    else if (phase === 'follow-up') budget = Math.min(budget, verifyCap)
   }
 
   const rawMax = body.max_tokens
@@ -332,7 +344,7 @@ function requestUrl(input: Parameters<typeof fetch>[0]): string | undefined {
  */
 export function installAnthropicSseCompat(
   baseUrl: string | undefined,
-  opts: { fetchTarget?: FetchTarget } = {},
+  opts: { fetchTarget?: FetchTarget; getThinkingPolicy?: () => LocalThinkingPolicy | undefined } = {},
 ): () => void {
   if (!isLocalLoopbackBaseUrl(baseUrl)) return () => {}
   const target: FetchTarget = opts.fetchTarget ?? globalThis
@@ -357,7 +369,7 @@ export function installAnthropicSseCompat(
 
       let nextInit = init
       if (matched && init !== undefined && typeof init.body === 'string') {
-        const nextBody = normalizeAnthropicRequestBody(init.body)
+        const nextBody = normalizeAnthropicRequestBody(init.body, process.env, opts.getThinkingPolicy?.())
         if (nextBody !== init.body) {
           const headers = new Headers(init.headers)
           headers.delete('content-length')

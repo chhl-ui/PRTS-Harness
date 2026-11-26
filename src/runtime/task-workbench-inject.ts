@@ -21,6 +21,8 @@ type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
 export interface TaskWorkbenchDeps {
   ledger: Pick<Ledger, 'taskForSession' | 'steps' | 'evidence'>
   workspace: string
+  /** 工作区输入清单展示上限（L2 PolicyBundle 可调，L0 硬边界 1..40；默认 16）。 */
+  maxEntries?: number
 }
 
 export interface TaskWorkbenchInjection {
@@ -35,7 +37,7 @@ function oneLine(text: string, maxChars: number): string {
 
 const IGNORED_INPUT_DIRS = new Set(['.git', '.prts-subtask', 'node_modules', 'out', 'archive'])
 
-function detectWorkspaceInputs(workspace: string): { entries: string[]; total: number } {
+function detectWorkspaceInputs(workspace: string, maxEntries = 16): { entries: string[]; total: number } {
   const all: string[] = []
   try {
     const top = readdirSync(workspace, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -54,7 +56,7 @@ function detectWorkspaceInputs(workspace: string): { entries: string[]; total: n
       }
     }
   } catch { /* 工作区不可读时静默跳过 */ }
-  return { entries: all.slice(0, 16), total: all.length }
+  return { entries: all.slice(0, maxEntries), total: all.length }
 }
 
 function detectWorkspaceOutputs(workspace: string): string[] {
@@ -89,7 +91,7 @@ export function attachTaskWorkbenchInjection(
 
       const steps = deps.ledger.steps(task.id)
       const evidence = deps.ledger.evidence(task.id)
-      const inputs = detectWorkspaceInputs(deps.workspace)
+      const inputs = detectWorkspaceInputs(deps.workspace, deps.maxEntries)
       const outputs = detectWorkspaceOutputs(deps.workspace)
       const evSummary = evidence.length === 0
         ? '尚未登记'

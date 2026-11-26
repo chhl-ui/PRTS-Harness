@@ -1,3 +1,4 @@
+import { isAbsolute, resolve } from 'node:path'
 import { raise } from './errors.ts'
 import { cap } from './capability.ts'
 import { normalizePath } from './paths.ts'
@@ -66,7 +67,67 @@ function netHost(args: unknown): string {
  * DSH rc.2 工具参数名（已核实，见 PR/AGENTS 报告）：
  * read/read_image/write/edit → file_path；pwsh → command；working_directory → 可选 cd。
  */
-export function classify(tool: string, args: unknown): Capability[] {
+export interface ApplyPatchOp {
+  kind: 'add' | 'update' | 'delete'
+  path: string
+  moveTo?: string
+}
+
+/**
+ * 解析 Codex `apply_patch` 的全部操作目标路径（Stage 2 工具补齐 3）。
+ * 任何畸形/空路径/缺定界符/无操作补丁一律抛 INVALID_INPUT（fail-closed）。
+ */
+export function parseApplyPatchOps(input: string): ApplyPatchOp[] {
+  if (typeof input !== 'string' || input.trim() === '') {
+    raise('INVALID_INPUT', 'apply_patch: input must be a non-empty string')
+  }
+  const lines = input.split(/\r?\n/)
+  const beginIdx = lines.findIndex((l) => l.trim() === '*** Begin Patch')
+  const endIdx = lines.findIndex((l, i) => i > beginIdx && l.trim() === '*** End Patch')
+  if (beginIdx < 0 || endIdx < 0) {
+    raise('INVALID_INPUT', 'apply_patch: missing *** Begin Patch / *** End Patch markers')
+  }
+  const ops: ApplyPatchOp[] = []
+  for (let i = beginIdx + 1; i < endIdx; i += 1) {
+    const line = lines[i]!
+    if (line.startsWith('*** Add File:')) {
+      const p = line.slice('*** Add File:'.length).trim()
+      if (p === '') raise('INVALID_INPUT', 'apply_patch: empty Add File path')
+      ops.push({ kind: 'add', path: p })
+    } else if (line.startsWith('*** Update File:')) {
+      const p = line.slice('*** Update File:'.length).trim()
+      if (p === '') raise('INVALID_INPUT', 'apply_patch: empty Update File path')
+      const op: ApplyPatchOp = { kind: 'update', path: p }
+      const next = lines[i + 1]
+      if (next !== undefined && next.startsWith('*** Move to:')) {
+        const dest = next.slice('*** Move to:'.length).trim()
+        if (dest === '') raise('INVALID_INPUT', 'apply_patch: empty Move to path')
+        op.moveTo = dest
+        i += 1
+      }
+      ops.push(op)
+    } else if (line.startsWith('*** Delete File:')) {
+      const p = line.slice('*** Delete File:'.length).trim()
+      if (p === '') raise('INVALID_INPUT', 'apply_patch: empty Delete File path')
+      ops.push({ kind: 'delete', path: p })
+    } else if (line.startsWith('*** Move to:')) {
+      raise('INVALID_INPUT', 'apply_patch: *** Move to: must immediately follow *** Update File:')
+    }
+  }
+  if (ops.length === 0) {
+    raise('INVALID_INPUT', 'apply_patch: patch contains no file operations')
+  }
+  return ops
+}
+
+function resolvePatchPath(rawPath: string, cwd: string | undefined): string {
+  const target = isAbsolute(rawPath)
+    ? rawPath
+    : (cwd !== undefined ? resolve(cwd, rawPath) : rawPath)
+  return normalizePath(target)
+}
+
+export function classify(tool: string, args: unknown, opts?: { cwd?: string }): Capability[] {
   switch (tool) {
     case 'read':
     case 'read_image':
@@ -74,6 +135,29 @@ export function classify(tool: string, args: unknown): Capability[] {
     case 'write':
     case 'edit':
       return [cap.fsWrite(absFilePath(args, tool))]
+    case 'apply_patch': {
+      if (args === null || typeof args !== 'object') {
+        raise('INVALID_INPUT', 'apply_patch: args must be an object')
+      }
+      const ops = parseApplyPatchOps((args as { input?: unknown }).input as string)
+      const caps: Capability[] = []
+      const seen = new Set<string>()
+      const addCap = (c: Capability): void => {
+        if (!seen.has(c)) { seen.add(c); caps.push(c) }
+      }
+      for (const op of ops) {
+        const abs = resolvePatchPath(op.path, opts?.cwd)
+        if (op.kind === 'delete') {
+          addCap(cap.fsDelete(abs))
+        } else if (op.kind === 'update' && op.moveTo !== undefined) {
+          addCap(cap.fsDelete(abs))
+          addCap(cap.fsWrite(resolvePatchPath(op.moveTo, opts?.cwd)))
+        } else {
+          addCap(cap.fsWrite(abs))
+        }
+      }
+      return caps
+    }
     case 'pwsh':
       if (args === null || typeof args !== 'object'
         || typeof (args as { command?: unknown }).command !== 'string'

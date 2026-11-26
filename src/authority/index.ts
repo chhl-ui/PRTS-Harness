@@ -14,7 +14,7 @@ export { AuthorityError } from './errors.ts'
 export { cap, parseCapability, capabilityKey } from './capability.ts'
 export { normalizePath, realpathBestEffort, isWithin, resolveWorkspacePath } from './paths.ts'
 export type { WorkspacePathBounds } from './paths.ts'
-export { classify } from './classify.ts'
+export { classify, parseApplyPatchOps, type ApplyPatchOp } from './classify.ts'
 export {
   HIGH_PRIVILEGE_TOOL_PREFIXES,
   minTrust,

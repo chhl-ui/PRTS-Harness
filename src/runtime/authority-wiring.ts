@@ -137,9 +137,10 @@ function guardedCapabilitiesFor(
   sessionId: string,
   toolName: string,
   args: unknown,
+  sessionCwd?: string,
 ): string[] {
   const tainted = sessionId !== '' && authority.isSessionTainted(sessionId)
-  return classify(toolName, args).filter((c) => {
+  return classify(toolName, args, sessionCwd === undefined ? undefined : { cwd: sessionCwd }).filter((c) => {
     if (isGuardedCapability(c)) return true
     return tainted && c.startsWith('tool:') && isHighPrivilegeMutationTool(c.slice('tool:'.length))
   })
@@ -186,12 +187,13 @@ export function attachAuthorityGuard(
         if (discoveryDenial !== undefined) return discoveryDenial
       }
       // K2a + K2b(net) + P2-d(taint 高权工具 + Egress 防火墙)
+      const sessionCwd = resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd)
       const effectiveArgs = resolveRelativeFsArgs(
         exec.name,
         exec.arguments,
-        resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd),
+        sessionCwd,
       )
-      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs)
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs, sessionCwd)
       if (capabilities.length === 0) return undefined
       if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
         const eg = options.egressFirewall.inspect({
@@ -250,12 +252,13 @@ export function attachAuthorityGuard(
         readonly agent?: { session?: { id?: string } }
       }
       const sessionId = exec.agent?.session?.id ?? ''
+      const sessionCwd = resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd)
       const effectiveArgs = resolveRelativeFsArgs(
         exec.name,
         exec.arguments,
-        resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd),
+        sessionCwd,
       )
-      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs)
+      const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs, sessionCwd)
       if (capabilities.length === 0) return next()
       // Egress 命中凭据的调用守卫必阻断，不弹无意义审批
       if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {

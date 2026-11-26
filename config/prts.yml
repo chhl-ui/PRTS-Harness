@@ -47,6 +47,7 @@
     readImage: true
     write: true
     edit: true
+    applyPatch: true
 
 - id: working-directory
   name: '@deepseek-ai/dsh-working-directory'

@@ -4,12 +4,20 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, extname, resolve } from 'node:path'
 import { verifyDocxArtifact, type DocxVerifyStats } from './docx.ts'
+import { verifyPdfArtifact, type PdfVerifyStats } from './pdf.ts'
+import { verifyPngArtifact, type PngVerifyStats } from './png.ts'
 import { verifyXlsxArtifact, type ArtifactProblem, type XlsxVerifyStats } from './xlsx.ts'
 
 export type { ArtifactProblem, XlsxVerifyResult, XlsxVerifyStats } from './xlsx.ts'
 export type { DocxVerifyResult, DocxVerifyStats } from './docx.ts'
+export type { PngVerifyResult, PngVerifyStats } from './png.ts'
+export type { PdfVerifyResult, PdfVerifyStats } from './pdf.ts'
+export type { DocInspectResult } from './inspect.ts'
 export { verifyXlsxArtifact } from './xlsx.ts'
 export { verifyDocxArtifact } from './docx.ts'
+export { verifyPngArtifact } from './png.ts'
+export { verifyPdfArtifact } from './pdf.ts'
+export { inspectDocumentStructure } from './inspect.ts'
 
 export interface MarkdownVerifyStats {
   lineCount: number
@@ -31,12 +39,12 @@ export interface CsvVerifyStats {
 }
 
 export type ArtifactVerifyStats = Partial<
-  XlsxVerifyStats & DocxVerifyStats & MarkdownVerifyStats & JsonVerifyStats & CsvVerifyStats
+  XlsxVerifyStats & DocxVerifyStats & MarkdownVerifyStats & JsonVerifyStats & CsvVerifyStats & PngVerifyStats & PdfVerifyStats
 >
 
 export interface ArtifactVerifyResult {
   ok: boolean
-  kind: 'xlsx' | 'docx' | 'markdown' | 'json' | 'csv'
+  kind: 'xlsx' | 'docx' | 'markdown' | 'json' | 'csv' | 'png' | 'pdf'
   filePath: string
   stats: ArtifactVerifyStats
   problems: ArtifactProblem[]
@@ -299,11 +307,17 @@ export function verifyArtifact(
   if (ext === '.csv') {
     return verifyCsvArtifact(resolved)
   }
+  if (ext === '.png') {
+    return verifyPngArtifact(resolved)
+  }
+  if (ext === '.pdf') {
+    return verifyPdfArtifact(resolved)
+  }
   return {
     ok: false,
     kind: 'markdown',
     filePath: resolved,
     stats: {},
-    problems: [{ code: 'unsupported-extension', detail: `不支持的结构校验扩展名：${ext || '(无)'}（支持 .xlsx / .docx / .md / .json / .csv）` }],
+    problems: [{ code: 'unsupported-extension', detail: `不支持的结构校验扩展名：${ext || '(无)'}（支持 .xlsx / .docx / .md / .json / .csv / .png / .pdf）` }],
   }
 }

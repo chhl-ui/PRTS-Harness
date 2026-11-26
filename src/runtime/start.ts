@@ -31,6 +31,7 @@ import { createIntentTools } from './intent-tools.ts'
 import { createSkillTools } from './skill-tools.ts'
 import { createKbTools } from './kb-tools.ts'
 import { createArtifactTools } from './artifact-tools.ts'
+import { createDocInspectTool } from './doc-inspect-tool.ts'
 import { attachIntentTrigger } from './intent-trigger.ts'
 import { attachMemoryInjection } from './memory-inject.ts'
 import { attachAssembly } from './assembly.ts'
@@ -91,14 +92,14 @@ import {
 import { checkCostGate, resolveCostCap, type CostCapConfig } from '../cost/gate.ts'
 import { clampContextWindow, probeModelBackend, startupProbeWarning, type ModelBackendStatus } from './model-probe.ts'
 import { readProfileIfPresent } from './model-profile.ts'
-import { installAnthropicSseCompat, isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
+import { installAnthropicSseCompat, isLocalLoopbackBaseUrl, type LocalThinkingPolicy } from './anthropic-sse-compat.ts'
 import { Ledger } from '../ledger/index.ts'
 import type { TaskId } from '../ledger/index.ts'
 import { openCoreDb } from '../core/init.ts'
 import { assertStartupSafe } from '../core/startup-check.ts'
 import { extractSlideOutConstraints, MemoryStore, OllamaEmbedder, OpenAiCompatibleEmbedder, OllamaGenerator, OpenAIGenerator, distillSessionOnEnd, resolveEmbedGpuLayers, resolveFactMinImportance } from '../memory/index.ts'
 import type { SessionDistillRow, TextGenerator } from '../memory/index.ts'
-import { MetaAssetGraph, SkillStore } from '../skills/index.ts'
+import { loadActivePolicyBundle, MetaAssetGraph, SkillStore, type PolicyBundle } from '../skills/index.ts'
 import { PersonaStore } from '../persona/index.ts'
 import { EmotionStore } from '../emotion/index.ts'
 import { KbStore } from '../kb/index.ts'
@@ -265,6 +266,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   priestessNotes?: PriestessNoteStore
   /** P3-b 跨领域方法论与演进资产图谱。 */
   metaAssets?: MetaAssetGraph
+  /** L2 软配置编排载体（经 L0 边界校验裁剪生效）。 */
+  policyBundle: PolicyBundle
   /** RSI Stage 1：黑匣子库（打不开时为 undefined）。 */
   episodes?: EpisodeStore
   /** RSI Stage 1：演进资产瞬态注入与任务终态归因（无资产库时为 undefined）。 */
@@ -455,11 +458,15 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
     console.error(windowClamp.note)
     process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
   }
-  const disposeSseCompat = installAnthropicSseCompat(process.env.DEEPSEEK_BASE_URL)
+  let activeThinkingPolicy: LocalThinkingPolicy | undefined
+  const disposeSseCompat = installAnthropicSseCompat(process.env.DEEPSEEK_BASE_URL, {
+    getThinkingPolicy: () => activeThinkingPolicy,
+  })
   try {
     return await wireBootedRuntime({
       o,
       backend,
+      setThinkingPolicy: (p) => { activeThinkingPolicy = p },
       appContainerProfile,
       persona,
       backendLine,
@@ -476,6 +483,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
 async function wireBootedRuntime(params: {
   o: StartRuntimeOptions
   backend: 'local' | 'appcontainer'
+  setThinkingPolicy?: (p: LocalThinkingPolicy) => void
   appContainerProfile: string
   persona: PersonaStore | undefined
   backendLine: string
@@ -708,6 +716,9 @@ async function wireBootedRuntime(params: {
   } catch (error) {
     console.error(`[prts] meta-assets store unavailable: ${error instanceof Error ? error.message : String(error)}`)
   }
+  const loadedPolicy = loadActivePolicyBundle(metaAssets)
+  const policyBundle = loadedPolicy.bundle
+  params.setThinkingPolicy?.(policyBundle.localThinkingBudget)
   const devices: DeviceTwinRegistry = createDeviceTwinRegistry({ auditLog: authority.auditLog })
   if (netAllowHosts.length > 0) {
     console.error(`[prts] net 白名单已启用（${netAllowHosts.length} 项）：这些域名下的联网动作不再逐次审批`)
@@ -775,6 +786,7 @@ async function wireBootedRuntime(params: {
     authority,
     cost,
     costPrice,
+    loopHintErrorThreshold: policyBundle.loopHintErrorThreshold,
     onUsage: (u) => {
       if (u.cacheReadTokens !== undefined) lastCacheReadBySession.set(u.sessionId, u.cacheReadTokens)
     },
@@ -1156,8 +1168,9 @@ async function wireBootedRuntime(params: {
   // 之后出境网络/工作区外写/高权变更升级为逐次审批（capability × taint）。
   const kbTools = kb === undefined ? undefined : createKbTools(tools, { store: kb, authority })
 
-  // 交付物确定性结构自检工具（.xlsx / .docx / .md / .json / .csv）。
+  // 交付物确定性结构自检工具（.xlsx / .docx / .md / .json / .csv / .png / .pdf）与只读探针。
   const artifactTools = createArtifactTools(tools, { workspace: o.workspace, authority })
+  const docInspectTool = createDocInspectTool(tools, { workspace: o.workspace, authority })
 
   // ⑥ 子任务上下文：模型侧 prts_subtask。派生闸与深度上限在工具内；
   // 子会话的 roots 注册、dispose、释放都由 spawnSubtask 负责。
@@ -1171,6 +1184,7 @@ async function wireBootedRuntime(params: {
     // 未设时回落官方默认——与 chat.ts 的取法一致。
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
     parentTurnStartedAtMs: (sid) => ledgerHooks.turnStartedAtMs(sid),
+    allowedTools: policyBundle.subtaskAllowedTools,
   })
 
   // V1-09 第二半：已采用的技能按当前问题推进上下文。只注入 `active`——
@@ -1268,6 +1282,7 @@ async function wireBootedRuntime(params: {
     ...(skillTools?.names ?? []),
     ...(kbTools?.names ?? []),
     ...artifactTools.names,
+    ...docInspectTool.names,
     ...subtaskTool.names,
   ].length
 
@@ -1500,7 +1515,7 @@ async function wireBootedRuntime(params: {
       ctx as unknown as {
         on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
       },
-      { ledger, workspace: o.workspace },
+      { ledger, workspace: o.workspace, maxEntries: policyBundle.workbenchMaxEntries },
     )
   const loopHint = process.env.PRTS_LOOP_HINT === 'off'
     ? undefined
@@ -1892,6 +1907,7 @@ async function wireBootedRuntime(params: {
       ...(skillTools?.names ?? []),
       ...(kbTools?.names ?? []),
       ...artifactTools.names,
+      ...docInspectTool.names,
       ...subtaskTool.names,
     ],
     /** 本会话最近一次模型创建的 draft；进程内易失提示，不是账本事实。 */
@@ -1909,6 +1925,7 @@ async function wireBootedRuntime(params: {
     silenceBudget,
     priestessNotes,
     metaAssets,
+    policyBundle,
     episodes,
     metaAssetInjection,
     episodeRecorder,
@@ -1956,6 +1973,7 @@ async function wireBootedRuntime(params: {
       skillTools?.dispose()
       kbTools?.dispose()
       artifactTools.dispose()
+      docInspectTool.dispose()
       subtaskTool.dispose()
       skillInjection?.dispose()
       detachSentinelGuard?.()

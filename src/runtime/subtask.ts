@@ -70,12 +70,14 @@ export const DEFAULT_SUBTASK_ALLOWED_TOOLS = [
   'read',
   'write',
   'edit',
+  'apply_patch',
   'glob',
   'grep',
   'working_directory',
   'pwsh',
   'bash',
   'prts_artifact_check',
+  'prts_doc_inspect',
 ] as const
 
 type SubtaskScopedTools = {
