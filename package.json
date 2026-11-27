@@ -29,7 +29,9 @@
     "trial:report": "node --disable-warning=ExperimentalWarning src/cli/prts.ts trial report",
     "secret:set": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/set-secret.ps1",
     "secret:del": "powershell -NoProfile -Command \"cmdkey /delete:PRTS/DeepSeek\"",
-    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=4 \"test/**/*.test.ts\"",
+    "test": "node scripts/run-tests.mjs",
+    "test:unit": "node scripts/run-tests.mjs --unit",
+    "test:os": "node scripts/run-tests.mjs --os",
     "typecheck": "tsc -p ."
   },
   "devDependencies": {
