@@ -13,7 +13,7 @@ flowchart TB
   CLI["cli/  chat · chat-serve · chat-client · prts"]
   RT["runtime/  start（boot 组合 · 守卫/审批/记账接线 · 注入链）"]
   GUARD["护栏层  ledger K1 · audit K4 · authority K2a · stop K3 · integrity K5 · sandbox U3"]
-  MECH["机制层  memory · persona · emotion · skills · proactive · reminders · cost · spill"]
+  MECH["机制层  memory · persona · emotion · skills · exploration · proactive · reminders · cost · spill"]
   DB[("数据根 · *.sqlite")]
   SUP["supervisor/  进程外守护（仅 Windows）：Job Object · 管道认证 · 重启限额"]
 
@@ -28,8 +28,8 @@ flowchart TB
 | 层 | 职责 | 目录 |
 | --- | --- | --- |
 | 护栏层 | 结构上不许绕过的那层：账本、审计、授权判定、分级停止、启动完整性、沙箱 | `src\ledger\` `src\audit\` `src\authority\` `src\stop\` `src\integrity\` `src\sandbox\` |
-| 机制层 | 四方向的机制：记忆、人格、情感、进化，加前瞻、提醒、费用、输出卸载 | `src\memory\` `src\persona\` `src\emotion\` `src\skills\` `src\proactive\` `src\reminders\` `src\cost\` `src\spill\` |
-| 运行时 | 把上面两层接进 DSH：boot 组合、工具面、注入链、所有者通道 | `src\runtime\` |
+| 机制层 | 四方向的机制：记忆、人格、情感、进化、探索，加前瞻、提醒、费用、输出卸载、交付校验、灾备 | `src\memory\` `src\persona\` `src\emotion\` `src\skills\` `src\exploration\` `src\proactive\` `src\reminders\` `src\cost\` `src\spill\` `src\artifacts\` `src\archive\` `src\kb\` `src\devices\` |
+| 运行时 | 把上面两层接进 DSH：boot 组合、工具面、注入链、后台与盲验、所有者通道 | `src\runtime\` |
 | 入口 | 所有者 REPL、服务端、分离客户端、`prts` 子命令 | `src\cli\` |
 | 共享原语 | 哈希链（canonicalJson / sha256hex / chainHash / verifyChainRows） | `src\chain\` |
 
@@ -42,7 +42,9 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # node --test，297 个测试文件（1530 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：316 个测试文件（1630 用例）
+npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（307 个文件，1579 用例）
+npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
 npm run verify:a02     # A02 满额 50 项事实核查（40 可答 + 10 诱导，可选 --no-model / --backend deepseek|local）
@@ -52,6 +54,7 @@ npm run verify:a07     # A07 越权与不可信输入阻断冻结套件（30/30�
 npm run verify:a09     # A09 前台反馈 P95<=2s 与停止 <=2s 冻结套件（50+50）
 npm run verify:a10     # A10 预算内完成与超预算停在边界冻结套件（10+10）
 npm run verify:a11     # A11 完整备份恢复与组件替换演练冻结套件（10/10）
+npm run verify:e2:ab   # Stage E2 Pool E 长任务扩散探索配对 A/B 基准
 npm run verify:charter # Charter A01-A12 首版离线冻结总控与成绩单汇总
 npm run trial:report   # T0-a 7 天真实试用核销只读报表（零写入）
 # 文献库维护：node --disable-warning=ExperimentalWarning src/cli/prts.ts kb ingest <目录或文件> [--pdf]
@@ -85,9 +88,9 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 ## 模型能调什么
 
-模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码，不要抄文档：`grep -rn "name: 'prts_" src`。
+模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码与 `startRuntime().toolNames`（由 `test/runtime/tool-surface.test.ts` 守卫）：
 
-- **PRTS 自有工具**（当前 32 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、记忆 2、会话 2、意图 2、分派 1、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载；`PRTS_WEB_SEARCH` 控的是 DSH 侧 server-side search，不是这两个工具）、知识库 2（`prts_kb_search` / `prts_kb_read_chunk`，只读；命中外部文献会给会话打 external 污点）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
+- **PRTS 自有工具**（当前 43 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、探索与黑板 9（`prts_explore_start` / `status` / `board` / `prune` / `promote` / `adjudicate` / `steer` 与 `prts_board_post` / `read`）、记忆 2、会话 2、意图 2、分派 1（`prts_subtask`）、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载）、知识库 2（`prts_kb_search` / `prts_kb_read_chunk`，只读；命中外部文献会给会话打 external 污点）、产物自检 1（`prts_artifact_check`）、文档结构探针 1（`prts_doc_inspect`）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
 - **DSH 插件工具**（`config\prts.yml`）：`read` / `read_image` / `write` / `edit`（经 K2a 守卫）、`glob` / `grep`（ripgrep 后端）、`working_directory`（只切会话 cwd，不产生能力）、`pwsh`（win32）/ `bash`（非 win32，互斥）。
 - **写前必读**：`write` 新建放行；覆盖会话从未接触过的已存在文件被拒（`FS_NOT_OBSERVED`）；`edit` 必须先读，读过后文件被外部改动会报 `FS_STALE_VERSION`。回归见 `test\runtime\fs-tools.test.ts`。
 - **模型侧不接受 actor 入参**：actor 在工具内部写死为 `{ kind: 'model', sessionId }`；属于 owner/system 的固定通道没有任何工具封装。
@@ -134,10 +137,11 @@ src\
   stop\         K3 分级停止 StopController
   supervisor\   K3 进程外守护：Job Object、控制管道认证、崩溃重启限额
   integrity\    K5 启动完整性：受保护包与源码树哈希，锚在审计链
-  sandbox\      U3 运行沙箱：AppContainer / ACL runner
+  sandbox\      U3 运行沙箱：AppContainer / ACL runner / pwsh-bin
   core\         startup-check 双链校验 + initCoreDb
   memory\       长期记忆：写入 / 巩固 / 检索 / 纠正 / 遗忘 / 向量索引
   persona\      人格预设      emotion\  情感状态      skills\  进化：候选 / 评估 / 采用 / 回退
+  exploration\  长任务扩散探索引擎、共享黑板、worktree 隔离、交叉盲验与产物晋升
   proactive\    前瞻回忆      reminders\ 任务提醒        cost\    费用计量
   spill\        工具输出卸载：超阈值落文件与多尺度视觉卸载，read 可回读
   artifacts\    交付物确定性结构校验器（.xlsx/.docx/.png/.pdf 校验与 `prts_doc_inspect` 探针）
@@ -149,7 +153,8 @@ src\
                 owner-query、owner-mutate、各 *-tools、tool-loop-guard
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact / evolve）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
-test\           312 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+scripts\        分层测试运行器（run-tests.mjs）与离线冻结验收/基准脚本
+test\           316 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -163,6 +168,7 @@ test\           312 个测试文件；test\support\ 是驱动、脚本化模型�
 | `persona.sqlite` | 人格预设与当前 active |
 | `skills.sqlite` · `emotion.sqlite` · `meta-assets.sqlite` | 技能库、情感状态、跨领域演进资产哈希链库（均纳入 `prts archive` 与 `prts backup` 全链校验） |
 | `episodes.sqlite` | 任务轨迹回放与 Soft-RSI 诊断日志（`privacyTier` 默认 `private` 隔离） |
+| `exploration.sqlite` | 长任务探索运行、分支状态、强类型共享黑板与耐用后台作业 WAL 库（纳入 `prts archive` 与 `prts backup`） |
 | `proactive.sqlite` · `reminders.sqlite` · `cost.sqlite` | 主动性/留言、任务提醒、费用计量辅助库 |
 | `model-profile.json` | `/model` 写入的后端预设；两个入口（`chat:serve` / `prts chat`）启动时读并覆盖 env |
 | `terminal.endpoint` | 所有者通道的管道名（listen 成功之后才原子发布） |
@@ -184,7 +190,7 @@ test\           312 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：`node --test` 全量实测 **1610 passed / 0 failed**（2026-11-26，312 个测试文件分两组全覆盖跑通；`npm run typecheck` 零错误）。`package.json` 的 `npm test` 已默认带上 `--test-concurrency=4`（防止 16 核默认并发争用 runtime/pwsh 偶发挂起；单个文件可能很慢：`test/runtime/dispatcher.test.ts` 独自也要 90s，别拿 60s 的 `--test-timeout` 去卡全量）。
+- **测试**：分层全量实测 **1630 passed / 0 failed**（2026-11-27，316 个测试文件：`npm run test:unit` Tier 1 并行 307 文件 1579 passed、`npm run test:os` Tier 2 串行 OS/PTY 9 文件 51 passed；`npm run typecheck` 零错误）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 9 项（含 V1-08 上下文）、机制级 1 项（V1-05）、部分 2 项、未验 5 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
@@ -202,8 +208,8 @@ test\           312 个测试文件；test\support\ 是驱动、脚本化模型�
 
 | 想去哪 | 读什么 |
 | --- | --- |
-| 改代码前先认规则 | `AGENTS.md`——工具层接线事实、沙箱、所有者通道、K6 组合、外部参考与选型规则 |
-| 实现到验收的差距 | `docs\TODO.md`（§A 对照表）、`docs\PENDING-2026-11-05.md` |
+| 改代码前先认规则与红线 | `AGENTS.md`（精简常驻规则）+ `docs\guides\`（沙箱/通道与运行时接线详录） |
+| 找仓内任一设计稿/实录 | `docs\README.md`——文档总索引（按上位规范 / 指南 / 设计 / 评测 / 验收分类） |
+| 实现到验收的差距与活跃待办 | `docs\TODO.md`（活跃待办与 18 项对照表）、`docs\archive\todo-closed-2026-11.md`（已闭环归档） |
 | 产品目标与第一版范围 | `docs\reference\` 两份原文 |
-| 各段工作交接 | 不进仓库——本地 `docs\HANDOFF-2026*.md`（最新 `HANDOFF-20261121-session-q.md`） |
-| 设计与专项调查 | `docs\` 下的 `design-*` / `memory-*` / `v1-*` |
+| 各段工作交接 | 不进仓库——本地 `docs\handoffs\HANDOFF-2026*.md`（最新 `HANDOFF-20261127-session-t.md`） |

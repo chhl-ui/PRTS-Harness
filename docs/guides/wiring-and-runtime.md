@@ -1,0 +1,80 @@
+# 工具层接线、运行时约束与 K6 集成指南
+
+> 本文档从根目录 `AGENTS.md` 拆出，记录工具面、账本/权限接线、上下文/后端参数、K6 集成以及 Stage E0–E3 探索引擎的关键工程约束。符号名与 `grep` 为权威，行号随提交漂移时以源码为准。
+
+---
+
+## 一、工具面与账本接线（D2 / D5）
+
+- **注册与回执**：模型可见 `prts_*` 工具以 `startRuntime().toolNames` 为权威回执（当前 43 个，回归 `test/runtime/tool-surface.test.ts`）。**每个新增工具集都必须汇入 `toolNames`**，否则工具面审计会静默失真。其余基础工具来自 DSH 插件（`config/prts.yml`：`read` / `read_image` / `write` / `edit`、`glob` / `grep`、`working_directory`、`pwsh` / `bash`）。
+- **actor 固定与双层闸门**：
+  - 工具层 `execute` 内写死 `{ kind: 'model', sessionId }`；`verify / ownerAccept / ownerReject / setBudget / stopByOwner / resumeFromStop / chargeUsage / recoverOnStartup` 在工具面无封装。
+  - 库层 `MODEL_OPS`（`src/ledger/ledger.ts`）是 model actor 白名单，已删掉 `bindSession`（模型永不绑定在工具面与库层两侧成立，回归 `test/ledger/task-binding.test.ts`）。`perm()` 对 model 只放白名单 op、对 `system` 一律 `FORBIDDEN`。
+- **draft 指针与会话绑定**：`draftTaskForSession(sessionId)` 是进程内易失提示，不是绑定。唯一建立绑定入口是 owner 通道：`/task`（create → activate → bindSession）、`/task-approve`（先 `bindSession` 再 `activate`）、`/task-bind`（接回 `draft/active/paused/blocked`，不接 `verifying`）。
+- **归属校验在工具层**：`ledger.perm` 只判 `actor.kind`，不判任务归属；`taskIdOf()` 要求显式 `taskId === taskForSession(sessionId)`。
+- **`/accept` 不要求证据**：`claimDone → verifying` 不校验证据（`fold.ts`），零证据的任务也能 `/accept`（只打「无证据支撑」提示），不得把它改造成硬门槛；需结构自检走 `prts_artifact_check`（`.xlsx`/`.docx`/`.png`/`.pdf`）。
+- **`stepNo` 单一分配器 / 账本工具排除名单 / `active` 相位门**：
+  - `createStepAllocator(ledger).next(taskId)`（`src/runtime/task-tools.ts`）是唯一发号点，冷启动取 `max(step_no) + 1`，不是 `steps().length + 1`。
+  - `LEDGER_TOOL_NAMES` + `isLedgerTool()` 防止 `tools/execute` 钩子对账本工具重复记账；`checkStepGate` 仅在 `active` 记步骤（owner 调 `retryUnknownStep` 可在 `verifying` 放行）。
+- **`chargeUsage` 接线（D5）**：`src/runtime/ledger-wiring.ts` 在回合边界（`agent/turn-stopping`）写入 `rounds` / `ms` / `costUsd`；Stage E0 起通过 `resolveTaskIdForSession(sessionId)` 把子会话 / 后台作业 / 探索分支的用量一并归集至父任务（判父任务非终态，触顶即熔断名下全部分支）。
+
+---
+
+## 二、费用、探活、保留与「惦记」阈值
+
+- **费用双账户（V1-16）**：`cost.sqlite` 分 `model`（流式 usage chunk）与 `consolidation`（`withGenerationCost` 包裹摘要工具与巩固调度器，使用 `PRTS_PRICE_CONSOLIDATION_*`）。`CostBucket` 单列 `cacheReadTokens` / `cacheWriteTokens`，不估算未回报 usage。
+- **费用闸门（`src/cost/gate.ts`）**：仅显式配置 `PRTS_COST_CAP_USD` 时启用；消费点在 `chat.ts` `followup` 前与 `attachWakeClock` `canSpend`。费用库故障时**放行 + 告警**（观测账故障不阻断对话，区别于 K2a fail-closed）。混合路由与自动进化另有月度硬上限 `$5.00`（`DEFAULT_HYBRID_MONTHLY_CAP_USD = 5`、`DEFAULT_EVOLUTION_MONTHLY_CAP_USD = 5`）。
+- **模型后端探活（`src/runtime/model-probe.ts`）**：仅探显式配置的本地/自定义 `DEEPSEEK_BASE_URL`；沿 `cause` / `AggregateError.errors` 取根因；启动探一次（不阻断），停滞（`PRTS_TURN_PROGRESS_MS` 默认 20s）时再探一次区分「后端未起」与「正在生成」。
+- **会话日志保留（`src/runtime/session-retention.ts`）**：**只提示、不自动删**。`/sessions` 汇总过期（默认 30 天，按 `session.v4.jsonl` mtime 判，live 永不参与），`/sessions prune [--yes]` 经 `purgeSessions` 写锁复核后删除。
+- **「惦记着的事」阈值**：保持 `DEFAULT_FACT_MIN_IMPORTANCE = 0.6` 不变；`/clock` 通过 `resolveFactMinImportance()` 与 `MemoryStore.factImportanceStats` 输出可观测统计，区分「没事可惦记」与「阈值够不着」。
+
+---
+
+## 三、上下文压缩与本地推理后端接线
+
+- **压缩预算与 `dsh-compaction-basic` 同源（`src/runtime/compaction-budget.ts`）**：
+  - `headroom = 窗口 × 1/16`（`DEFAULT_COMPACT_HEADROOM_RATIO`），1M → 65,536，262,144 → 16,384，131,072 → 8,192。
+  - `config/prts.yml` 的 `compaction-basic.headroomTokens` 用 `!!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)` 与常量同源，由 `test/runtime/compaction-budget.test.ts` CB1 双向守卫。
+  - `compactPressure` 为按会话 `Set`（`includeOwnSession(sessionId)`），避免跨会话串通；`attachCompactionSummaryBridge` 自动将压缩摘要落入 `MemoryStore.putSummary` 并记入触发集合。
+- **本地推理底座（`llama-sage-q4` / `llama-sage-q8`）**：
+  - `strata` 已从 `listSelectableProfiles()` 移除（保留 `resolveProfile('strata')` 兼容历史配置文件）；`DEFAULT_LOCAL_FALLBACK.targetProfile` 已切为 `'llama-sage-q4'`（监听 `127.0.0.1:18080`，`128K` 窗口）。
+  - **装配窗口取 `min(配置, 后端上报 n_ctx)`**：`parseBackendMaxContext` / `clampContextWindow` 在 `boot()` 前把收紧值写回 `DSH_CONTEXT_WINDOW`，确保 DSH 与 PRTS 预算同源。
+  - **重要避坑**：本地 `llama-server` 保持默认参数，**不要裸传 `-np 1`**（会导致 `kv_unified='false'` 并触发 CUDA 非法访存）；多会话并发由 `LocalGpuMutex` 串行保护前台对话。
+  - **嵌入默认只用 CPU**：`OllamaEmbedder` 的 `gpuLayers` 默认 `0`（避免 WDDM 下与本地生成模型争抢显存），由 `PRTS_EMBED_GPU_LAYERS` 放开。
+
+---
+
+## 四、模块专项接线与双边界规则
+
+- **人格热切换（`src/runtime/persona-section.ts`）**：在 `appReady.commit()` 后注册 `prts-persona`（order=0）且 `text` 为函数，每次装配直查 `PersonaStore.renderPrefix()`，`/persona` 切换下一回合生效（无需重启）。
+- **技能库（V1-09）**：模型可通过 `prts_skill_*` 自评自采并带理由否决/退役/恢复（注入标为「模型自采」）；`evaluate` 与 `adopt` 分离；每轮 `list({ phase: 'active' })` 注入（`minScore=2` 过滤单字噪声），采用后下一轮立即生效；`skill.offered` 带 `{ sessionId, taskId }` 不改 `revision`。
+- **外部知识库 KB（T2-a）**：`<dataRoot>/kb.sqlite`，模型面仅 `prts_kb_search` / `prts_kb_read_chunk` 只读工具；命中 `sourceTrust==='external'` 经 `Authority.markSessionTainted` 打污点（跨边界操作升级审批）；PDF 导入走本机 `python` + `pypdf`。
+- **反馈与情感源**：`emotion-signals.ts` 维护 `failedTurns` 防失败轮次被后到的 `turn-stopping`「顺利」覆盖；`EmotionStore.peakValenceSince`（默认 6h 窗口）使 `consolidateFacts` 按来源 turn 的 `occurred_at_ms` 取情感峰值，避免空闲延迟导致 `importance` 衰减。
+- **崩溃恢复**：`startRuntime()` 在 `Ledger.open` 后必须调 `ledger.recoverOnStartup()` 把 `started` step 置 `unknown`；owner 通道提供 `/task-bind`、`/step-retry`（verifying 亦放行 owner）、`/step-end`。
+- **记忆删除与纠正（P0-2a）**：`MemoryStore.planForget / forget / correctFact` + `forgetSessionTurns` 仅走所有者通道（`/memory /forget /forget-session /correct`）；`session-purge.ts` 按写租约判在用并进 K4 审计。
+- **两类边界：授权判定 ≠ 输入域校验**：
+  - `Authority.guard` 仅覆盖 `fs.read:` / `fs.write:` / `fs.delete:` / `net:`；对未登记工具 `classify` 返回 `tool:<name>` 会被前缀过滤跳过。
+  - **硬规则**：任何新增带文件路径参数的工具，必须自建路径域收敛（`isWithin(realpathBestEffort(...))` 包含工作区且排除 `protectedRoots` / `dataRoot`），并写入文件头注释。
+
+---
+
+## 五、K6 运行时集成与探索引擎（Stage E0–E3）
+
+- **启动组合与入口**：
+  - `config/prts.yml`：sdk-minimal 展开蓝本，剥离 `sdk-app/jsonrpc` 与账户链。
+  - `src/runtime/main.ts`：真实入口，**必须在派生任何子进程前调用 `connectControl`**（读 `PRTS_CONTROL_*` env 即删）。
+  - `src/cli/chat-main.ts`：readline 必须在 `startRuntime()` 之前建立，避免启动期间 stdin 丢行。
+- **K2a 挂载与 `dispose` 顺序**：
+  - `Authority.guard` 在 `boot()` 返回后挂载到 `tools.guard`（`prepare` 阶段 `tools` 服务尚未就绪）。
+  - **`dispose()` 严格顺序**：摘事件钩子与观察者 → `await memoryScheduler.dispose()`（等在飞一轮收口，上限 5s）→ 停时钟/探索/后台 → 关 `skills` / `emotion` / `persona` / `exploration` → 关 `memory` → **最后**关 `cost` 与 `ledger` / `authority`（先关库再销毁 `ctx` 避免 Windows 文件锁 EPERM）。
+- **DSH 事件与消息契约**：
+  - 订阅走 `ctx.events.on`（`ctx.on` 是生命周期钩子）。
+  - `agent/assistant-stream` 仅从 `frame.type === 'chunk' && frame.chunk.type === 'text-delta'` 取 `chunk.text`；回合错误必须订阅 `agent/error`（`kick()` 会吞掉非 `throwError` 异常）。
+  - `agent.followup / steer / inject` 入参必须使用 `createUserMessage()` 等 `createMessage` 产物（裸对象会报 `TRANSPORT` 误导码）。
+- **长任务扩散探索引擎（Stage E0–E3，`src/exploration/`）关键约定**：
+  - **持久化**：`<dataRoot>/exploration.sqlite`（WAL 模式，纳入 `archive.ts` 与 `backup.ts` 校验）。重启时未终结 `running` 置 `interrupted`，**绝不静默重放**。
+  - **F1 挂起不吊销会话**：`blocked` / `interrupted` 销毁内存活 `agent` 句柄但**不调 `releaseSession`**，直至进入终态才释放，以便 `bg.resume` 经 `agents.resume({ resumeSessionId })` 原地续跑。
+  - **F2 统一工厂**：`subtask.ts`、`background-actors.ts`、`exploration/runner.ts` 共用 `createWorkerAgent`（`src/runtime/worker-agent.ts`）统一收窄工具与 `reasoningEffort`。
+  - **F5 会话 ID 前缀**：探索分支与后台作业统一复用 `planSubtask` 生成 `subtask-` 前缀，避免误触发主会话沉默预算、GPU 锁或 `/sessions` 统计。
+  - **F7 哨兵分桶**：`closure-sentinel.ts` 按 `primary` / `subagent` 分桶计算 `cache-hit-drop`，剔除子会话首步冷启动样本防误杀 `canary`。
+  - **瞬态注入与污点**：共享黑板通过 `ephemeral-tail.ts` 的 `explore-board-` 瞬态链注入（不写入 `session.v4.jsonl`），且 `external` 污点单调传染。
