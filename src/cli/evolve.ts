@@ -11,6 +11,14 @@
  *                        [--timeout-ms n] [--eval-cache dir] [--max-fresh-evals n]
  *                        [--max-samples n] [--max-budget-usd n] [--evaluate-holdout-baseline]
  *                        [--allow-paid] [--out receipt.json] [--json]
+ *   prts evolve run-dual --data-root <d> --asset <id> --frozen-regular <p> --frozen-explore <p> --frozen-holdout <p>
+ *                        [--regular-prefix pilot] [--explore-prefix pool-e] [--holdout-prefix batch2]
+ *                        [--only-regular ids] [--only-explore ids] [--only-holdout ids]
+ *                        [--baseline-regular r.json] [--baseline-explore r.json]
+ *                        [--backend local|scripted|deepseek] [--sandbox local|appcontainer]
+ *                        [--timeout-ms n] [--eval-cache dir] [--max-fresh-evals n]
+ *                        [--max-budget-usd n] [--max-explore-avg-cost-usd n] [--min-holdout-pass-rate n]
+ *                        [--reject-on-fail] [--allow-paid] [--out receipt.json] [--json]
  *   prts evolve sweep    --data-root <d> [--dry-run] [--json]
  *   prts evolve status   --data-root <d> [--json]
  *   prts evolve propose-policy --data-root <d> --title <t> --policy-json <json-or-path> --domains <csv> [--summary <s>] [--json]
@@ -40,6 +48,7 @@ import {
   isSealedPoolCRef,
   loadBaselineFromReport,
   proposeDiagnosisAssets,
+  runDualPoolPolicyEvolutionCycle,
   runRsiEvolutionCycle,
   sweepMetaAssetMetabolism,
   type DeepDiagnosisReport,
@@ -57,7 +66,7 @@ function emit(args: string[], data: unknown, human: string): void {
 }
 
 function usage(): number {
-  console.error('usage: prts evolve <diagnose|run|sweep|status|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
+  console.error('usage: prts evolve <diagnose|run|run-dual|sweep|status|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
   return 2
 }
 
@@ -338,6 +347,184 @@ async function proposePolicy(args: string[], dataRoot: string): Promise<number> 
   }
 }
 
+async function runDual(args: string[], dataRoot: string): Promise<number> {
+  const assetId = opt(args, '--asset')
+  const frozenRegular = opt(args, '--frozen-regular')
+  const frozenExplore = opt(args, '--frozen-explore')
+  const frozenHoldout = opt(args, '--frozen-holdout')
+  if (
+    assetId === undefined
+    || frozenRegular === undefined
+    || frozenExplore === undefined
+    || frozenHoldout === undefined
+  ) return usage()
+
+  const backend = (opt(args, '--backend') ?? 'local') as 'local' | 'scripted' | 'deepseek'
+  const sandbox = (opt(args, '--sandbox') ?? 'local') as 'local' | 'appcontainer'
+  if (!['local', 'scripted', 'deepseek'].includes(backend) || !['local', 'appcontainer'].includes(sandbox)) return usage()
+
+  const regularPaths = csv(frozenRegular)
+  const explorePaths = csv(frozenExplore)
+  const holdoutPaths = csv(frozenHoldout)
+  const regularPrefixes = csv(opt(args, '--regular-prefix'))
+  const explorePrefixes = csv(opt(args, '--explore-prefix'))
+  const holdoutPrefixes = csv(opt(args, '--holdout-prefix'))
+
+  for (const p of [...regularPaths, ...explorePaths, ...holdoutPaths, ...regularPrefixes, ...explorePrefixes, ...holdoutPrefixes]) {
+    if (isSealedPoolCRef(p)) {
+      console.error(`refusing to run dual-pool RSI evolution against sealed Pool C ref: ${p}`)
+      return 2
+    }
+  }
+
+  const regularDatasets = regularPaths.map((p) => loadFrozenDataset(p))
+  const exploreDatasets = explorePaths.map((p) => loadFrozenDataset(p))
+  const holdoutDatasets = holdoutPaths.map((p) => loadFrozenDataset(p))
+  if (regularDatasets.length === 0 || exploreDatasets.length === 0 || holdoutDatasets.length === 0) return usage()
+  for (const ds of [...regularDatasets, ...exploreDatasets, ...holdoutDatasets]) {
+    if (ds.isSealed || isSealedPoolCRef(ds.path)) {
+      console.error(`refusing to run dual-pool RSI evolution against sealed Pool C dataset: ${ds.path}`)
+      return 2
+    }
+  }
+
+  const sampleIdToPrefix = new Map<string, string>()
+  const collectPool = (
+    datasets: typeof regularDatasets,
+    prefixes: string[],
+    fallbackPrefix: string,
+    onlyIds: string[],
+    kind: ReplaySample['kind'],
+  ): ReplaySample[] => {
+    const out: ReplaySample[] = []
+    if (onlyIds.length > 0) {
+      for (const id of onlyIds) {
+        let matched: { task: any; prefix: string } | undefined
+        for (let i = 0; i < datasets.length; i += 1) {
+          const t = datasets[i]!.tasks.get(id)
+          if (t !== undefined) {
+            matched = { task: t, prefix: prefixes[i] ?? prefixes[0] ?? fallbackPrefix }
+            break
+          }
+        }
+        if (matched === undefined) throw new Error(`task ${id} not found in any loaded dataset`)
+        sampleIdToPrefix.set(id, matched.prefix)
+        out.push({
+          id,
+          domain: `${matched.prefix}-${String(matched.task.category ?? 'general')}`,
+          kind,
+          input: String(matched.task.title ?? id),
+        })
+      }
+      return out
+    }
+    datasets.forEach((ds, i) => {
+      const prefix = prefixes[i] ?? prefixes[0] ?? fallbackPrefix
+      for (const [id, task] of ds.tasks.entries()) {
+        sampleIdToPrefix.set(id, prefix)
+        out.push({
+          id,
+          domain: `${prefix}-${String((task as any).category ?? 'general')}`,
+          kind,
+          input: String((task as any).title ?? id),
+        })
+      }
+    })
+    return out
+  }
+
+  const regularSamples = collectPool(regularDatasets, regularPrefixes, 'pilot', csv(opt(args, '--only-regular')), 'regression')
+  const exploreSamples = collectPool(exploreDatasets, explorePrefixes, 'pool-e', csv(opt(args, '--only-explore')), 'target')
+  const holdoutSamples = collectPool(holdoutDatasets, holdoutPrefixes, 'batch2', csv(opt(args, '--only-holdout')), 'holdout')
+  if (regularSamples.length === 0 || exploreSamples.length === 0 || holdoutSamples.length === 0) {
+    console.error('run-dual 需要非空的 regular / explore / holdout 样本集')
+    return 2
+  }
+
+  const baseline = new Map<string, any>()
+  for (const p of [...csv(opt(args, '--baseline-regular')), ...csv(opt(args, '--baseline-explore'))]) {
+    for (const [k, v] of loadBaselineFromReport(p)) baseline.set(k, v)
+  }
+
+  const { graph, audit } = openGraph(dataRoot)
+  const episodes = EpisodeStore.open(join(dataRoot, 'episodes.sqlite'))
+  try {
+    const asset = graph.get(assetId)
+    if (asset === undefined) { console.error(`asset ${assetId} not found`); return 2 }
+    const maxBudget = opt(args, '--max-budget-usd') === undefined ? 1.0 : Number(opt(args, '--max-budget-usd'))
+    const maxExploreAvgCostRaw = opt(args, '--max-explore-avg-cost-usd')
+    const minHoldoutPassRateRaw = opt(args, '--min-holdout-pass-rate')
+
+    const allDatasets = [...regularDatasets, ...exploreDatasets, ...holdoutDatasets]
+    const evaluator = createE2ESampleEvaluator({
+      datasets: allDatasets,
+      backend,
+      sandbox,
+      allowPaid: flag(args, '--allow-paid'),
+      ...(opt(args, '--timeout-ms') === undefined ? {} : { timeoutMs: Number(opt(args, '--timeout-ms')) }),
+      candidate: toProposal(asset),
+      baselineCache: baseline,
+      ...(opt(args, '--eval-cache') === undefined ? {} : { evalCacheDir: opt(args, '--eval-cache')! }),
+      ...(opt(args, '--max-fresh-evals') === undefined ? {} : { maxFreshEvals: Number(opt(args, '--max-fresh-evals')) }),
+      gpuMutex: createLocalGpuMutex({ enabled: backend === 'local' }),
+      episodes,
+      domainPrefixFor: (id) => sampleIdToPrefix.get(id) ?? 'bench',
+    })
+
+    let res
+    try {
+      res = await runDualPoolPolicyEvolutionCycle({
+        graph,
+        assetId,
+        regularSamples,
+        exploreSamples,
+        holdoutSamples,
+        evaluator,
+        arbiter: createCostArbiter({ lanes: { 'shadow-replay': { capUsd: maxBudget } } }),
+        maxBudgetUsd: maxBudget,
+        ...(maxExploreAvgCostRaw === undefined ? {} : { maxExploreAvgCostUsd: Number(maxExploreAvgCostRaw) }),
+        ...(minHoldoutPassRateRaw === undefined ? {} : { minHoldoutPassRate: Number(minHoldoutPassRateRaw) }),
+        rejectOnFail: flag(args, '--reject-on-fail'),
+      })
+    } catch (error) {
+      if (error instanceof EvalPausedError) {
+        console.log(`PAUSED fresh=${error.freshEvals}（缓存已落盘，重跑同一命令续做）`)
+        return 75
+      }
+      throw error
+    }
+
+    const out = {
+      status: res.status,
+      assetId: res.asset.id,
+      phase: res.asset.phase,
+      dualGate: res.dualGate,
+      holdoutPassRate: res.holdoutPassRate,
+      abortedByBudget: res.abortedByBudget,
+      ...(res.abortReason === undefined ? {} : { abortReason: res.abortReason }),
+      spentUsd: res.spentUsd,
+      freshEvals: evaluator.freshEvals(),
+    }
+    const outPath = opt(args, '--out')
+    if (outPath !== undefined) {
+      assertNotProtectedPath(outPath)
+      mkdirSync(dirname(outPath), { recursive: true })
+      writeFileSync(outPath, `${JSON.stringify(out, null, 2)}\n`, 'utf8')
+    }
+    emit(
+      args,
+      out,
+      `双池门禁结果：${res.status}（资产 ${res.asset.id} → ${res.asset.phase}）\n`
+      + `${res.dualGate.reason} | holdout=${(res.holdoutPassRate * 100).toFixed(1)}% | spent=$${res.spentUsd.toFixed(4)}`,
+    )
+    return res.status === 'canary' || res.status === 'awaiting-owner-approval' ? 0 : 1
+  } finally {
+    episodes.close()
+    graph.close()
+    audit.close()
+  }
+}
+
 export async function evolveCommand(args: string[]): Promise<number> {
   const sub = args[0]
   const dataRoot = opt(args, '--data-root')
@@ -346,6 +533,7 @@ export async function evolveCommand(args: string[]): Promise<number> {
   mkdirSync(dataRoot, { recursive: true })
   if (sub === 'diagnose') return diagnose(args, dataRoot)
   if (sub === 'run') return run(args, dataRoot)
+  if (sub === 'run-dual') return runDual(args, dataRoot)
   if (sub === 'sweep') return sweep(args, dataRoot)
   if (sub === 'status') return status(args, dataRoot)
   if (sub === 'propose-policy') return proposePolicy(args, dataRoot)

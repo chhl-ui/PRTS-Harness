@@ -101,8 +101,10 @@ export function createExplorationTools(
   reg({
     name: 'prts_explore_start',
     description:
-      '对当前已激活（active）任务启动或追加多分支探索（Phase A Scout 只读侦察 / Phase B Deep-Dive 深潜），'
-      + '每个分支必须声明互斥的 angle 与证伪条件 falsificationCriterion；默认非阻塞返回 runId。',
+      '对当前已激活（active）任务启动或追加多分支探索（Phase A Scout 只读侦察 / Phase B Deep-Dive 深潜）。'
+      + '推荐低摩擦起手式：传 phase="scout"、wait=true，并设 2 个互斥 angle 的只读 scout 分支（明确 falsificationCriterion），'
+      + '让分支并行读取并写入 prts_board_post 后一次返回汇总，再由主会话决定是否收敛落盘或升级 Deep-Dive；'
+      + 'Deep-Dive 在 git 仓库中可用 isolation="worktree"。不传 wait（默认 false）时非阻塞返回 runId。',
     parameters: {
       type: 'object',
       properties: {
@@ -141,7 +143,7 @@ export function createExplorationTools(
             maxWallMs: { type: 'number' },
           },
         },
-        wait: { type: 'boolean', description: '可选：是否等待本批分支全部收敛后再返回（默认 false 非阻塞）' },
+        wait: { type: 'boolean', description: '可选：设为 true 时等待本批分支全部收敛后直接返回汇总结果（推荐 Scout 起手使用）；默认 false 非阻塞返回 runId' },
       },
       required: ['branches'],
       additionalProperties: false,

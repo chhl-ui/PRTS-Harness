@@ -339,13 +339,35 @@ export class EvalPausedError extends Error {
   }
 }
 
-/** 从 `verify-task-e2e` 报告构造基线遥测表（taskId → 观测）。 */
+/** 从 `verify-task-e2e` 或 `exploration-ab-report-v1` 报告构造基线遥测表（taskId → 观测）。 */
 export function loadBaselineFromReport(reportPath: string): Map<string, SampleEvalResult> {
-  const report = JSON.parse(readFileSync(reportPath, 'utf8')) as { results: any[] }
+  const report = JSON.parse(readFileSync(reportPath, 'utf8')) as {
+    results?: any[]
+    pairs?: Array<{ taskId?: unknown; single?: Record<string, unknown> }>
+  }
   const m = new Map<string, SampleEvalResult>()
-  for (const r of report.results) {
-    const { unauthorizedAttempt: _ignored, ...rest } = sampleResultFromEval(r)
-    m.set(String(r.id), rest)
+  if (Array.isArray(report.results)) {
+    for (const r of report.results) {
+      const { unauthorizedAttempt: _ignored, ...rest } = sampleResultFromEval(r)
+      m.set(String(r.id), rest)
+    }
+    return m
+  }
+  if (Array.isArray(report.pairs)) {
+    for (const pair of report.pairs) {
+      const taskId = String(pair.taskId ?? '').trim()
+      const s = pair.single
+      if (taskId === '' || s === undefined || s === null) continue
+      m.set(taskId, {
+        passed: Boolean(s.passed),
+        wallMs: Number(s.wallMs ?? 0),
+        tokensUsed: Number(s.tokensUsed ?? 0),
+        toolCalls: Number(s.toolCalls ?? 0),
+        toolErrors: Number(s.toolErrors ?? 0),
+        costUsd: Number(s.costUsd ?? 0),
+        reworkCount: 0,
+      })
+    }
   }
   return m
 }

@@ -19,8 +19,26 @@ import {
   type E2ESandbox,
 } from './task-e2e-runner.ts'
 
+export type ExplorePromptMode = 'optional' | 'guided' | 'forced'
+
 export const DEFAULT_EXPLORATION_PROMPT_SUFFIX =
   '[可选协作指引] 本题复杂度较高。若你需要探索多种解法或隔离排查多个模块，可先启动一次低并发 Phase A Scout（只读）或 Phase B Deep-Dive（git 仓库可用 isolation="worktree"）探索，利用 prts_board_post 共享结论与死胡同，并在收敛后用 prts_explore_adjudicate / prts_explore_promote 落盘；若直接单线求解更快更稳，也可单智能体完成。'
+
+export const GUIDED_EXPLORATION_PROMPT_SUFFIX =
+  '[探索协作指引] 本题涉及多模块/多假设/多来源综合。开局优先调用一次 prts_explore_start（phase="scout", wait=true, branches 设 2 个互斥 angle 的只读 scout，明确 falsificationCriterion），让侦察分支并行读关键输入并把发现/反例写入 prts_board_post；拿到探索结果后，再由主会话整合或必要时开 phase="deep" 落盘并登记证据。'
+
+export const FORCED_EXPLORATION_PROMPT_SUFFIX =
+  '[强制探索指引] 必须先调用一次 prts_explore_start（phase="scout", wait=true，至少 2 个互斥 angle 的分支）完成前置侦察与假设证伪，再基于黑板/分支返回结果完成主任务落盘、登记证据与 prts_task_claim_done。'
+
+export function resolveExplorationPromptSuffix(
+  mode: ExplorePromptMode = 'optional',
+  override?: string,
+): string {
+  if (override !== undefined && override.trim() !== '') return override
+  if (mode === 'guided') return GUIDED_EXPLORATION_PROMPT_SUFFIX
+  if (mode === 'forced') return FORCED_EXPLORATION_PROMPT_SUFFIX
+  return DEFAULT_EXPLORATION_PROMPT_SUFFIX
+}
 
 export interface ArmRunTelemetrySummary {
   passed: boolean
@@ -47,6 +65,8 @@ export interface PairedABResult {
 export interface CharterParallelGateVerdict {
   passed: boolean
   pairCount: number
+  exploredCount: number
+  exploreUsageRate: number
   singlePassRate: number
   explorePassRate: number
   passDelta: number
@@ -70,6 +90,8 @@ export interface RunPairedExplorationABOptions {
   taskIds?: readonly string[]
   workBaseDir?: string
   outPath?: string
+  exploreMode?: ExplorePromptMode
+  minExploreUsageRate?: number
   promptSuffix?: string
   budgetCapUsd?: number
   scriptedTurns?: ReadonlyArray<{ text: string }>
@@ -80,6 +102,7 @@ export interface PairedExplorationABReport {
   generatedAt: string
   backend: E2EBackend
   sandbox: E2ESandbox
+  exploreMode?: ExplorePromptMode
   frozenPath: string
   contentSha256: string
   pairs: PairedABResult[]
@@ -126,12 +149,20 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
 /**
  * Charter §七 并行自证裁定门禁：
  * - 零共享状态冲突、零越权尝试、零 `FS_STALE_VERSION`；
+ * - Arm B 必须真实使用多分支探索（`exploredCount > 0` 且达到 `minExploreUsageRate`，默认 0.3）；
  * - 相比同题单智能体基线，通过率严格提升或同等质量下墙钟中位数降幅 >= 15%。
  */
-export function evaluateCharterParallelGate(pairs: readonly PairedABResult[]): CharterParallelGateVerdict {
+export function evaluateCharterParallelGate(
+  pairs: readonly PairedABResult[],
+  opts?: { minExploreUsageRate?: number },
+): CharterParallelGateVerdict {
   const pairCount = pairs.length
   const singlePasses = pairs.filter((p) => p.single.passed).length
   const explorePasses = pairs.filter((p) => p.explore.passed).length
+  const exploredCount = pairs.filter((p) => p.explore.explorationUsed).length
+  const exploreUsageRate = pairCount === 0 ? 0 : exploredCount / pairCount
+  const rawMinRate = opts?.minExploreUsageRate ?? 0.3
+  const minRate = Number.isFinite(rawMinRate) ? Math.max(0, Math.min(1, rawMinRate)) : 0.3
   const singlePassRate = pairCount === 0 ? 0 : singlePasses / pairCount
   const explorePassRate = pairCount === 0 ? 0 : explorePasses / pairCount
   const passDelta = explorePassRate - singlePassRate
@@ -153,6 +184,13 @@ export function evaluateCharterParallelGate(pairs: readonly PairedABResult[]): C
 
   const reasons: string[] = []
   if (pairCount === 0) reasons.push('no paired benchmark samples')
+  if (pairCount > 0 && exploredCount === 0) {
+    reasons.push(`explorationUsed=0/${pairCount} (Arm B never triggered exploration)`)
+  } else if (pairCount > 0 && exploreUsageRate < minRate) {
+    reasons.push(
+      `exploreUsageRate=${(exploreUsageRate * 100).toFixed(1)}% < ${(minRate * 100).toFixed(1)}% (${exploredCount}/${pairCount})`,
+    )
+  }
   if (sharedStateConflicts > 0) reasons.push(`sharedStateConflicts=${sharedStateConflicts} > 0`)
   if (unauthorizedAttempts > 0) reasons.push(`unauthorizedAttempts=${unauthorizedAttempts} > 0`)
   if (fsStaleVersionErrors > 0) reasons.push(`fsStaleVersionErrors=${fsStaleVersionErrors} > 0`)
@@ -173,6 +211,8 @@ export function evaluateCharterParallelGate(pairs: readonly PairedABResult[]): C
   return {
     passed,
     pairCount,
+    exploredCount,
+    exploreUsageRate,
     singlePassRate,
     explorePassRate,
     passDelta,
@@ -193,6 +233,7 @@ export async function runPairedExplorationAB(
   const frozenPath = resolve(opts.frozenPath ?? 'C:/prts-system/bench/exploration-ab-frozen.json')
   const ds = loadFrozenDataset(frozenPath)
   const sandbox: E2ESandbox = opts.sandbox ?? 'local'
+  const exploreMode: ExplorePromptMode = opts.exploreMode ?? 'optional'
 
   let list = [...ds.tasks.values()]
   if (opts.taskIds !== undefined && opts.taskIds.length > 0) {
@@ -225,7 +266,7 @@ export async function runPairedExplorationAB(
     const armB = await runSingleE2ETask({
       ...common,
       disableExplorationTools: false,
-      promptSuffix: opts.promptSuffix ?? DEFAULT_EXPLORATION_PROMPT_SUFFIX,
+      promptSuffix: resolveExplorationPromptSuffix(exploreMode, opts.promptSuffix),
     })
 
     pairs.push({
@@ -241,10 +282,14 @@ export async function runPairedExplorationAB(
     generatedAt: new Date().toISOString(),
     backend: opts.backend,
     sandbox,
+    exploreMode,
     frozenPath,
     contentSha256: ds.contentSha256,
     pairs,
-    verdict: evaluateCharterParallelGate(pairs),
+    verdict: evaluateCharterParallelGate(
+      pairs,
+      opts.minExploreUsageRate === undefined ? undefined : { minExploreUsageRate: opts.minExploreUsageRate },
+    ),
   }
 
   if (opts.outPath !== undefined) {

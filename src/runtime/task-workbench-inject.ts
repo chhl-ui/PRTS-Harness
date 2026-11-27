@@ -14,7 +14,8 @@
 import { randomUUID } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import type { Ledger } from '../ledger/index.ts'
+import type { Ledger, TaskId } from '../ledger/index.ts'
+import type { ExplorationTriggerMode } from '../skills/policy-bundle.ts'
 
 type Decision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[] }
 
@@ -25,6 +26,16 @@ export interface TaskWorkbenchDeps {
   maxEntries?: number
   /** 可选（L2 PolicyBundle）：在 active 相位追加顶层键名/表头回读核对提醒。 */
   verifyOutputKeysBeforeEvidence?: boolean
+  /** Stage E3 · 探索触发策略（manual | on-stuck | adaptive，默认 manual）。 */
+  explorationTriggerMode?: ExplorationTriggerMode
+  /** 当前运行是否已挂载 prts_explore_* 工具。 */
+  hasExplorationTools?: boolean
+  /** 判定当前会话是否为受深度=1 约束的子智能体。 */
+  isSubagentSession?: (sessionId: string) => boolean
+  /** 判定当前任务是否已有运行中的探索单（有则不重复诱导发起）。 */
+  hasActiveExplorationRun?: (taskId: TaskId) => boolean
+  /** 判定当前会话是否触发了工具循环检测 / 卡死。 */
+  isStuckSession?: (sessionId: string) => boolean
 }
 
 export interface TaskWorkbenchInjection {
@@ -166,6 +177,36 @@ export function attachTaskWorkbenchInjection(
           lines.push(
             '字段核对: 若任务指定了 JSON 键名、CSV 表头或数值字段，输出必须逐字照抄顶层键名（勿改名、勿嵌套），写入后先用脚本回读核对全部键名与非空数值，无误再登记证据。',
           )
+        }
+        const triggerMode: ExplorationTriggerMode = deps.explorationTriggerMode ?? 'manual'
+        const canSuggestExploration =
+          triggerMode !== 'manual'
+          && deps.hasExplorationTools === true
+          && deps.isSubagentSession?.(sessionId) !== true
+          && deps.hasActiveExplorationRun?.(task.id) !== true
+        if (canSuggestExploration) {
+          const hasRejection = task.lastRejection !== undefined && task.lastRejection.trim() !== ''
+          if (triggerMode === 'on-stuck') {
+            const stuck =
+              deps.isStuckSession?.(sessionId) === true
+              || (evidence.length === 0 && outputs.length === 0 && steps.length >= 4)
+              || hasRejection
+            if (stuck) {
+              lines.push(
+                '探索建议(on-stuck): 当前路径已受阻或返工，可调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）并行排查根因或备选方案，再基于黑板结论收敛落盘。',
+              )
+            }
+          } else if (triggerMode === 'adaptive') {
+            const shouldSuggest =
+              evidence.length === 0
+              && outputs.length === 0
+              && (inputs.total >= 4 || steps.length >= 2 || hasRejection)
+            if (shouldSuggest) {
+              lines.push(
+                '探索建议(adaptive): 当前任务涉及多输入或多步骤排查，可先调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）并行侦察并写入黑板，再整合落盘；若直接单线可一步完成则无需扩散。',
+              )
+            }
+          }
         }
       } else if (task.phase === 'verifying') {
         lines.push(

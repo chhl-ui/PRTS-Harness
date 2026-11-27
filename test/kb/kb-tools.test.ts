@@ -16,6 +16,7 @@ import { makeTmp } from '../support/tmp.ts'
 
 interface RegisteredTool {
   name: string
+  description: string
   execute(args: unknown, exec: unknown): Promise<unknown>
 }
 
@@ -229,6 +230,37 @@ test('KB11 零命中时返回可用文档目录（支持 tags/uriPrefix 过滤�
     assert.match(missFiltered.message, /共有 1 篇可选文档/)
     assert.match(missFiltered.message, /Optics Review/)
     assert.doesNotMatch(missFiltered.message, /Cryo Guide/)
+  } finally {
+    kb.close()
+    t.cleanup()
+  }
+})
+
+test('KB12 检索命中结果与工具说明提示原样保留 [kb:<uri>#chunk-<n>] 引用格式', async () => {
+  const t = makeTmp('prts-kb-citation-hint-')
+  const kb = KbStore.open(join(t.dir, 'kb.sqlite'))
+  try {
+    kb.ingest({
+      uri: 'kb://optics/coated_lens.md',
+      title: 'Coated Lens Note',
+      sourceTrust: 'local',
+      content: '# Coating\n\nMagnesium fluoride reduces surface reflectance.',
+    })
+    const { defs, registry } = captureTools()
+    createKbTools(registry, { store: kb })
+    const search = defs.find((d) => d.name === 'prts_kb_search')!
+    const readChunk = defs.find((d) => d.name === 'prts_kb_read_chunk')!
+
+    assert.match(search.description, /\[kb:.*#chunk-0\]/)
+    assert.match(readChunk.description, /\[kb:.*#chunk-0\]/)
+
+    const hit = (await search.execute({ query: 'reflectance' }, execFor('s-cite'))) as {
+      count: number
+      message: string
+    }
+    assert.equal(hit.count, 1)
+    assert.match(hit.message, /\[kb:kb:\/\/optics\/coated_lens\.md#chunk-0\]/)
+    assert.match(hit.message, /\[引用格式提示\].*\[kb:<uri>#chunk-<n>\]/)
   } finally {
     kb.close()
     t.cleanup()

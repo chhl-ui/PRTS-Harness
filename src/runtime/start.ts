@@ -1677,6 +1677,19 @@ async function wireBootedRuntime(params: {
         workspace: o.workspace,
         maxEntries: policyBundle.workbenchMaxEntries,
         ...(policyBundle.verifyOutputKeysBeforeEvidence === true ? { verifyOutputKeysBeforeEvidence: true } : {}),
+        explorationTriggerMode: explorationPolicy.triggerMode,
+        hasExplorationTools: explorationTools !== undefined,
+        isSubagentSession: (sid) => authority.isSubagentSession(sid),
+        ...(explorationRunner === undefined
+          ? {}
+          : {
+              hasActiveExplorationRun: (tid) => explorationRunner
+                .listRuns({ taskId: tid })
+                .some((r) => r.phase === 'scout' || r.phase === 'deep' || r.phase === 'converge'),
+            }),
+        isStuckSession: (sid) => authority.auditLog
+          .query({ kinds: ['tool.loop.suspected'], limit: 50 })
+          .some((e) => e.event.kind === 'tool.loop.suspected' && e.event.sessionId === sid),
       },
     )
   const loopHint = process.env.PRTS_LOOP_HINT === 'off'

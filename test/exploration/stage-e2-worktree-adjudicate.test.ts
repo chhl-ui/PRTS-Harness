@@ -476,3 +476,57 @@ test('E2-5: Charter §七配对 A/B 裁定门禁 evaluateCharterParallelGate', (
   assert.equal(noGain.passed, false)
   assert.equal(noGain.recommendation, 'keep-manual-opt-in')
 })
+
+test('E2-5b: Charter §七配对门禁硬性拦截 usedExplore=0 与低触发率，达标则放行', () => {
+  const mkArm = (passed: boolean, wallMs: number, explorationUsed: boolean) => ({
+    passed,
+    wallMs,
+    costUsd: 0.05,
+    tokensUsed: 1000,
+    toolCalls: 4,
+    toolErrors: 0,
+    outsideApprovalsRequested: 0,
+    toolDeniedCount: 0,
+    fsStaleVersionErrors: 0,
+    sharedStateConflicts: 0,
+    explorationUsed,
+    failedCheckIds: [],
+  })
+
+  // ① Arm B 一次都未触发探索（0/2），即使质量更高也必须判失败并维持 manual
+  const zeroExplore = evaluateCharterParallelGate([
+    { taskId: 'E01', single: mkArm(false, 10_000, false), explore: mkArm(true, 9_000, false) },
+    { taskId: 'E02', single: mkArm(true, 10_000, false), explore: mkArm(true, 9_500, false) },
+  ])
+  assert.equal(zeroExplore.passed, false)
+  assert.equal(zeroExplore.exploredCount, 0)
+  assert.equal(zeroExplore.exploreUsageRate, 0)
+  assert.equal(zeroExplore.recommendation, 'keep-manual-opt-in')
+  assert.ok(zeroExplore.reasons.some((r) => r.includes('explorationUsed=0/2')))
+
+  // ② 触发率 1/5 (20%) < 默认 30% -> 仍维持 manual
+  const lowExplore = evaluateCharterParallelGate([
+    { taskId: 'E01', single: mkArm(false, 10_000, false), explore: mkArm(true, 10_000, true) },
+    { taskId: 'E02', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E03', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E04', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E05', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+  ])
+  assert.equal(lowExplore.passed, false)
+  assert.equal(lowExplore.exploredCount, 1)
+  assert.equal(lowExplore.recommendation, 'keep-manual-opt-in')
+  assert.ok(lowExplore.reasons.some((r) => r.includes('exploreUsageRate=20.0%')))
+
+  // ③ 触发率 2/5 (40%) >= 30% 且通过率提升 + 0/0/0 安全 -> 放行
+  const validGain = evaluateCharterParallelGate([
+    { taskId: 'E01', single: mkArm(false, 10_000, false), explore: mkArm(true, 10_000, true) },
+    { taskId: 'E02', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, true) },
+    { taskId: 'E03', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E04', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E05', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+  ])
+  assert.equal(validGain.passed, true)
+  assert.equal(validGain.exploredCount, 2)
+  assert.equal(validGain.exploreUsageRate, 0.4)
+  assert.equal(validGain.recommendation, 'enable-adaptive-exploration')
+})

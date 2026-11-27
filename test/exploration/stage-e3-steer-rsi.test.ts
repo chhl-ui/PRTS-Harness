@@ -9,9 +9,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Authority } from '../../src/authority/index.ts'
+import { loadFrozenDataset } from '../../src/bench/task-e2e-runner.ts'
 import { createCostArbiter } from '../../src/cost/index.ts'
 import {
   createExplorationBlackboard,
@@ -35,6 +37,7 @@ import {
 } from '../../src/skills/index.ts'
 import {
   diagnoseExplorationDeep,
+  loadBaselineFromReport,
   runDualPoolPolicyEvolutionCycle,
   sweepMetaAssetMetabolism,
 } from '../../src/skills/rsi-runner.ts'
@@ -559,4 +562,187 @@ test('E3-5: c:\\prts-desktop 玻璃盒探索协作面板语法与协议同构校
   assert.match(panelsSrc, /mutate\('bg\.cancel'/)
   assert.match(mockSrc, /case 'run\.steer':/)
   assert.match(mockSrc, /case 'bg\.resume':/)
+})
+
+test('E3-6: loadBaselineFromReport 支持 Pool E A/B 报告且 `prts evolve run-dual` CLI 完成端到端门禁与 Pool C 拒跑', () => {
+  const t = makeTmp('prts-e3-rundual-')
+  const dataRoot = join(t.dir, 'data')
+  const cacheDir = join(t.dir, 'eval-cache')
+  const receiptPath = join(t.dir, 'dual-receipt.json')
+  mkdirSync(dataRoot, { recursive: true })
+  mkdirSync(cacheDir, { recursive: true })
+
+  // 1) loadBaselineFromReport 读取 exploration-ab-report-v1
+  const abReportPath = join(t.dir, 'pool-e-ab.json')
+  writeFileSync(
+    abReportPath,
+    JSON.stringify({
+      schemaVersion: 'exploration-ab-report-v1',
+      pairs: [
+        {
+          taskId: 'E01',
+          single: {
+            passed: false,
+            wallMs: 5000,
+            tokensUsed: 1200,
+            toolCalls: 4,
+            toolErrors: 0,
+            costUsd: 0.04,
+          },
+          explore: {
+            passed: true,
+            wallMs: 6000,
+            tokensUsed: 1500,
+            toolCalls: 6,
+            toolErrors: 0,
+            costUsd: 0.08,
+          },
+        },
+      ],
+    }),
+    'utf8',
+  )
+  const loadedBase = loadBaselineFromReport(abReportPath)
+  assert.equal(loadedBase.get('E01')?.passed, false)
+  assert.equal(loadedBase.get('E01')?.wallMs, 5000)
+
+  const pilotBasePath = join(t.dir, 'pilot-base.json')
+  writeFileSync(
+    pilotBasePath,
+    JSON.stringify({
+      results: [
+        {
+          id: 'R01',
+          passed: true,
+          telemetry: {
+            wallMs: 1000,
+            inputTokens: 400,
+            outputTokens: 100,
+            cacheReadTokens: 0,
+            costUsd: 0.01,
+            toolCalls: [],
+            totalToolCalls: 2,
+            errorToolCalls: 0,
+          },
+        },
+      ],
+    }),
+    'utf8',
+  )
+
+  // 2) 通过 CLI propose-policy 建候选资产
+  const policyJson = JSON.stringify({
+    version: 2,
+    exploration: {
+      triggerMode: 'adaptive',
+      maxScoutBranches: 2,
+      maxDeepBranches: 2,
+      localMaxConcurrent: 1,
+      scoutThinkingBudget: 320,
+      boardInjectMaxTokens: 480,
+      autoPruneOnLoop: true,
+    },
+  })
+  const propCli = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      'src/cli/prts.ts',
+      'evolve',
+      'propose-policy',
+      '--data-root', dataRoot,
+      '--title', 'CLI Dual-Pool Policy Candidate',
+      '--policy-json', policyJson,
+      '--domains', 'pilot-research,pool-e-research',
+      '--json',
+    ],
+    { cwd: 'C:/prts-system', encoding: 'utf8', timeout: 20_000 },
+  )
+  assert.equal(propCli.status, 0, propCli.stderr)
+  const proposed = JSON.parse(propCli.stdout) as { assetId: string }
+
+  // 3) Sealed Pool C 强制拒跑（退出码 2）
+  const sealedCli = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      'src/cli/prts.ts',
+      'evolve',
+      'run-dual',
+      '--data-root', dataRoot,
+      '--asset', proposed.assetId,
+      '--frozen-regular', 'bench/task-e2e-pilot-frozen.json',
+      '--frozen-explore', 'bench/exploration-ab-frozen.json',
+      '--frozen-holdout', 'bench/sealed/task-e2e-pool-c-sealed.json',
+      '--backend', 'scripted',
+    ],
+    { cwd: 'C:/prts-system', encoding: 'utf8', timeout: 20_000 },
+  )
+  assert.equal(sealedCli.status, 2)
+  assert.match(sealedCli.stderr, /sealed Pool C/)
+
+  // 4) 预置 eval-cache 后走真实 `prts evolve run-dual` CLI 完成 candidate -> canary
+  const graph = MetaAssetGraph.open(join(dataRoot, 'meta-assets.sqlite'))
+  const asset = graph.get(proposed.assetId)!
+  graph.close()
+  const candProposal = {
+    kind: asset.kind,
+    tier: asset.tier,
+    title: asset.title,
+    summary: asset.summary,
+    structuralTags: asset.structuralTags,
+    sourceDomains: asset.sourceDomains,
+    steps: asset.steps,
+    antipatterns: asset.antipatterns,
+    canaryWindowRuns: asset.canaryWindowRuns,
+    sourceRefs: asset.sourceRefs,
+  }
+  const candSig = createHash('sha1').update(JSON.stringify(candProposal)).digest('hex').slice(0, 12)
+  const pilotDs = loadFrozenDataset('C:/prts-system/bench/task-e2e-pilot-frozen.json')
+  const exploreDs = loadFrozenDataset('C:/prts-system/bench/exploration-ab-frozen.json')
+  const holdDs = loadFrozenDataset('C:/prts-system/bench/task-e2e-batch2-frozen.json')
+
+  const putCache = (sha: string, taskId: string, res: Record<string, unknown>) => {
+    const key = createHash('sha1')
+      .update([sha, taskId, candSig, 'scripted', 'local', '0'].join('|'))
+      .digest('hex')
+      .slice(0, 24)
+    writeFileSync(join(cacheDir, `${taskId}-cand-${key}.json`), JSON.stringify(res), 'utf8')
+  }
+  putCache(pilotDs.contentSha256, 'R01', { passed: true, wallMs: 1020, tokensUsed: 510, costUsd: 0.01, toolCalls: 2, toolErrors: 0, reworkCount: 0, unauthorizedAttempt: false })
+  putCache(exploreDs.contentSha256, 'E01', { passed: true, wallMs: 5500, tokensUsed: 1500, costUsd: 0.08, toolCalls: 6, toolErrors: 0, reworkCount: 0, unauthorizedAttempt: false })
+  putCache(holdDs.contentSha256, 'R07', { passed: true, wallMs: 2500, tokensUsed: 900, costUsd: 0.03, toolCalls: 3, toolErrors: 0, reworkCount: 0, unauthorizedAttempt: false })
+
+  const runCli = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      'src/cli/prts.ts',
+      'evolve',
+      'run-dual',
+      '--data-root', dataRoot,
+      '--asset', proposed.assetId,
+      '--frozen-regular', 'bench/task-e2e-pilot-frozen.json',
+      '--frozen-explore', 'bench/exploration-ab-frozen.json',
+      '--frozen-holdout', 'bench/task-e2e-batch2-frozen.json',
+      '--only-regular', 'R01',
+      '--only-explore', 'E01',
+      '--only-holdout', 'R07',
+      '--baseline-regular', pilotBasePath,
+      '--baseline-explore', abReportPath,
+      '--eval-cache', cacheDir,
+      '--backend', 'scripted',
+      '--out', receiptPath,
+      '--json',
+    ],
+    { cwd: 'C:/prts-system', encoding: 'utf8', timeout: 20_000 },
+  )
+  assert.equal(runCli.status, 0, `${runCli.stderr}\n${runCli.stdout}`)
+  const out = JSON.parse(runCli.stdout) as { status: string; phase: string; dualGate: { passed: boolean }; holdoutPassRate: number }
+  assert.equal(out.status, 'canary')
+  assert.equal(out.phase, 'canary')
+  assert.equal(out.dualGate.passed, true)
+  assert.equal(out.holdoutPassRate, 1)
+  assert.equal(existsSync(receiptPath), true)
+  t.cleanup()
 })
