@@ -75,6 +75,7 @@
   - **持久化**：`<dataRoot>/exploration.sqlite`（WAL 模式，纳入 `archive.ts` 与 `backup.ts` 校验）。重启时未终结 `running` 置 `interrupted`，**绝不静默重放**。
   - **F1 挂起不吊销会话**：`blocked` / `interrupted` 销毁内存活 `agent` 句柄但**不调 `releaseSession`**，直至进入终态才释放，以便 `bg.resume` 经 `agents.resume({ resumeSessionId })` 原地续跑。
   - **F2 统一工厂**：`subtask.ts`、`background-actors.ts`、`exploration/runner.ts` 共用 `createWorkerAgent`（`src/runtime/worker-agent.ts`）统一收窄工具与 `reasoningEffort`。
+  - **执行资源租约顺序**：`background-actors.ts` 与 `exploration/runner.ts` 统一经 `src/runtime/execution/resource-broker.ts` 获取 worker 资源；先等 `LocalGpuMutex`，拿到 GPU 后才占 `CostArbiter` lane，墙钟截止会中断 GPU 排队并在 worker 启动前重算剩余执行预算。探索分支持久化 `queueWaitMs` / `resourceWaitMs` / `setupMs` / `executionMs`，Pool E A/B 报告经 `explorationBranches` 透传这些计时。
   - **F5 会话 ID 前缀**：探索分支与后台作业统一复用 `planSubtask` 生成 `subtask-` 前缀，避免误触发主会话沉默预算、GPU 锁或 `/sessions` 统计。
   - **F7 哨兵分桶**：`closure-sentinel.ts` 按 `primary` / `subagent` 分桶计算 `cache-hit-drop`，剔除子会话首步冷启动样本防误杀 `canary`。
   - **瞬态注入与污点**：共享黑板通过 `ephemeral-tail.ts` 的 `explore-board-` 瞬态链注入（不写入 `session.v4.jsonl`），且 `external` 污点单调传染。
