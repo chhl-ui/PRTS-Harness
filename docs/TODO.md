@@ -2,7 +2,7 @@
 
 > 详细判据与恢复命令见 [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md)；已闭环历史记录与审计详录见 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)；探索架构设计见 [`design-long-task-exploration-2026-11-26.md`](design-long-task-exploration-2026-11-26.md)。
 >
-> 最后更新：**2026-11-27**（Stage E0–E3 长任务扩散探索引擎、Pool E 冻结基准、双池 Pareto 进化与 `prts-desktop` 探索面板代码/单测全部落地；分层测试运行器 `scripts/run-tests.mjs` 落地，全量 **316 文件 / 1630 用例 0 失败**，`npm run typecheck` 0 错误；Stage E2 Pool E 真实模型配对 A/B 待实跑自证）。
+> 最后更新：**2026-11-27**（Stage E0–E3 长任务扩散探索引擎、Pool E 冻结基准、双池 Pareto 进化与 `prts-desktop` 探索面板代码/单测全部落地；分层测试运行器 `scripts/run-tests.mjs` 落地，全量 **316 文件 / 1630 用例 0 失败**，`npm run typecheck` 0 错误；Stage E2 `Pool E` 本机 `sage-a1.5-q4` 首轮配对 A/B 已跑完——门禁形式 `50%→60%` PASS 但 `usedExplore=0/10`，仍维持手动模式待真实多分支验证）。
 
 ---
 
@@ -50,7 +50,7 @@
   - `ExplorationStore`（`<dataRoot>/exploration.sqlite`）、`createWorkerAgent`（F2）、`resolveTaskIdForSession` 父任务预算归集（F4）、挂起态不吊销会话 + `bg.resume` 原地续跑（F1）、分桶哨兵防误杀（F7）；
   - `src/exploration/`（Scout→Deep-Dive→Converge 探索引擎、强类型共享黑板 + 污点单调传染、`explore-board-` 瞬态尾块、git `worktree` 写隔离、Clean-Room 交叉盲验与 `Promotion Gate`、9 个 `prts_explore_*`/`prts_board_*` 工具，总工具面 43 个）；
   - `bench/exploration-ab-frozen.json`（Pool E 冻结基准，10 题）与 `npm run verify:e2:ab`、双池 Pareto 进化周期 + `prts evolve diagnose --deep`、`agent.steer()` 活体引导、Windows PowerShell 5.1 → `pwsh.exe` 迁移（`909d268`）及 `prts-desktop` 第 9 面板「探索与协作」（`Ctrl+9`）。
-  - **局限**：Stage E0–E3 单元测试全部通过，但 **Stage E2 `Pool E` 真实模型配对 A/B 尚未在真机模型上实跑**。
+  - **Stage E2 `Pool E` 首轮本地配对 A/B（2026-11-27，`sage-a1.5-q4`，`$0.00`）**：`single 5/10 (50.0%) → explore 6/10 (60.0%)`（`delta=+10.0pp`、中位耗时 `164.5s→169.8s`、`conflicts=0 / unauth=0 / stale=0`），`evaluateCharterParallelGate` 形式裁定 PASS；但 **10 题 Explore 臂均未实际调用 `prts_explore_start`（`usedExplore=0/10`，模型自主选择单线执行）**，故该 `+10pp` 属单线采样方差而非多分支自证，仍维持 `manual` 模式（证据 `C:/prts-benchmark/exploration-ab-2026-11-27/pool-e-ab-local.json`）。
 - **分层测试运行器重构（2026-11-27）**：新增 `scripts/run-tests.mjs`（Tier 1 并行 307 文件 + Tier 2 串行 OS/PTY/沙箱 9 文件，含 `taskkill /T` 超时清理），消除 Windows ConPTY / AppContainer 并发竞态；全量 **316 文件 / 1630 用例 0 失败**（`test:unit` 1579/1579、`test:os` 51/51），`npm run typecheck` 0 错误。
 
 ---
@@ -69,7 +69,7 @@
 
 > 2026-11 月度已闭环的历史专项、G2 缺口、DSH 升级踩坑与 env 守卫审计详录已完整归档至 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)。
 
-- [ ] **Stage E2 `Pool E` 真实模型配对 A/B 自证与 `Gen 0→1` 进化闭环**：启动本地 `llama-sage-q4`（`:18080`）跑通 `npm run verify:e2:ab -- --backend local`（对比单智能体 vs 扩散探索在 `bench/exploration-ab-frozen.json` 10 题上的成功率、耗时与零越权），再跑 `prts evolve run --pool E` 验证双池 Pareto 门禁（`Pool A/B` 防误触发 + `Pool E` 能力增益）。
+- [ ] **Stage E2 `Pool E` 真实多分支扇出 A/B 自证与 `Gen 0→1` 进化闭环**：2026-11-27 首轮 `sage-a1.5-q4` 配对 A/B 形式门禁已过（`50%→60%`、`0/0/0`），但因 `DEFAULT_EXPLORATION_PROMPT_SUFFIX` 为可选引导，10 题 Explore 臂均走单线（`usedExplore=0/10`），尚不能自证多分支扩散增益（同时 `E09`/`E10` 暴露仅卡 `text:out/*.json`）。下一步须用强制/显式触发策略（或云端 DeepSeek 配对验证）实测**真实调用 `prts_explore_start` / 黑板 / 盲验**时的 A/B 净增益，并跑通 `prts evolve run --pool E` 双池 Pareto 进化；在此之前保持 `triggerMode='manual'`。
 - [ ] **观察 `ast-a9ff9088`（`canary` L2 `PolicyBundle`）代谢晋升**：真实使用满 `canaryWindowRuns=3` 后执行 `prts evolve sweep` 核验晋升 `active` 与哨兵护栏表现。
 - [ ] **`T0-a` 7 天真实试用与 `A12` / `V1-07/12/13/16` 核销**：定期运行只读报表 `npm run trial:report` 追踪进度（2026-11-27 实测：活跃日历天 `10/7`、主动留痕 `26` 条、`verifier` 经验事实 `1/20`、驳回后修复轨迹 `0/5`、当前费用因本地零计费显示 `$0.00`）。
 - [ ] **V1-17 检索基线与无限上下文 P2 后续**：479 题检索硬门禁维持 `45.1 / 27.1 / 0.2806`（p95 ≤ 1s）。P1 四路线与摘要腿已证伪（[`design-unbounded-context-2026-11-14.md`](design-unbounded-context-2026-11-14.md) §11.5–11.7）；后续重心在写入表示（事实/心智卡抽取、偏好专项与 50 题级 QA 评测）。
