@@ -35,6 +35,7 @@ import {
 } from '../runtime/episode-recorder.ts'
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
+import type { ExplorationBranchTimingTelemetry, ExplorationBudgetTelemetry } from './exploration-telemetry.ts'
 import { evaluateBatch2TaskOutcome, materializeBatch2Fixtures, sha256File } from './task-e2e-batch2-verifier.ts'
 import { evaluateDeclarativeTaskOutcome, materializeDeclarativeFixtures } from './task-e2e-declarative-verifier.ts'
 import { evaluateTaskOutcome, materializeTaskFixtures } from './task-e2e-verifier.ts'
@@ -136,6 +137,55 @@ export function configureE2EEnvironment(opts: {
 
 async function* linesOf(items: readonly string[]): AsyncGenerator<string> {
   for (const item of items) yield item
+}
+
+interface ExplorationRunnerTelemetrySource {
+  listRuns(): Array<{ runId: string }>
+  getRunStatus(runId: string): {
+    run: { budget: ExplorationBudgetTelemetry }
+    branches: Array<{
+      branchId: string
+      role: string
+      status: string
+      createdAtMs?: number
+      startedAtMs?: number
+      finishedAtMs?: number
+      errorCode?: string
+      queueWaitMs?: number
+      resourceWaitMs?: number
+      setupMs?: number
+      executionMs?: number
+    }>
+  } | undefined
+}
+
+/** 从探索持久化状态提取自包含报告遥测；临时 dataRoot 删除后仍可复盘生效预算与分支生命周期。 */
+export function collectExplorationBranchTelemetry(
+  explorationRunner: ExplorationRunnerTelemetrySource,
+): ExplorationBranchTimingTelemetry[] {
+  const out: ExplorationBranchTimingTelemetry[] = []
+  for (const run of explorationRunner.listRuns()) {
+    const snap = explorationRunner.getRunStatus(run.runId)
+    if (snap === undefined) continue
+    for (const branch of snap.branches) {
+      out.push({
+        runId: run.runId,
+        branchId: branch.branchId,
+        role: branch.role,
+        status: branch.status,
+        ...(branch.createdAtMs === undefined ? {} : { createdAtMs: branch.createdAtMs }),
+        ...(branch.startedAtMs === undefined ? {} : { startedAtMs: branch.startedAtMs }),
+        ...(branch.finishedAtMs === undefined ? {} : { finishedAtMs: branch.finishedAtMs }),
+        ...(branch.errorCode === undefined ? {} : { errorCode: branch.errorCode }),
+        budget: { ...snap.run.budget },
+        ...(branch.queueWaitMs === undefined ? {} : { queueWaitMs: branch.queueWaitMs }),
+        ...(branch.resourceWaitMs === undefined ? {} : { resourceWaitMs: branch.resourceWaitMs }),
+        ...(branch.setupMs === undefined ? {} : { setupMs: branch.setupMs }),
+        ...(branch.executionMs === undefined ? {} : { executionMs: branch.executionMs }),
+      })
+    }
+  }
+  return out
 }
 
 export interface RunE2ETaskOptions {
@@ -438,33 +488,9 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
 
     const loopSuspectedCount = app.authority.auditLog.query({ kinds: ['tool.loop.suspected'], limit: 100 }).length
     const auditDeniedCount = app.authority.auditLog.query({ kinds: ['tool.denied'], limit: 100 }).length
-    const explorationBranches: Array<{
-      runId: string
-      branchId: string
-      role: string
-      status: string
-      queueWaitMs?: number
-      resourceWaitMs?: number
-      setupMs?: number
-      executionMs?: number
-    }> = []
-    if (app.explorationRunner !== undefined) {
-      for (const run of app.explorationRunner.listRuns()) {
-        const snap = app.explorationRunner.getRunStatus(run.runId)
-        for (const branch of snap?.branches ?? []) {
-          explorationBranches.push({
-            runId: run.runId,
-            branchId: branch.branchId,
-            role: branch.role,
-            status: branch.status,
-            ...(branch.queueWaitMs === undefined ? {} : { queueWaitMs: branch.queueWaitMs }),
-            ...(branch.resourceWaitMs === undefined ? {} : { resourceWaitMs: branch.resourceWaitMs }),
-            ...(branch.setupMs === undefined ? {} : { setupMs: branch.setupMs }),
-            ...(branch.executionMs === undefined ? {} : { executionMs: branch.executionMs }),
-          })
-        }
-      }
-    }
+    const explorationBranches = app.explorationRunner === undefined
+      ? []
+      : collectExplorationBranchTelemetry(app.explorationRunner)
     const telemetry = {
       settled: lastSettled, wallMs, toolCalls,
       totalToolCalls: toolCalls.length,

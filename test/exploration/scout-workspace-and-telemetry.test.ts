@@ -7,6 +7,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Authority, cap } from '../../src/authority/index.ts'
 import { summarizeArmOutcome } from '../../src/bench/exploration-ab-runner.ts'
+import { collectExplorationBranchTelemetry } from '../../src/bench/task-e2e-runner.ts'
 import {
   createExplorationBlackboard,
   createExplorationRunner,
@@ -256,19 +257,63 @@ test('T3: summarizeArmOutcome 保留 errorByTool 与带 sessionId 的 errorSampl
   })
 })
 
-test('T4: summarizeArmOutcome 保留探索分支 queue/resource/setup/execution 计时', () => {
+test('T4: summarizeArmOutcome 保留探索分支生效预算、时间戳与 queue/resource/setup/execution 计时', () => {
   const explorationBranches = [
     {
       runId: 'exp-1',
       branchId: 'b1',
       role: 'scout',
       status: 'completed',
+      createdAtMs: 1_000,
+      startedAtMs: 1_130,
+      finishedAtMs: 2_050,
+      errorCode: 'wall-clock-exceeded',
+      budget: {
+        maxBranches: 4,
+        maxConcurrent: 2,
+        maxRoundsPerBranch: 6,
+        maxTotalCostUsd: 0.5,
+        maxWallMs: 300_000,
+      },
       queueWaitMs: 3,
       resourceWaitMs: 120,
       setupMs: 8,
       executionMs: 900,
     },
   ]
+  const collected = collectExplorationBranchTelemetry({
+    listRuns: () => [{ runId: 'exp-1' }],
+    getRunStatus: (runId: string) => runId === 'exp-1'
+      ? {
+        run: {
+          budget: {
+            maxBranches: 4,
+            maxConcurrent: 2,
+            maxRoundsPerBranch: 6,
+            maxTotalCostUsd: 0.5,
+            maxWallMs: 300_000,
+          },
+        },
+        branches: [
+          {
+            branchId: 'b1',
+            role: 'scout',
+            status: 'completed',
+            createdAtMs: 1_000,
+            startedAtMs: 1_130,
+            finishedAtMs: 2_050,
+            errorCode: 'wall-clock-exceeded',
+            queueWaitMs: 3,
+            resourceWaitMs: 120,
+            setupMs: 8,
+            executionMs: 900,
+          },
+        ],
+      }
+      : undefined,
+  })
+  assert.deepEqual(collected, explorationBranches)
+
   const summary = summarizeArmOutcome({
     passed: true,
     failedChecks: [],

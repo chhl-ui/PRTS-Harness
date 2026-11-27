@@ -18,6 +18,9 @@ import {
   type E2EBackend,
   type E2ESandbox,
 } from './task-e2e-runner.ts'
+import type { ExplorationBranchTimingTelemetry } from './exploration-telemetry.ts'
+
+export type { ExplorationBranchTimingTelemetry } from './exploration-telemetry.ts'
 
 export type ExplorePromptMode = 'optional' | 'guided' | 'forced'
 
@@ -45,17 +48,6 @@ export interface ArmRunErrorSample {
   name: string
   sessionId?: string
   errorSnippet: string
-}
-
-export interface ExplorationBranchTimingTelemetry {
-  runId: string
-  branchId: string
-  role: string
-  status: string
-  queueWaitMs?: number
-  resourceWaitMs?: number
-  setupMs?: number
-  executionMs?: number
 }
 
 export interface ArmRunTelemetrySummary {
