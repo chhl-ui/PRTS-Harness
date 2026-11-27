@@ -2,7 +2,7 @@
 
 > 详细判据与恢复命令见 [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md)；已闭环历史记录与审计详录见 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)；探索架构设计见 [`design-long-task-exploration-2026-11-26.md`](design-long-task-exploration-2026-11-26.md)。
 >
-> 最后更新：**2026-11-27**（Stage E0–E3 长任务扩散探索引擎、Pool E 冻结基准、双池 Pareto 进化与 `prts-desktop` 探索面板代码/单测全部落地；分层测试运行器 `scripts/run-tests.mjs` 落地，全量 **316 文件 / 1630 用例 0 失败**，`npm run typecheck` 0 错误；Stage E2 `Pool E` 本机 `sage-a1.5-q4` 首轮配对 A/B 已跑完——门禁形式 `50%→60%` PASS 但 `usedExplore=0/10`，仍维持手动模式待真实多分支验证）。
+> 最后更新：**2026-11-27**（完成 Stage E0–E3 Phase 1 门禁/接线/引用/`run-dual` 加固，全量 **317 文件 / 1638 用例 0 失败**，`npm run typecheck` 0 错误；`Pool E` 本机 `sage-a1.5-q4` 第二轮 `guided` 配对 A/B 验证 KB 引用修复后单智能体基线升至 **`8/10 (80.0%)`**、`usedExplore=6/10`，探索组受单卡串行 240s 墙钟上限与分支工具报错拖累降至 `4/10 (40.0%)`，L0 门禁正确判定 `keep-manual-opt-in`，维持 `triggerMode='manual'`）。
 
 ---
 
@@ -50,8 +50,11 @@
   - `ExplorationStore`（`<dataRoot>/exploration.sqlite`）、`createWorkerAgent`（F2）、`resolveTaskIdForSession` 父任务预算归集（F4）、挂起态不吊销会话 + `bg.resume` 原地续跑（F1）、分桶哨兵防误杀（F7）；
   - `src/exploration/`（Scout→Deep-Dive→Converge 探索引擎、强类型共享黑板 + 污点单调传染、`explore-board-` 瞬态尾块、git `worktree` 写隔离、Clean-Room 交叉盲验与 `Promotion Gate`、9 个 `prts_explore_*`/`prts_board_*` 工具，总工具面 43 个）；
   - `bench/exploration-ab-frozen.json`（Pool E 冻结基准，10 题）与 `npm run verify:e2:ab`、双池 Pareto 进化周期 + `prts evolve diagnose --deep`、`agent.steer()` 活体引导、Windows PowerShell 5.1 → `pwsh.exe` 迁移（`909d268`）及 `prts-desktop` 第 9 面板「探索与协作」（`Ctrl+9`）。
-  - **Stage E2 `Pool E` 首轮本地配对 A/B（2026-11-27，`sage-a1.5-q4`，`$0.00`）**：`single 5/10 (50.0%) → explore 6/10 (60.0%)`（`delta=+10.0pp`、中位耗时 `164.5s→169.8s`、`conflicts=0 / unauth=0 / stale=0`），`evaluateCharterParallelGate` 形式裁定 PASS；但 **10 题 Explore 臂均未实际调用 `prts_explore_start`（`usedExplore=0/10`，模型自主选择单线执行）**，故该 `+10pp` 属单线采样方差而非多分支自证，仍维持 `manual` 模式（证据 `C:/prts-benchmark/exploration-ab-2026-11-27/pool-e-ab-local.json`）。
-- **分层测试运行器重构（2026-11-27）**：新增 `scripts/run-tests.mjs`（Tier 1 并行 307 文件 + Tier 2 串行 OS/PTY/沙箱 9 文件，含 `taskkill /T` 超时清理），消除 Windows ConPTY / AppContainer 并发竞态；全量 **316 文件 / 1630 用例 0 失败**（`test:unit` 1579/1579、`test:os` 51/51），`npm run typecheck` 0 错误。
+  - **Stage E2 `Pool E` 首轮（`optional`）与第二轮（`guided`）本地配对 A/B（2026-11-27，`sage-a1.5-q4`，`$0.00`）**：
+    - 首轮（`optional`）：`single 5/10 (50.0%) → explore 6/10 (60.0%)`，`conflicts=0 / unauth=0 / stale=0`，但 `usedExplore=0/10`（全部单线采样方差）。
+    - **Phase 1 加固**（已完成并入库）：L0 `evaluateCharterParallelGate` 强制校验 `exploredCount > 0 && exploreUsageRate >= 0.3`；`explorationPolicy.triggerMode`（`manual | on-stuck | adaptive`）接通工作台瞬态尾块（`task-workbench-inject.ts`）；`kb-tools.ts` 增加 `[kb:<uri>#chunk-<n>]` 原样保留指引；新增 `prts evolve run-dual` 双池 Pareto CLI 入口。全量测试 **317 文件 / 1638 用例 0 失败**。
+    - 第二轮（`guided`，证据 `C:/prts-benchmark/exploration-ab-2026-11-27-v2/pool-e-ab-guided.json`）：KB 引用修复生效，**`E09`、`E10` 双臂 100% PASS**，推动 `single` 基线升至 **`8/10 (80.0%)`**（中位 162.5s，`E01/E02/E04/E06/E07/E08/E09/E10` 全过）；Explore 臂 **`usedExplore=6/10 (60.0%)`**（`E02/E03/E04/E06/E07/E08`），`conflicts=0 / unauth=0 / stale=0`，但上述 6 题在单卡 GPU 串行（父 + 2 Scout 同占 `240s` 预算）及分支工具报错（`err=3..8`）下全部 `240.2s` 超时，Explore 通过率 **`4/10 (40.0%)`**（中位 240.2s，`delta=-40.0pp`），门禁严格裁定 **`keep-manual-opt-in`**（诚实负结果：本地单卡 240s 预算下多分支串行不如强单智能体，维持 `triggerMode='manual'`）。
+- **分层测试运行器重构（2026-11-27）**：新增 `scripts/run-tests.mjs`（Tier 1 并行 308 文件 + Tier 2 串行 OS/PTY/沙箱 9 文件，含 `taskkill /T` 超时清理），消除 Windows ConPTY / AppContainer 并发竞态；全量 **317 文件 / 1638 用例 0 失败**（`test:unit` 1587/1587、`test:os` 51/51），`npm run typecheck` 0 错误。
 
 ---
 
@@ -69,7 +72,7 @@
 
 > 2026-11 月度已闭环的历史专项、G2 缺口、DSH 升级踩坑与 env 守卫审计详录已完整归档至 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)。
 
-- [ ] **Stage E2 `Pool E` 真实多分支扇出 A/B 自证与 `Gen 0→1` 进化闭环**：2026-11-27 首轮 `sage-a1.5-q4` 配对 A/B 形式门禁已过（`50%→60%`、`0/0/0`），但因 `DEFAULT_EXPLORATION_PROMPT_SUFFIX` 为可选引导，10 题 Explore 臂均走单线（`usedExplore=0/10`），尚不能自证多分支扩散增益（同时 `E09`/`E10` 暴露仅卡 `text:out/*.json`）。下一步须用强制/显式触发策略（或云端 DeepSeek 配对验证）实测**真实调用 `prts_explore_start` / 黑板 / 盲验**时的 A/B 净增益，并跑通 `prts evolve run --pool E` 双池 Pareto 进化；在此之前保持 `triggerMode='manual'`。
+- [ ] **Stage E2/E3 真实多分支净增益定位与策略进化（当前维持 `triggerMode='manual'`）**：Phase 1 已补齐 L0 `usedExplore` 硬门禁、`triggerMode` 瞬态工作台接线、`kb-tools` 引用保留指引及 `prts evolve run-dual` CLI。第二轮本地 `guided` 实测证伪了「单卡 240s 预算下开 2 路 Scout 有净增益」（`single 80%` vs `explore 40%`，6 次 `usedExplore=true` 全部 `240.2s` 超时且含 `err=3..8`）。后续若需解锁 `adaptive`：需先①排查探索子分支 `err=3..8` 报错源并决定是否放宽本地探索墙钟预算 / 只在单线卡住（如 `E03`/`E05`）介入，或②用少量云端 DeepSeek 并发对照验证多路并发收益，通过后再用 `prts evolve run-dual` 推进 `Gen 0→1`。在此之前依 Charter §七严格保持 `triggerMode='manual'`，并推进 Phase 2（`prts-desktop` 面板 9 实机联调）。
 - [ ] **观察 `ast-a9ff9088`（`canary` L2 `PolicyBundle`）代谢晋升**：真实使用满 `canaryWindowRuns=3` 后执行 `prts evolve sweep` 核验晋升 `active` 与哨兵护栏表现。
 - [ ] **`T0-a` 7 天真实试用与 `A12` / `V1-07/12/13/16` 核销**：定期运行只读报表 `npm run trial:report` 追踪进度（2026-11-27 实测：活跃日历天 `10/7`、主动留痕 `26` 条、`verifier` 经验事实 `1/20`、驳回后修复轨迹 `0/5`、当前费用因本地零计费显示 `$0.00`）。
 - [ ] **V1-17 检索基线与无限上下文 P2 后续**：479 题检索硬门禁维持 `45.1 / 27.1 / 0.2806`（p95 ≤ 1s）。P1 四路线与摘要腿已证伪（[`design-unbounded-context-2026-11-14.md`](design-unbounded-context-2026-11-14.md) §11.5–11.7）；后续重心在写入表示（事实/心智卡抽取、偏好专项与 50 题级 QA 评测）。

@@ -1,6 +1,6 @@
 # PRTS 长任务扩散探索与协作架构设计（含非参数 RSI 双向闭环）（2026-11-26）
 
-> **状态**：Stage E0–E3 代码与单元测试已落地（`424213e`..`65cb78b` + `prts-desktop` `76b8cff`）；2026-11-27 首轮本地 `sage-a1.5-q4` `Pool E` A/B 形式门禁 PASS（`50%→60%`、`0/0/0`），但 `usedExplore=0/10` 尚未触发真实多分支扇出，仍维持 `manual` 待强制多分支对照实测
+> **状态**：Stage E0–E3 代码、Phase 1 门禁/接线/引用/`run-dual` 加固及 **317 文件 / 1638 用例**单测全绿；2026-11-27 `Pool E` 本地 `sage-a1.5-q4` `guided` 第二轮实测（`usedExplore=6/10`，`E09/E10` KB 引用修复双通，但 Explore 受单卡串行 240s 上限与 `err=3..8` 降至 `40%` vs Single `80%`），L0 门禁正确判定 `keep-manual-opt-in`，严格维持 `triggerMode='manual'`
 > **上位依据**：
 > - `docs/reference/PRTS-PROJECT-CHARTER-2026-10-09.md`（§五.4 负结果留存、§七 单智能体优先与并行自证铁律、`C04 / C05 / C06 / C08 / C12`、`A01 / A04 / A06 / A07 / A10 / A11 / A12`）
 > - `docs/reference/PRTS-ARCHITECTURE-REQUIREMENTS-2026-10-29.md`（§4.2 权限归属与插件信任分级、§5.3 子任务隔离与稳定前缀硬约束、§5.4 非参数进化与不可进化对象、§7 `V1-09 / V1-10 / V1-12 / V1-16`）
@@ -334,7 +334,16 @@ export interface ExplorationPolicyConfig {
 | **Stage E0 · 底座加固与预算/续跑补漏** | 1. `src/runtime/ledger-wiring.ts`：引入 `resolveTaskIdForSession`，子/后台用量归集至父任务（判非终态、超限联动停分支）；<br/>2. 抽离共享 `createWorkerAgent` 统一接入 `applySubtaskToolPolicy` 与分角色 `reasoningEffort`；<br/>3. `src/runtime/background-actors.ts` + `src/exploration/store.ts`（`bg_jobs`）：WAL 持久化、重启置 `interrupted`、修复 F1（挂起不提前 `releaseSession`）与 `bg.resume` 原地续跑；<br/>4. `src/runtime/closure-sentinel.ts`：按 `primary`/`subagent` 分桶防误杀；`evolution-scheduler.ts` 让路后台长任务；<br/>5. `owner-query.ts` / `owner-mutate.ts` 接入 `background` 与 `bg.cancel`/`bg.resume`；接入分支级 `ToolLoopGuard` 早停。 | - `npm run typecheck`、既有 `1610` 项单测、`verify:a06`（20/20）、`verify:a10`（10+10）零退化；<br/>- 新增先红后绿回归：① 子会话花销触发父任务 `maxCostUsd` 边界熔断；② 后台作业 `SIGKILL` 重启不丢失、不静默重放；③ `blocked` 动作卡经 `bg.resume` 原地续跑成功，且挂起期无活句柄、终态必释放；④ 后台 Actor 工具集受 `PolicyBundle` 收窄；⑤ 3 个冷启动子会话不误触发 `canary` 回滚。 |
 | **Stage E1 · 探索引擎与共享黑板最小闭环** | 新增 `src/exploration/`（`store.ts` / `blackboard.ts` / `runner.ts` / `promote.ts` / `tools.ts`）；接入 `ephemeral-tail.ts`（`explore-board-`）、`assembly.ts`、`meta-asset-inject.ts`（分支级 `(taskId, branchId)` 归因）、`episode-recorder.ts`（`exploration_episode_links`）与 `archive.ts`/`backup.ts`。 | - 安全负向测试全绿：① 黑板 `external` 污点单调传染不可洗白；② 子分支禁写主工作区、屏蔽全局 Grant、禁再开探索（深度 = 1）；③ 超支数/超预算硬熔断；④ 多分支共享父任务时单分支 `blocked` 不牵连健康兄弟分支；<br/>- Scripted LLM 端到端跑通 Scout → Deep-Dive → Converge + 负结果留存；<br/>- `explore-board-` 不写入 `session.v4.jsonl`。 |
 | **Stage E2 · Worktree 隔离、交叉盲验与 A/B 自证基准** | 1. `src/exploration/worktree.ts`：git `worktree` 写隔离 + `prematerializeLocalWriteGrant` + `.git` 只读防护；<br/>2. 接入 `clean-room-verifier.ts` 多分支同基准交叉盲验对比矩阵与 `Promotion Gate`；<br/>3. 冻结困难长任务基准集 `bench/exploration-ab-frozen.json`（`Pool E`，8–10 题：科研多方案数值/光学 4 题 + 多模块重构排错 4 题 + 跨文献综合研判 2 题）。 | **【待验证假设 · Charter §七准入门禁】**<br/>同模型、同总预算上限下配对对比「单智能体」vs「扩散探索协作」：<br/>- 证明**成功率/解质量严格提升**，或**同等质量下端到端耗时显著下降**；<br/>- 共享状态冲突 = `0`、越权 = `0`、`FS_STALE_VERSION` = `0`、本机 GPU 零 OOM/TDR。 |
-| **Stage E3 · 活体引导、桌面协作台与 RSI 闭环** | 1. 接入 `agent.steer()` 实现主会话与博士中段引导；<br/>2. `C:\prts-desktop` 玻璃盒新增「探索树 / 黑板 / 动作卡续跑 / 分支对比晋升」面板；<br/>3. `PolicyBundle.exploration` 接入 `MetaAssetGraph` + 双池 Pareto 门禁（`Pool A/B` 防误触发 + `Pool E` 能力增益）+ `prts evolve diagnose --deep`。 | - 桌面 E2E 交互验证（State-First 直操 < 50ms、回执一致）；<br/>- `PolicyBundle.exploration` L0 边界裁剪单测全绿；<br/>- 完成一次探索策略 `Gen 0 → Gen 1` 门禁闭环且全量 `npm test` / `verify:charter` 全绿。 |
+| **Stage E3 · 活体引导、桌面协作台与 RSI 闭环** | 1. 接入 `agent.steer()` 实现主会话与博士中段引导；<br/>2. `C:\prts-desktop` 玻璃盒新增「探索树 / 黑板 / 动作卡续跑 / 分支对比晋升」面板；<br/>3. `PolicyBundle.exploration`（含 `triggerMode` 工作台瞬态接线）接入 `MetaAssetGraph` + 双池 Pareto 门禁（`Pool A/B` 防误触发 + `Pool E` 能力增益）+ `prts evolve diagnose --deep` + `prts evolve run-dual`。 | - 桌面 E2E 交互验证（State-First 直操 < 50ms、回执一致）；<br/>- `PolicyBundle.exploration` L0 边界裁剪与 `run-dual` CLI 单测全绿；<br/>- 完成一次探索策略 `Gen 0 → Gen 1` 门禁闭环且全量 `npm test` / `verify:charter` 全绿。 |
+
+---
+
+## §6.1 `Pool E` 实测对照与诚实负结果记录（2026-11-27，`sage-a1.5-q4`，`$0.00`）
+
+| 轮次 | `exploreMode` | Single 通过率 (中位耗时) | Explore 通过率 (中位耗时) | `usedExplore` | 安全（冲突/越权/stale） | Charter §七裁定与归因 |
+| --- | --- | --- | --- | --- | --- | --- |
+| v1 (`pool-e-ab-local.json`) | `optional` | `5/10 (50.0%)` (164.5s) | `6/10 (60.0%)` (169.8s) | `0/10 (0%)` | `0 / 0 / 0` | 门禁修补前形式通过但 0 次触发探索；`E09/E10` 卡 `[kb:...]` 标签格式。 |
+| **v2 (`pool-e-ab-guided.json`)** | **`guided`** | **`8/10 (80.0%)` (162.5s)** | **`4/10 (40.0%)` (240.2s)** | **`6/10 (60.0%)`** | **`0 / 0 / 0`** | **KEEP MANUAL (`passed=false`)**：① `kb-tools` 引用指引使 `E09/E10` 双臂 100% PASS（Single 升至 80%）；② 6 次触发探索的臂（`E02/E03/E04/E06/E07/E08`）全部在单卡串行 240s 预算下超时且出现 `err=3..8`；证明在本地单卡 240s 约束下默认自适应扩散为负收益，门禁拦截有效，维持 `triggerMode='manual'`。 |
 
 ---
 
