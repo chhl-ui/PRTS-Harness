@@ -41,6 +41,7 @@
   - **装配窗口取 `min(配置, 后端上报 n_ctx)`**：`parseBackendMaxContext` / `clampContextWindow` 在 `boot()` 前把收紧值写回 `DSH_CONTEXT_WINDOW`，确保 DSH 与 PRTS 预算同源。
   - **重要避坑**：本地 `llama-server` 保持默认参数，**不要裸传 `-np 1`**（会导致 `kv_unified='false'` 并触发 CUDA 非法访存）；多会话并发由 `LocalGpuMutex` 串行保护前台对话。
   - **嵌入默认只用 CPU**：`OllamaEmbedder` 的 `gpuLayers` 默认 `0`（避免 WDDM 下与本地生成模型争抢显存），由 `PRTS_EMBED_GPU_LAYERS` 放开。
+  - **DSH endpoint 级路由只读 spike（2026-11-28）**：`@deepseek-ai/dsh-llm` 的 `LlmRuntime.registerAdapter(providers, adapter)` 支持一个 adapter 注册多个 provider route，注册句柄支持 `replace()`；`AgentOptions.provider` 是精确 provider route。`@deepseek-ai/dsh-llm-deepseek` 暴露 `DeepSeekAdapter` 与 `registerDeepSeekProvider`，但当前使用的 `dsh-llm-deepseek-api-key` 插件把 provider 固定为 `deepseek-official`；`DeepSeekAdapter` 的 `options/connect` 回调也不接收 provider 参数，不能靠一个实例按 provider 安全多路复用 endpoint。可行方向是为不同 endpoint 注册独立 adapter/provider route，并把 route 显式穿透到 PRTS worker/branch 创建、上下文窗口、费用与 GPU 记账；不得用回合中修改全局 `DEEPSEEK_BASE_URL` 做混合路由。
 
 ---
 
@@ -76,6 +77,7 @@
   - **F1 挂起不吊销会话**：`blocked` / `interrupted` 销毁内存活 `agent` 句柄但**不调 `releaseSession`**，直至进入终态才释放，以便 `bg.resume` 经 `agents.resume({ resumeSessionId })` 原地续跑。
   - **F2 统一工厂**：`subtask.ts`、`background-actors.ts`、`exploration/runner.ts` 共用 `createWorkerAgent`（`src/runtime/worker-agent.ts`）统一收窄工具与 `reasoningEffort`。
   - **执行资源租约顺序**：`background-actors.ts` 与 `exploration/runner.ts` 统一经 `src/runtime/execution/resource-broker.ts` 获取 worker 资源；先等 `LocalGpuMutex`，拿到 GPU 后才占 `CostArbiter` lane，墙钟截止会中断 GPU 排队并在 worker 启动前重算剩余执行预算。探索分支持久化 `queueWaitMs` / `resourceWaitMs` / `setupMs` / `executionMs`，Pool E A/B 报告经 `explorationBranches` 透传这些计时。
+  - **Pool E 分段计时首诊（2026-11-28，本地 `sage-a1.5-q4`，`E02/E03/E06` guided）**：`resourceWaitMs` 全为 `0`、`setupMs` 仅 `4–5ms`，本轮没有证据支持先改 GPU 租约粒度或先做云端路由；耗时与失败主要来自串行准入、预算错配和分支执行行为。E02 b2 因 `maxConcurrent=1` 排队 `45.7s` 后撞默认 `90s` 分支超时，b1 被 `tool-loop-suspected:read:5` 剪掉；E03 模型选择 `maxWallMs=60000` 导致 b2 未启动即 `wall-clock-exceeded`；E06 Explore 臂通过但未调用探索（`explorationUsed=false`）。
   - **F5 会话 ID 前缀**：探索分支与后台作业统一复用 `planSubtask` 生成 `subtask-` 前缀，避免误触发主会话沉默预算、GPU 锁或 `/sessions` 统计。
   - **F7 哨兵分桶**：`closure-sentinel.ts` 按 `primary` / `subagent` 分桶计算 `cache-hit-drop`，剔除子会话首步冷启动样本防误杀 `canary`。
   - **瞬态注入与污点**：共享黑板通过 `ephemeral-tail.ts` 的 `explore-board-` 瞬态链注入（不写入 `session.v4.jsonl`），且 `external` 污点单调传染。
