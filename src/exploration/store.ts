@@ -102,6 +102,10 @@ interface BranchRow {
   started_at_ms: number | null
   finished_at_ms: number | null
   updated_at_ms: number
+  queue_wait_ms: number | null
+  resource_wait_ms: number | null
+  setup_ms: number | null
+  execution_ms: number | null
 }
 
 interface BoardRow {
@@ -179,7 +183,11 @@ CREATE TABLE IF NOT EXISTS exploration_branches (
   created_at_ms           INTEGER NOT NULL,
   started_at_ms           INTEGER,
   finished_at_ms          INTEGER,
-  updated_at_ms           INTEGER NOT NULL
+  updated_at_ms           INTEGER NOT NULL,
+  queue_wait_ms           INTEGER,
+  resource_wait_ms        INTEGER,
+  setup_ms                INTEGER,
+  execution_ms            INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_exploration_branches_run ON exploration_branches(run_id, status);
 
@@ -208,6 +216,19 @@ CREATE TABLE IF NOT EXISTS exploration_episode_links (
 );
 CREATE INDEX IF NOT EXISTS idx_exploration_episode_links_run ON exploration_episode_links(run_id);
 `
+
+function ensureBranchTimingColumns(db: DatabaseSync): void {
+  const cols = (db.prepare('PRAGMA table_info(exploration_branches)').all() as Array<{ name: string }>).map((c) => c.name)
+  const additions: ReadonlyArray<readonly [string, string]> = [
+    ['queue_wait_ms', 'ALTER TABLE exploration_branches ADD COLUMN queue_wait_ms INTEGER'],
+    ['resource_wait_ms', 'ALTER TABLE exploration_branches ADD COLUMN resource_wait_ms INTEGER'],
+    ['setup_ms', 'ALTER TABLE exploration_branches ADD COLUMN setup_ms INTEGER'],
+    ['execution_ms', 'ALTER TABLE exploration_branches ADD COLUMN execution_ms INTEGER'],
+  ]
+  for (const [name, sql] of additions) {
+    if (!cols.includes(name)) db.exec(sql)
+  }
+}
 
 function toJobRecord(row: BgJobRow): PersistedBackgroundJob {
   return {
@@ -263,6 +284,10 @@ function toBranchRecord(row: BranchRow): ExplorationBranch {
     ...(row.started_at_ms === null ? {} : { startedAtMs: row.started_at_ms }),
     ...(row.finished_at_ms === null ? {} : { finishedAtMs: row.finished_at_ms }),
     updatedAtMs: row.updated_at_ms,
+    ...(row.queue_wait_ms === null ? {} : { queueWaitMs: row.queue_wait_ms }),
+    ...(row.resource_wait_ms === null ? {} : { resourceWaitMs: row.resource_wait_ms }),
+    ...(row.setup_ms === null ? {} : { setupMs: row.setup_ms }),
+    ...(row.execution_ms === null ? {} : { executionMs: row.execution_ms }),
   }
 }
 
@@ -310,6 +335,7 @@ export class ExplorationStore {
     db.exec('PRAGMA busy_timeout = 5000;')
     db.exec('PRAGMA foreign_keys = ON;')
     db.exec(SCHEMA)
+    ensureBranchTimingColumns(db)
     return new ExplorationStore(db)
   }
 
@@ -492,8 +518,9 @@ export class ExplorationStore {
       `INSERT INTO exploration_branches (
         branch_id, run_id, role, session_id, work_dir, worktree_path, angle,
         falsification_criterion, prompt, context_files_json, status, action_card_json,
-        summary, error_code, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        summary, error_code, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms,
+        queue_wait_ms, resource_wait_ms, setup_ms, execution_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(branch_id) DO UPDATE SET
         role = excluded.role,
         work_dir = excluded.work_dir,
@@ -508,7 +535,11 @@ export class ExplorationStore {
         error_code = excluded.error_code,
         started_at_ms = excluded.started_at_ms,
         finished_at_ms = excluded.finished_at_ms,
-        updated_at_ms = excluded.updated_at_ms`,
+        updated_at_ms = excluded.updated_at_ms,
+        queue_wait_ms = excluded.queue_wait_ms,
+        resource_wait_ms = excluded.resource_wait_ms,
+        setup_ms = excluded.setup_ms,
+        execution_ms = excluded.execution_ms`,
     ).run(
       b.branchId,
       b.runId,
@@ -528,6 +559,10 @@ export class ExplorationStore {
       b.startedAtMs ?? null,
       b.finishedAtMs ?? null,
       b.updatedAtMs,
+      b.queueWaitMs ?? null,
+      b.resourceWaitMs ?? null,
+      b.setupMs ?? null,
+      b.executionMs ?? null,
     )
   }
 

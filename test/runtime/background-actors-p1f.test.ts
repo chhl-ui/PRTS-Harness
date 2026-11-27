@@ -21,7 +21,7 @@ import { createCostArbiter } from '../../src/cost/index.ts'
 import { Ledger } from '../../src/ledger/index.ts'
 import { attachAuthorityGuard } from '../../src/runtime/authority-wiring.ts'
 import { createBackgroundActorPool } from '../../src/runtime/background-actors.ts'
-import { createLocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
+import { createLocalGpuMutex, type LocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
 import {
   decodeOwnerRequest,
   lineParser,
@@ -365,4 +365,67 @@ test('BA3: 深度闸、预算与 GPU/并发门控及 cancel/dispose 收口', asy
   const rCap = await capPool.waitFor(jCap.jobId)
   assert.equal(rCap.status, 'failed')
   assert.match(rCap.error ?? '', /lane-cap|上限/)
+})
+
+test('BA4: 后台 Actor 等待 GPU 期间不占 CostArbiter lease', async () => {
+  const e = setupCoreEnv('prts-p1f-ba4-')
+
+  let gpuResolve!: (release: () => void) => void
+  let gpuAcquires = 0
+  const gpuMutex = {
+    acquireBackground: () => {
+      gpuAcquires += 1
+      return new Promise<() => void>((resolve) => { gpuResolve = resolve })
+    },
+  } as unknown as LocalGpuMutex
+
+  const innerArbiter = createCostArbiter()
+  let arbiterAcquires = 0
+  const arbiter = {
+    ...innerArbiter,
+    acquire: (lane: Parameters<typeof innerArbiter.acquire>[0]) => {
+      arbiterAcquires += 1
+      return innerArbiter.acquire(lane)
+    },
+  }
+
+  e.setAgents({
+    async create() {
+      const agent = {
+        status: 'running',
+        followup(): void { setTimeout(() => { agent.status = 'idle' }, 20) },
+        cancel(): void { agent.status = 'idle' },
+      }
+      return { agent, dispose: async () => {} }
+    },
+  })
+
+  const pool = createBackgroundActorPool({
+    ctx: e.ctx,
+    authority: e.authority,
+    ledger: e.ledger,
+    workspace: e.ws,
+    dataRoot: e.data,
+    provider: 'p',
+    model: 'm',
+    arbiter,
+    gpuMutex,
+    summaryWaitMs: 0,
+  })
+  disposers.push(() => pool.dispose())
+
+  const submitted = pool.submit({
+    taskId: e.task.id,
+    prompt: 'wait gpu',
+    parentSessionId: 'main-1',
+    jobId: 'ba4-gpu-order',
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(gpuAcquires, 1)
+  assert.equal(arbiterAcquires, 0, 'GPU 未到手前不得占 background-task arbiter lease')
+
+  gpuResolve(() => {})
+  const done = await pool.waitFor(submitted.jobId)
+  assert.equal(done.status, 'completed')
+  assert.equal(arbiterAcquires, 1)
 })

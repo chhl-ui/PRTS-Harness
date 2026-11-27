@@ -47,6 +47,17 @@ export interface ArmRunErrorSample {
   errorSnippet: string
 }
 
+export interface ExplorationBranchTimingTelemetry {
+  runId: string
+  branchId: string
+  role: string
+  status: string
+  queueWaitMs?: number
+  resourceWaitMs?: number
+  setupMs?: number
+  executionMs?: number
+}
+
 export interface ArmRunTelemetrySummary {
   passed: boolean
   wallMs: number
@@ -62,6 +73,7 @@ export interface ArmRunTelemetrySummary {
   failedCheckIds: string[]
   errorByTool?: Record<string, number>
   errorSamples?: ArmRunErrorSample[]
+  explorationBranches?: ExplorationBranchTimingTelemetry[]
 }
 
 export interface PairedABResult {
@@ -154,6 +166,10 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     }
   }
 
+  const explorationBranches = Array.isArray(t.explorationBranches)
+    ? t.explorationBranches as ExplorationBranchTimingTelemetry[]
+    : undefined
+
   return {
     passed: evalResult.passed === true,
     wallMs: Number(t.wallMs ?? 0),
@@ -168,6 +184,7 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     explorationUsed,
     failedCheckIds,
     ...(errorCalls.length > 0 ? { errorByTool, errorSamples } : {}),
+    ...(explorationBranches === undefined || explorationBranches.length === 0 ? {} : { explorationBranches }),
   }
 }
 

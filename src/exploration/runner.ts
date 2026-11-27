@@ -22,6 +22,7 @@ import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
 import type { BackgroundActionCard, BackgroundUnauthorizedEvent } from '../runtime/background-actors.ts'
+import { acquireWorkerResources, type WorkerResourceLease } from '../runtime/execution/resource-broker.ts'
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { ensureSubtaskDir, planSubtask, TASK_ID } from '../runtime/subtask.ts'
 import type { SuspectEvent } from '../runtime/tool-loop-guard.ts'
@@ -190,14 +191,14 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
   const sessionToTaskId = new Map<string, TaskId>()
   const liveBranches = new Map<string, LiveBranchState>()
   const queue: string[] = []
-  const runRunningCount = new Map<string, number>()
+  const runAdmissionCount = new Map<string, number>()
   const runWaiters = new Map<string, Array<(snap: RunStatusSnapshot) => void>>()
   const lastProgressAt = new Map<string, number>()
 
   const cardListeners = new Set<(card: BackgroundActionCard) => void>()
   const progressListeners = new Set<(ev: RunProgressEvent) => void>()
 
-  let totalRunning = 0
+  let totalAdmitted = 0
   let disposed = false
 
   // 从持久库恢复会话索引（不自动重放 interrupted/blocked 分支）
@@ -336,15 +337,15 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     }
   }
 
-  const runBranch = async (branchId: string): Promise<void> => {
+  const runBranch = async (branchId: string, admittedAtMs: number): Promise<void> => {
     const branch = deps.store.getBranch(branchId)
     if (branch === undefined) {
-      totalRunning = Math.max(0, totalRunning - 1)
+      totalAdmitted = Math.max(0, totalAdmitted - 1)
       return
     }
     const run = deps.store.getRun(branch.runId)
     if (run === undefined) {
-      totalRunning = Math.max(0, totalRunning - 1)
+      totalAdmitted = Math.max(0, totalAdmitted - 1)
       return
     }
 
@@ -356,8 +357,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     }
     liveBranches.set(branch.sessionId, live)
 
-    let arbiterLease: { ok: true; release(): void } | undefined
-    let gpuRelease: (() => void) | undefined
+    let resourceLease: WorkerResourceLease | undefined
     let handle: WorkerAgentHandle | undefined
 
     try {
@@ -377,8 +377,8 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         return
       }
 
-      const elapsedRunMs = Date.now() - run.createdAtMs
-      const remainingWallMs = run.budget.maxWallMs - elapsedRunMs
+      const wallDeadlineMs = run.createdAtMs + run.budget.maxWallMs
+      let remainingWallMs = wallDeadlineMs - Date.now()
       if (remainingWallMs <= 0) {
         live.branch.status = 'failed'
         live.branch.errorCode = 'wall-clock-exceeded'
@@ -387,20 +387,42 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         return
       }
 
-      if (deps.arbiter !== undefined) {
-        const lease = deps.arbiter.acquire('background-task')
-        if (!lease.ok) {
-          live.branch.status = 'failed'
-          live.branch.errorCode = lease.reason ?? 'arbiter-rejected'
+      live.branch.queueWaitMs = Math.max(0, admittedAtMs - branch.createdAtMs)
+      const resourceResult = await acquireWorkerResources({
+        ...(deps.gpuMutex === undefined ? {} : { gpuMutex: deps.gpuMutex }),
+        ...(deps.arbiter === undefined ? {} : { arbiter: deps.arbiter }),
+        lane: 'background-task',
+        label: `exp:${branch.branchId}`,
+        signal: abortController.signal,
+        wallDeadlineMs,
+      })
+      live.branch.resourceWaitMs = resourceResult.timing.totalWaitMs
+      if (!resourceResult.ok) {
+        if (live.branch.status === 'queued') {
+          if (resourceResult.kind === 'wall-clock-exceeded') {
+            live.branch.status = 'failed'
+            live.branch.errorCode = 'wall-clock-exceeded'
+          } else if (resourceResult.kind === 'arbiter-rejected') {
+            live.branch.status = 'failed'
+            live.branch.errorCode = resourceResult.reason ?? 'arbiter-rejected'
+          } else {
+            live.branch.status = 'pruned'
+            live.branch.errorCode = live.branch.errorCode ?? 'aborted-before-start'
+          }
           live.branch.finishedAtMs = Date.now()
           live.branch.updatedAtMs = live.branch.finishedAtMs
-          return
         }
-        arbiterLease = lease
+        return
       }
+      resourceLease = resourceResult.lease
 
-      if (deps.gpuMutex !== undefined) {
-        gpuRelease = await deps.gpuMutex.acquireBackground(`exp:${branch.branchId}`, abortController.signal)
+      remainingWallMs = wallDeadlineMs - Date.now()
+      if (remainingWallMs <= 0) {
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'wall-clock-exceeded'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
       }
 
       if (disposed || live.stoppedEarly) {
@@ -412,6 +434,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         return
       }
 
+      const setupStartedAtMs = Date.now()
       const agents = deps.ctx.get('agents') as WorkerAgentsService | undefined
       if (agents === undefined) {
         throw new Error('exploration-runner: agents service unavailable')
@@ -457,6 +480,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         role: branch.role === 'scout' ? 'scout' : 'deep',
       })
       live.handle = handle
+      live.branch.setupMs = Math.max(0, Date.now() - setupStartedAtMs)
 
       if (live.stoppedEarly || disposed) {
         if (live.branch.status === 'running') {
@@ -467,22 +491,42 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         return
       }
 
+      remainingWallMs = wallDeadlineMs - Date.now()
+      if (remainingWallMs <= 0) {
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'wall-clock-exceeded'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
       const stopPromise = new Promise<'stopped'>((resolve) => {
         live.signalStop = () => resolve('stopped')
         if (live.stoppedEarly) resolve('stopped')
       })
 
+      const executionStartedAtMs = Date.now()
       await Promise.resolve(handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace) }],
         source: { kind: 'user' },
       })))
 
-      const effectiveTimeoutMs = Math.min(defaultBranchTimeoutMs, Math.max(500, remainingWallMs))
+      remainingWallMs = wallDeadlineMs - Date.now()
+      if (remainingWallMs <= 0) {
+        live.branch.executionMs = Math.max(0, Date.now() - executionStartedAtMs)
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'wall-clock-exceeded'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+      const effectiveTimeoutMs = Math.min(defaultBranchTimeoutMs, Math.max(1, remainingWallMs))
       const outcome = await Promise.race([
         waitIdle(handle.agent, effectiveTimeoutMs, undefined, abortController.signal)
           .then((settled) => ({ kind: 'idle' as const, settled })),
         stopPromise.then(() => ({ kind: 'stopped' as const })),
       ])
+      live.branch.executionMs = Math.max(0, Date.now() - executionStartedAtMs)
 
       const curSt = live.branch.status as BranchStatus
       if (curSt === 'blocked' || curSt === 'pruned' || curSt === 'failed') {
@@ -532,10 +576,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         log(`[prts] exploration-runner persist branch failed: ${error instanceof Error ? error.message : String(error)}`)
       }
       recordEpisodeLinkIfPresent(live.branch)
-      gpuRelease?.()
-      arbiterLease?.release()
-      runRunningCount.set(branch.runId, Math.max(0, (runRunningCount.get(branch.runId) ?? 1) - 1))
-      totalRunning = Math.max(0, totalRunning - 1)
+      resourceLease?.release()
+      runAdmissionCount.set(branch.runId, Math.max(0, (runAdmissionCount.get(branch.runId) ?? 1) - 1))
+      totalAdmitted = Math.max(0, totalAdmitted - 1)
       checkRunSettled(branch.runId)
       pump()
     }
@@ -560,7 +603,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         checkRunSettled(branch.runId)
         continue
       }
-      const inRun = runRunningCount.get(run.runId) ?? 0
+      const inRun = runAdmissionCount.get(run.runId) ?? 0
       if (inRun >= run.budget.maxConcurrent) {
         remaining.push(branchId)
         continue
@@ -572,9 +615,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
           continue
         }
       }
-      runRunningCount.set(run.runId, inRun + 1)
-      totalRunning += 1
-      void runBranch(branchId)
+      runAdmissionCount.set(run.runId, inRun + 1)
+      totalAdmitted += 1
+      void runBranch(branchId, Date.now())
     }
     if (remaining.length > 0) {
       queue.unshift(...remaining)
@@ -1015,7 +1058,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     },
 
     hasActiveRun(): boolean {
-      return totalRunning > 0 || queue.length > 0
+      return totalAdmitted > 0 || queue.length > 0
     },
 
     onActionCard(fn: (card: BackgroundActionCard) => void): () => void {

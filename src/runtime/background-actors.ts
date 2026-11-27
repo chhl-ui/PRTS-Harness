@@ -21,6 +21,7 @@ import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.t
 import type { CostArbiter } from '../cost/index.ts'
 import type { ExplorationStore, PersistedBackgroundJob } from '../exploration/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
+import { acquireWorkerResources, type WorkerResourceLease } from './execution/resource-broker.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
 import type { ActionCardPush } from './owner-protocol.ts'
 import { ensureSubtaskDir, planSubtask } from './subtask.ts'
@@ -315,8 +316,7 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
   }
 
   const runJob = async (entry: InternalJob): Promise<void> => {
-    let arbiterLease: { ok: true; release(): void } | undefined
-    let gpuRelease: (() => void) | undefined
+    let resourceLease: WorkerResourceLease | undefined
     let handle: WorkerAgentHandle | undefined
 
     try {
@@ -328,20 +328,28 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
         return
       }
 
-      if (deps.arbiter !== undefined) {
-        const lease = deps.arbiter.acquire('background-task')
-        if (!lease.ok) {
-          entry.status = 'failed'
-          entry.error = lease.message
+      const resourceResult = await acquireWorkerResources({
+        ...(deps.gpuMutex === undefined ? {} : { gpuMutex: deps.gpuMutex }),
+        ...(deps.arbiter === undefined ? {} : { arbiter: deps.arbiter }),
+        lane: 'background-task',
+        label: entry.jobId,
+        signal: entry.abortController.signal,
+      })
+      if (!resourceResult.ok) {
+        const st = entry.status as BackgroundJobStatus
+        if (st !== 'cancelled' && st !== 'blocked' && st !== 'failed') {
+          if (resourceResult.kind === 'arbiter-rejected') {
+            entry.status = 'failed'
+            entry.error = resourceResult.message
+          } else {
+            entry.status = 'cancelled'
+            entry.error = resourceResult.message
+          }
           entry.finishedAtMs = Date.now()
-          return
         }
-        arbiterLease = lease
+        return
       }
-
-      if (deps.gpuMutex !== undefined) {
-        gpuRelease = await deps.gpuMutex.acquireBackground(entry.jobId, entry.abortController.signal)
-      }
+      resourceLease = resourceResult.lease
 
       if (disposed || entry.stoppedEarly) {
         if (entry.status !== 'cancelled' && entry.status !== 'blocked' && entry.status !== 'failed') {
@@ -461,8 +469,7 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
         safeReleaseSession(entry.sessionId)
       }
       persistJob(entry)
-      gpuRelease?.()
-      arbiterLease?.release()
+      resourceLease?.release()
       runningCount = Math.max(0, runningCount - 1)
       entry.resolveDone(cloneJob(entry))
       pump()

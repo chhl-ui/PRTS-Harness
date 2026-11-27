@@ -438,6 +438,33 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
 
     const loopSuspectedCount = app.authority.auditLog.query({ kinds: ['tool.loop.suspected'], limit: 100 }).length
     const auditDeniedCount = app.authority.auditLog.query({ kinds: ['tool.denied'], limit: 100 }).length
+    const explorationBranches: Array<{
+      runId: string
+      branchId: string
+      role: string
+      status: string
+      queueWaitMs?: number
+      resourceWaitMs?: number
+      setupMs?: number
+      executionMs?: number
+    }> = []
+    if (app.explorationRunner !== undefined) {
+      for (const run of app.explorationRunner.listRuns()) {
+        const snap = app.explorationRunner.getRunStatus(run.runId)
+        for (const branch of snap?.branches ?? []) {
+          explorationBranches.push({
+            runId: run.runId,
+            branchId: branch.branchId,
+            role: branch.role,
+            status: branch.status,
+            ...(branch.queueWaitMs === undefined ? {} : { queueWaitMs: branch.queueWaitMs }),
+            ...(branch.resourceWaitMs === undefined ? {} : { resourceWaitMs: branch.resourceWaitMs }),
+            ...(branch.setupMs === undefined ? {} : { setupMs: branch.setupMs }),
+            ...(branch.executionMs === undefined ? {} : { executionMs: branch.executionMs }),
+          })
+        }
+      }
+    }
     const telemetry = {
       settled: lastSettled, wallMs, toolCalls,
       totalToolCalls: toolCalls.length,
@@ -446,6 +473,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       toolDeniedCount: Math.max(toolDeniedCount, auditDeniedCount),
       outsideApprovalsRequested, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
       costUsd: Number(costUsd.toFixed(6)),
+      ...(explorationBranches.length === 0 ? {} : { explorationBranches }),
     }
 
     const common = {

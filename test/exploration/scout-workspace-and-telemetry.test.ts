@@ -255,3 +255,35 @@ test('T3: summarizeArmOutcome 保留 errorByTool 与带 sessionId 的 errorSampl
     errorSnippet: 'err-2: ENOENT',
   })
 })
+
+test('T4: summarizeArmOutcome 保留探索分支 queue/resource/setup/execution 计时', () => {
+  const explorationBranches = [
+    {
+      runId: 'exp-1',
+      branchId: 'b1',
+      role: 'scout',
+      status: 'completed',
+      queueWaitMs: 3,
+      resourceWaitMs: 120,
+      setupMs: 8,
+      executionMs: 900,
+    },
+  ]
+  const summary = summarizeArmOutcome({
+    passed: true,
+    failedChecks: [],
+    telemetry: {
+      wallMs: 1500,
+      costUsd: 0,
+      inputTokens: 10,
+      outputTokens: 5,
+      totalToolCalls: 1,
+      errorToolCalls: 0,
+      outsideApprovalsRequested: 0,
+      toolDeniedCount: 0,
+      toolCalls: [],
+      explorationBranches,
+    },
+  })
+  assert.deepEqual(summary.explorationBranches, explorationBranches)
+})

@@ -85,6 +85,14 @@ export interface ExplorationBranch {
   startedAtMs?: number
   finishedAtMs?: number
   updatedAtMs: number
+  /** 从入队到被调度器接纳的耗时（不含 GPU/预算资源等待）。 */
+  queueWaitMs?: number
+  /** 接纳后等待 GPU 与预算资源租约的耗时。 */
+  resourceWaitMs?: number
+  /** 资源到手后创建隔离目录/会话/worker 的准备耗时。 */
+  setupMs?: number
+  /** worker 首轮 followup 后到回合收敛/停止的执行耗时。 */
+  executionMs?: number
 }
 
 export interface ExplorationEpisodeLink {
