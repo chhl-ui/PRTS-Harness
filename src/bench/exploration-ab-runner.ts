@@ -28,10 +28,10 @@ export const DEFAULT_EXPLORATION_PROMPT_SUFFIX =
   '[可选协作指引] 本题复杂度较高。若你需要探索多种解法或隔离排查多个模块，可先启动一次低并发 Phase A Scout（只读）或 Phase B Deep-Dive（git 仓库可用 isolation="worktree"）探索，利用 prts_board_post 共享结论与死胡同，并在收敛后用 prts_explore_adjudicate / prts_explore_promote 落盘；若直接单线求解更快更稳，也可单智能体完成。'
 
 export const GUIDED_EXPLORATION_PROMPT_SUFFIX =
-  '[探索协作指引] 本题涉及多模块/多假设/多来源综合。开局优先调用一次 prts_explore_start（phase="scout", wait=true, branches 设 2 个互斥 angle 的只读 scout，明确 falsificationCriterion），让侦察分支并行读关键输入并把发现/反例写入 prts_board_post；拿到探索结果后，再由主会话整合或必要时开 phase="deep" 落盘并登记证据。'
+  '[探索协作指引] 本题涉及多模块/多假设/多来源综合。开局优先调用一次 prts_explore_start（phase="scout", wait=true, branches 设 2 个互斥 angle 的只读 scout，明确 falsificationCriterion）。预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支上限，waitTimeoutMs 只是主会话有界等待；wait 超时返回部分快照且分支继续后台运行。侦察分支应快速读关键输入并把发现/反例写入 prts_board_post；主会话拿到当前快照后继续整合，必要时再查询黑板或开 phase="deep" 落盘并登记证据。'
 
 export const FORCED_EXPLORATION_PROMPT_SUFFIX =
-  '[强制探索指引] 必须先调用一次 prts_explore_start（phase="scout", wait=true，至少 2 个互斥 angle 的分支）完成前置侦察与假设证伪，再基于黑板/分支返回结果完成主任务落盘、登记证据与 prts_task_claim_done。'
+  '[强制探索指引] 必须先调用一次 prts_explore_start（phase="scout", wait=true，至少 2 个互斥 angle 的分支）完成前置侦察与假设证伪；maxWallMs/branchTimeoutMs/waitTimeoutMs 必须自洽，wait 超时只表示返回部分快照，分支仍继续后台运行。随后基于黑板/分支返回结果完成主任务落盘、登记证据与 prts_task_claim_done。'
 
 export function resolveExplorationPromptSuffix(
   mode: ExplorePromptMode = 'optional',
@@ -80,6 +80,9 @@ export interface CharterParallelGateVerdict {
   pairCount: number
   exploredCount: number
   exploreUsageRate: number
+  /** 仅在 explorationUsed=true 的 Arm B 样本中统计，避免未触发探索的 pass 被误读为多分支收益。 */
+  exploredPassCount: number
+  exploredPassRate: number
   singlePassRate: number
   explorePassRate: number
   passDelta: number
@@ -194,6 +197,8 @@ export function evaluateCharterParallelGate(
   const singlePasses = pairs.filter((p) => p.single.passed).length
   const explorePasses = pairs.filter((p) => p.explore.passed).length
   const exploredCount = pairs.filter((p) => p.explore.explorationUsed).length
+  const exploredPassCount = pairs.filter((p) => p.explore.explorationUsed && p.explore.passed).length
+  const exploredPassRate = exploredCount === 0 ? 0 : exploredPassCount / exploredCount
   const exploreUsageRate = pairCount === 0 ? 0 : exploredCount / pairCount
   const rawMinRate = opts?.minExploreUsageRate ?? 0.3
   const minRate = Number.isFinite(rawMinRate) ? Math.max(0, Math.min(1, rawMinRate)) : 0.3
@@ -247,6 +252,8 @@ export function evaluateCharterParallelGate(
     pairCount,
     exploredCount,
     exploreUsageRate,
+    exploredPassCount,
+    exploredPassRate,
     singlePassRate,
     explorePassRate,
     passDelta,

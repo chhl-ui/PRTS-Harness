@@ -41,6 +41,7 @@ export {
 } from './promote.ts'
 export {
   createExplorationRunner,
+  resolveBranchExecutionTimeoutMs,
   type ExplorationRunner,
   type ExplorationRunnerDeps,
   type RunStatusSnapshot,
@@ -49,6 +50,7 @@ export {
 } from './runner.ts'
 export {
   createExplorationTools,
+  resolveExplorationWaitTimeoutMs,
   type ExplorationTools,
   type ExplorationToolsDeps,
 } from './tools.ts'

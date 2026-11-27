@@ -12,6 +12,7 @@
  *   6. `prts_board_post`
  *   7. `prts_board_read`
  */
+import { resolveTurnTimeoutMs } from '../cli/chat.ts'
 import type { Authority } from '../authority/index.ts'
 import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'
@@ -83,6 +84,16 @@ function genericOutput() {
   }
 }
 
+export function resolveExplorationWaitTimeoutMs(explicit?: unknown, turnTimeoutMs = resolveTurnTimeoutMs()): number {
+  if (explicit !== undefined) {
+    if (typeof explicit !== 'number' || !Number.isFinite(explicit) || explicit < 1) {
+      throw new Error('prts: waitTimeoutMs 必须是 >= 1 的毫秒数')
+    }
+    return Math.min(1_800_000, Math.floor(explicit))
+  }
+  return Math.min(120_000, Math.max(5_000, Math.floor(turnTimeoutMs / 2)))
+}
+
 export function createExplorationTools(
   tools: ToolRegistry,
   deps: ExplorationToolsDeps,
@@ -102,8 +113,9 @@ export function createExplorationTools(
     name: 'prts_explore_start',
     description:
       '对当前已激活（active）任务启动或追加多分支探索（Phase A Scout 只读侦察 / Phase B Deep-Dive 深潜）。'
-      + '推荐低摩擦起手式：传 phase="scout"、wait=true，并设 2 个互斥 angle 的只读 scout 分支（明确 falsificationCriterion），'
-      + '让分支并行读取并写入 prts_board_post 后一次返回汇总，再由主会话决定是否收敛落盘或升级 Deep-Dive；'
+      + '推荐低摩擦起手式：传 phase="scout"、wait=true，并设 2 个互斥 angle 的只读 scout 分支（明确 falsificationCriterion）。'
+      + '预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支执行上限，串行波次会按剩余墙钟公平切分；'
+      + 'wait=true 只按 waitTimeoutMs 做有界等待，超时返回部分快照且分支继续后台运行，不是失败。'
       + 'Deep-Dive 在 git 仓库中可用 isolation="worktree"。不传 wait（默认 false）时非阻塞返回 runId。',
     parameters: {
       type: 'object',
@@ -140,10 +152,12 @@ export function createExplorationTools(
             maxConcurrent: { type: 'number' },
             maxRoundsPerBranch: { type: 'number' },
             maxTotalCostUsd: { type: 'number' },
-            maxWallMs: { type: 'number' },
+            maxWallMs: { type: 'number', description: '整次探索硬墙钟；串行多分支必须给足多个执行波次' },
+            branchTimeoutMs: { type: 'number', description: '单分支执行上限，默认 90000；过低会让 scout 只能写阻塞/死胡同' },
           },
         },
-        wait: { type: 'boolean', description: '可选：设为 true 时等待本批分支全部收敛后直接返回汇总结果（推荐 Scout 起手使用）；默认 false 非阻塞返回 runId' },
+        wait: { type: 'boolean', description: '可选：设为 true 时按 waitTimeoutMs 有界等待本批分支并返回当前快照；默认 false 非阻塞返回 runId' },
+        waitTimeoutMs: { type: 'number', description: '可选：wait=true 的最长等待毫秒数；缺省为 min(120000, max(5000, 当前回合超时的一半))，超时分支继续后台运行' },
       },
       required: ['branches'],
       additionalProperties: false,
@@ -158,6 +172,7 @@ export function createExplorationTools(
         branches?: unknown
         budget?: unknown
         wait?: unknown
+        waitTimeoutMs?: unknown
       }
       if (!Array.isArray(a.branches) || a.branches.length === 0) {
         throw new Error('prts: branches 必须是非空分支数组')
@@ -171,7 +186,7 @@ export function createExplorationTools(
         const added = deps.runner.addBranches(existingRunId, branches, nextPhase)
         runId = existingRunId
         if (a.wait === true) {
-          return deps.runner.waitForRun(runId)
+          return deps.runner.waitForRun(runId, { timeoutMs: resolveExplorationWaitTimeoutMs(a.waitTimeoutMs) })
         }
         return { runId, addedBranches: added }
       }
@@ -198,7 +213,7 @@ export function createExplorationTools(
       })
       runId = res.run.runId
       if (a.wait === true) {
-        return deps.runner.waitForRun(runId)
+        return deps.runner.waitForRun(runId, { timeoutMs: resolveExplorationWaitTimeoutMs(a.waitTimeoutMs) })
       }
       return res
     },

@@ -11,7 +11,14 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Authority } from '../../src/authority/index.ts'
 import { createCostArbiter, type CostArbiter } from '../../src/cost/index.ts'
-import { createExplorationBlackboard, createExplorationRunner, ExplorationStore } from '../../src/exploration/index.ts'
+import {
+  createExplorationBlackboard,
+  createExplorationRunner,
+  createExplorationTools,
+  ExplorationStore,
+  resolveBranchExecutionTimeoutMs,
+  resolveExplorationWaitTimeoutMs,
+} from '../../src/exploration/index.ts'
 import { Ledger, type TaskId } from '../../src/ledger/index.ts'
 import { acquireWorkerResources } from '../../src/runtime/execution/resource-broker.ts'
 import type { LocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
@@ -213,6 +220,174 @@ test('EC2 ExplorationRunner：GPU 排队不占 arbiter lease，分支持久化�
       assert.ok(Number.isFinite(branch[key]), `${key} 必须是有限数`)
     }
   } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+
+test('EC4 分支执行预算：串行波次按剩余墙钟公平切分，过小份额拒绝空转', async () => {
+  assert.equal(resolveBranchExecutionTimeoutMs({
+    remainingWallMs: 60_000,
+    configuredBranchTimeoutMs: 90_000,
+    activeBranchCount: 2,
+    maxConcurrent: 1,
+  }), 30_000)
+  assert.equal(resolveBranchExecutionTimeoutMs({
+    remainingWallMs: 60_000,
+    configuredBranchTimeoutMs: 90_000,
+    activeBranchCount: 1,
+    maxConcurrent: 1,
+  }), 60_000)
+  assert.equal(resolveBranchExecutionTimeoutMs({
+    remainingWallMs: 60_000,
+    configuredBranchTimeoutMs: 90_000,
+    activeBranchCount: 4,
+    maxConcurrent: 2,
+  }), 30_000)
+
+  const t = makeTmp('prts-ec4-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  let followupCalls = 0
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: {
+            status: 'running',
+            followup: () => { followupCalls += 1 },
+            cancel: () => {},
+          },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '预算份额', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec4',
+      goal: 'reject insufficient wall share',
+      branches: [
+        { branchId: 'b-share-1', role: 'scout', angle: 'a1', falsificationCriterion: 'f1', prompt: 'p1' },
+        { branchId: 'b-share-2', role: 'scout', angle: 'a2', falsificationCriterion: 'f2', prompt: 'p2' },
+        { branchId: 'b-share-3', role: 'scout', angle: 'a3', falsificationCriterion: 'f3', prompt: 'p3' },
+      ],
+      budget: {
+        maxBranches: 3,
+        maxConcurrent: 1,
+        maxRoundsPerBranch: 1,
+        maxTotalCostUsd: 1,
+        maxWallMs: 5_000,
+        branchTimeoutMs: 5_000,
+      },
+    })
+    assert.equal(run.budget.branchTimeoutMs, 5_000)
+    const settled = await runner.waitForRun(run.runId)
+    assert.equal(followupCalls, 0, '份额低于最小可执行预算时不得启动模型执行')
+    for (const branch of settled.branches) {
+      assert.equal(branch.status, 'failed')
+      assert.equal(branch.errorCode, 'insufficient-branch-wall-share')
+    }
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；分支提示含执行预算与反轮询纪律', async () => {
+  assert.equal(resolveExplorationWaitTimeoutMs(undefined, 240_000), 120_000)
+  assert.equal(resolveExplorationWaitTimeoutMs(undefined, 120_000), 60_000)
+  assert.equal(resolveExplorationWaitTimeoutMs(undefined, 8_000), 5_000)
+  assert.equal(resolveExplorationWaitTimeoutMs(7_000, 240_000), 7_000)
+  assert.throws(() => resolveExplorationWaitTimeoutMs(0, 240_000), /waitTimeoutMs/)
+
+  const t = makeTmp('prts-ec5-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const prompts: string[] = []
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: {
+            status: 'running',
+            followup: (message: unknown) => { prompts.push(JSON.stringify(message)) },
+            cancel: () => {},
+          },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+  const registry = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  const tools = createExplorationTools({
+    register(def: unknown) {
+      const d = def as { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }
+      registry.set(d.name, d)
+      return () => { registry.delete(d.name) }
+    },
+  } as never, { runner, blackboard, store, ledger, authority, workspace })
+
+  try {
+    authority.registerPrimarySession('lead-ec5')
+    const draft = ledger.create(OWNER, { title: '有界等待', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-ec5')
+
+    const result = await registry.get('prts_explore_start')!.execute({
+      goal: 'bounded wait',
+      wait: true,
+      waitTimeoutMs: 50,
+      branches: [
+        { branchId: 'b-wait', role: 'scout', angle: 'wait-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 1,
+        maxConcurrent: 1,
+        maxRoundsPerBranch: 1,
+        maxTotalCostUsd: 1,
+        maxWallMs: 300_000,
+        branchTimeoutMs: 90_000,
+      },
+    }, { agent: { session: { id: 'lead-ec5' } } }) as {
+      waitTimedOut?: boolean
+      waitTimeoutMs?: number
+      activeBranchCount?: number
+      branches: Array<{ status: string }>
+    }
+
+    assert.equal(result.waitTimedOut, true)
+    assert.equal(result.waitTimeoutMs, 50)
+    assert.equal(result.activeBranchCount, 1)
+    assert.equal(result.branches[0]!.status, 'running')
+    assert.equal(prompts.length, 1)
+    assert.match(prompts[0]!, /执行预算/)
+    assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
+  } finally {
+    tools.dispose()
     await runner.dispose()
     store.close()
     t.cleanup(ledger, authority)

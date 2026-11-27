@@ -193,7 +193,7 @@ export function attachTaskWorkbenchInjection(
               || hasRejection
             if (stuck) {
               lines.push(
-                '探索建议(on-stuck): 当前路径已受阻或返工，可调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）并行排查根因或备选方案，再基于黑板结论收敛落盘。',
+                '探索建议(on-stuck): 当前路径已受阻或返工，可调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）排查根因或备选方案；maxWallMs/branchTimeoutMs/waitTimeoutMs 需自洽，wait 超时返回部分快照且分支继续后台运行，再基于黑板结论收敛落盘。',
               )
             }
           } else if (triggerMode === 'adaptive') {
@@ -203,7 +203,7 @@ export function attachTaskWorkbenchInjection(
               && (inputs.total >= 4 || steps.length >= 2 || hasRejection)
             if (shouldSuggest) {
               lines.push(
-                '探索建议(adaptive): 当前任务涉及多输入或多步骤排查，可先调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）并行侦察并写入黑板，再整合落盘；若直接单线可一步完成则无需扩散。',
+                '探索建议(adaptive): 当前任务涉及多输入或多步骤排查，可先调用 prts_explore_start（phase="scout", wait=true, 2 个互斥 angle 的只读分支）侦察并写入黑板；maxWallMs/branchTimeoutMs/waitTimeoutMs 需自洽，wait 超时返回部分快照且分支继续后台运行，再整合落盘；若直接单线可一步完成则无需扩散。',
               )
             }
           }

@@ -24,6 +24,8 @@ export interface ExplorationBudgetEnvelope {
   maxTotalCostUsd: number
   /** 整次探索总墙钟上限（ms）。 */
   maxWallMs: number
+  /** 单分支执行上限（ms）；缺省由 runner 默认或兼容旧记录回填。 */
+  branchTimeoutMs?: number
 }
 
 export interface BranchSpec {
@@ -153,6 +155,9 @@ export const BOARD_ENTRY_KINDS: readonly BoardEntryKind[] = [
 
 export const BOARD_TITLE_MAX_CHARS = 120
 export const BOARD_CONTENT_MAX_CHARS = 500
+export const DEFAULT_EXPLORATION_BRANCH_TIMEOUT_MS = 90_000
+export const MIN_EXPLORATION_BRANCH_TIMEOUT_MS = 5_000
+export const MAX_EXPLORATION_BRANCH_TIMEOUT_MS = 600_000
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback
@@ -185,5 +190,11 @@ export function clampExplorationBudget(
     maxRoundsPerBranch: clampInt(raw?.maxRoundsPerBranch, 6, 1, 20),
     maxTotalCostUsd,
     maxWallMs: clampInt(raw?.maxWallMs, 300_000, 5_000, 1_800_000),
+    branchTimeoutMs: clampInt(
+      raw?.branchTimeoutMs,
+      DEFAULT_EXPLORATION_BRANCH_TIMEOUT_MS,
+      MIN_EXPLORATION_BRANCH_TIMEOUT_MS,
+      MAX_EXPLORATION_BRANCH_TIMEOUT_MS,
+    ),
   }
 }

@@ -10,6 +10,7 @@ export interface ExplorationBudgetTelemetry {
   maxRoundsPerBranch: number
   maxTotalCostUsd: number
   maxWallMs: number
+  branchTimeoutMs?: number
 }
 
 export interface ExplorationBranchTimingTelemetry {

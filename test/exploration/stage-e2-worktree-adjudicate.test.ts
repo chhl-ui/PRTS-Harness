@@ -529,4 +529,15 @@ test('E2-5b: Charter §七配对门禁硬性拦截 usedExplore=0 与低触发率
   assert.equal(validGain.exploredCount, 2)
   assert.equal(validGain.exploreUsageRate, 0.4)
   assert.equal(validGain.recommendation, 'enable-adaptive-exploration')
+
+  // ④ 条件通过率单独成账：未调用探索的 Explore 臂 pass 不计入多分支机制本身收益。
+  const mixed = evaluateCharterParallelGate([
+    { taskId: 'E01', single: mkArm(false, 10_000, false), explore: mkArm(true, 10_000, true) },
+    { taskId: 'E02', single: mkArm(true, 10_000, false), explore: mkArm(true, 10_000, false) },
+    { taskId: 'E03', single: mkArm(true, 10_000, false), explore: mkArm(false, 10_000, true) },
+  ])
+  assert.equal(mixed.explorePassRate, 2 / 3)
+  assert.equal(mixed.exploredCount, 2)
+  assert.equal(mixed.exploredPassCount, 1)
+  assert.equal(mixed.exploredPassRate, 0.5)
 })

@@ -38,6 +38,8 @@ import {
 } from './worktree.ts'
 import {
   clampExplorationBudget,
+  DEFAULT_EXPLORATION_BRANCH_TIMEOUT_MS,
+  MIN_EXPLORATION_BRANCH_TIMEOUT_MS,
   SCOUT_ALLOWED_TOOLS,
   type BranchSpec,
   type BranchStatus,
@@ -62,6 +64,10 @@ export interface RunStatusSnapshot {
   run: ExplorationRun
   branches: ExplorationBranch[]
   boardCount: number
+  /** waitForRun 带 timeout 且到时仍有活跃分支时为 true；分支继续后台运行。 */
+  waitTimedOut?: boolean
+  waitTimeoutMs?: number
+  activeBranchCount?: number
 }
 
 export interface ExplorationRunnerDeps {
@@ -111,7 +117,7 @@ export interface ExplorationRunner {
   pruneBranch(runId: string, branchId: string, reason?: string): ExplorationBranch
   cleanupBranchWorktree(runId: string, branchId: string): { removed: boolean; diff?: WorktreeDiffSnapshot }
   abortTaskRuns(taskId: TaskId, reason?: string): number
-  waitForRun(runId: string): Promise<RunStatusSnapshot>
+  waitForRun(runId: string, opts?: { timeoutMs?: number }): Promise<RunStatusSnapshot>
   getRunStatus(runId: string): RunStatusSnapshot | undefined
   listRuns(filter?: { taskId?: TaskId; phase?: ExplorationPhase }): ExplorationRun[]
   handleUnauthorized(req: BackgroundUnauthorizedEvent): boolean
@@ -135,11 +141,26 @@ interface LiveBranchState {
   signalStop?: () => void
 }
 
-const DEFAULT_BRANCH_TIMEOUT_MS = 90_000
+const DEFAULT_BRANCH_TIMEOUT_MS = DEFAULT_EXPLORATION_BRANCH_TIMEOUT_MS
 const DEFAULT_SUMMARY_WAIT_MS = 2_000
 const DISPOSE_WAIT_MS = 5_000
 const PROGRESS_THROTTLE_MS = 200
 const SAFE_SUBTASK_SET: ReadonlySet<string> = new Set(L0_SAFE_SUBTASK_TOOLS)
+
+export function resolveBranchExecutionTimeoutMs(opts: {
+  remainingWallMs: number
+  configuredBranchTimeoutMs: number
+  activeBranchCount: number
+  maxConcurrent: number
+}): number {
+  const remainingWallMs = Math.max(0, Math.floor(opts.remainingWallMs))
+  const configured = Math.max(1, Math.floor(opts.configuredBranchTimeoutMs))
+  const activeCount = Math.max(1, Math.floor(opts.activeBranchCount))
+  const concurrent = Math.max(1, Math.floor(opts.maxConcurrent))
+  const waves = Math.max(1, Math.ceil(activeCount / concurrent))
+  const fairShareMs = Math.floor(remainingWallMs / waves)
+  return Math.max(0, Math.min(configured, remainingWallMs, fairShareMs))
+}
 
 function isBranchTerminal(status: BranchStatus): boolean {
   return status === 'completed' || status === 'failed' || status === 'pruned'
@@ -151,7 +172,7 @@ function sanitizeSubtaskKey(runId: string, branchId: string): string {
   return `exp-${combined.slice(0, 60)}`
 }
 
-function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, workspace: string): string {
+function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, workspace: string, executionBudgetMs: number): string {
   const isScout = branch.role === 'scout'
   const roleDesc = isScout
     ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，严禁修改文件；读主工作区文件可直接用相对路径或主工作区绝对路径，并尽快向共享黑板写入 finding 或 dead_end。'
@@ -173,7 +194,9 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, works
     for (const f of branch.contextFiles) lines.push(`- ${f}`)
   }
   lines.push(
+    `执行预算: 本分支最多约 ${Math.max(1, Math.ceil(executionBudgetMs / 1000))} 秒。先收集最关键证据并尽早写黑板；若预算不足以完成，写 dead_end 或 question_for_owner 说明阻塞，不要静默耗尽时间。`,
     `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。`,
+    '反轮询纪律: 不得反复读取尚不存在的产物或路径；一次不存在后必须改用 glob/working_directory 核实前提、调整策略或写 dead_end。只有你自己刚写入或命令明确产出后，才可复读验证。',
     '',
     '[分支任务]',
     branch.prompt,
@@ -505,9 +528,28 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         if (live.stoppedEarly) resolve('stopped')
       })
 
+      const configuredBranchTimeoutMs = run.budget.branchTimeoutMs ?? defaultBranchTimeoutMs
+      const activeBranchCount = deps.store.listBranches(run.runId)
+        .filter((b) => b.status === 'queued' || b.status === 'running')
+        .length
+      const effectiveTimeoutMs = resolveBranchExecutionTimeoutMs({
+        remainingWallMs,
+        configuredBranchTimeoutMs,
+        activeBranchCount,
+        maxConcurrent: run.budget.maxConcurrent,
+      })
+      const minUsefulExecutionMs = Math.min(configuredBranchTimeoutMs, MIN_EXPLORATION_BRANCH_TIMEOUT_MS)
+      if (effectiveTimeoutMs < minUsefulExecutionMs) {
+        live.branch.status = 'failed'
+        live.branch.errorCode = 'insufficient-branch-wall-share'
+        live.branch.finishedAtMs = Date.now()
+        live.branch.updatedAtMs = live.branch.finishedAtMs
+        return
+      }
+
       const executionStartedAtMs = Date.now()
       await Promise.resolve(handle.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace) }],
+        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace, effectiveTimeoutMs) }],
         source: { kind: 'user' },
       })))
 
@@ -520,7 +562,6 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         live.branch.updatedAtMs = live.branch.finishedAtMs
         return
       }
-      const effectiveTimeoutMs = Math.min(defaultBranchTimeoutMs, Math.max(1, remainingWallMs))
       const outcome = await Promise.race([
         waitIdle(handle.agent, effectiveTimeoutMs, undefined, abortController.signal)
           .then((settled) => ({ kind: 'idle' as const, settled })),
@@ -726,6 +767,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         isLocal: deps.isLocalBackend,
         maxTaskBudgetUsd: task.budget.maxCostUsd,
       })
+      if (rawBudget.branchTimeoutMs === undefined && deps.timeoutMs !== undefined) {
+        budget.branchTimeoutMs = Math.max(1, Math.floor(deps.timeoutMs))
+      }
       if (input.branches.length > budget.maxBranches) {
         throw new Error(`exploration-runner: branches count (${input.branches.length}) exceeds maxBranches (${budget.maxBranches})`)
       }
@@ -908,24 +952,60 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       return abortedCount
     },
 
-    waitForRun(runId: string): Promise<RunStatusSnapshot> {
+    waitForRun(runId: string, opts?: { timeoutMs?: number }): Promise<RunStatusSnapshot> {
       const run = deps.store.getRun(runId)
       if (run === undefined) {
         return Promise.reject(new Error(`exploration-runner: unknown run ${runId}`))
       }
-      const branches = deps.store.listBranches(runId)
-      const active = branches.some((b) => b.status === 'queued' || b.status === 'running')
-      if (!active) {
-        return Promise.resolve({
-          run,
+      const snapshot = (): RunStatusSnapshot => {
+        const branches = deps.store.listBranches(runId)
+        const activeBranchCount = branches.filter((b) => b.status === 'queued' || b.status === 'running').length
+        return {
+          run: deps.store.getRun(runId) ?? run,
           branches,
           boardCount: deps.store.countBoardEntries(runId),
+          activeBranchCount,
+        }
+      }
+      const initial = snapshot()
+      if (initial.activeBranchCount === 0) return Promise.resolve(initial)
+      const timeoutMs = opts?.timeoutMs
+      if (timeoutMs === undefined) {
+        return new Promise<RunStatusSnapshot>((resolve) => {
+          const list = runWaiters.get(runId) ?? []
+          list.push(resolve)
+          runWaiters.set(runId, list)
         })
       }
+      const boundedMs = Math.max(1, Math.floor(timeoutMs))
       return new Promise<RunStatusSnapshot>((resolve) => {
+        let finished = false
+        let timer: NodeJS.Timeout | undefined
+        const finish = (timedOut: boolean): void => {
+          if (finished) return
+          finished = true
+          if (timer !== undefined) clearTimeout(timer)
+          const snap = snapshot()
+          resolve({
+            ...snap,
+            ...(timedOut && snap.activeBranchCount !== 0
+              ? { waitTimedOut: true, waitTimeoutMs: boundedMs }
+              : {}),
+          })
+        }
         const list = runWaiters.get(runId) ?? []
-        list.push(resolve)
+        const waiter = (_snap: RunStatusSnapshot): void => finish(false)
+        list.push(waiter)
         runWaiters.set(runId, list)
+        timer = setTimeout(() => {
+          const current = runWaiters.get(runId)
+          if (current !== undefined) {
+            const idx = current.indexOf(waiter)
+            if (idx >= 0) current.splice(idx, 1)
+            if (current.length === 0) runWaiters.delete(runId)
+          }
+          finish(true)
+        }, boundedMs)
       })
     },
 
