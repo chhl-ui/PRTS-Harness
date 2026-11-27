@@ -321,7 +321,14 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       : undefined
 
     const callStarts = new Map<string, number>()
-    const toolCalls: Array<{ seq: number; name: string; isError: boolean; durationMs: number; errorSnippet?: string }> = []
+    const toolCalls: Array<{
+      seq: number
+      name: string
+      sessionId?: string
+      isError: boolean
+      durationMs: number
+      errorSnippet?: string
+    }> = []
     let seq = 0
     let consecutiveErrors = 0
     let maxConsecutiveErrors = 0
@@ -345,9 +352,13 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       const isErr = res?.isError === true
       if (isErr) { consecutiveErrors += 1; if (consecutiveErrors > maxConsecutiveErrors) maxConsecutiveErrors = consecutiveErrors } else consecutiveErrors = 0
       if (isSandboxDenial(res)) toolDeniedCount += 1
+      const sid = exec?.agent?.session?.id ?? exec?.sessionId
       const raw = Array.isArray(res?.content) ? res.content.map((b: any) => String(b?.text ?? '')).join(' ') : String(res?.content ?? '')
       toolCalls.push({
-        seq, name: String(exec.name ?? 'unknown'), isError: isErr,
+        seq,
+        name: String(exec.name ?? 'unknown'),
+        ...(typeof sid === 'string' && sid !== '' ? { sessionId: sid } : {}),
+        isError: isErr,
         durationMs: Math.max(0, Date.now() - started),
         ...(isErr ? { errorSnippet: raw.slice(0, 140) } : {}),
       })

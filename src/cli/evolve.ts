@@ -19,16 +19,20 @@
  *                        [--timeout-ms n] [--eval-cache dir] [--max-fresh-evals n]
  *                        [--max-budget-usd n] [--max-explore-avg-cost-usd n] [--min-holdout-pass-rate n]
  *                        [--reject-on-fail] [--allow-paid] [--out receipt.json] [--json]
- *   prts evolve sweep    --data-root <d> [--dry-run] [--json]
- *   prts evolve status   --data-root <d> [--json]
+ *   prts evolve sweep    --data-root <d> [--dry-run] [--allow-protected] [--json]
+ *   prts evolve status   --data-root <d> [--allow-protected] [--json]
+ *   prts evolve import-asset --data-root <d> --from-db <src.sqlite> --asset <id> [--as-canary] [--allow-protected] [--json]
  *   prts evolve propose-policy --data-root <d> --title <t> --policy-json <json-or-path> --domains <csv> [--summary <s>] [--json]
  *
  * 退出码：0 成功 / 1 门禁未通过或失败 / 2 用法错误 / 75 评估分片暂停（缓存续跑）。
- * 数据根只读写 `--data-root` 指定目录；拒绝受保护的 `C:\prts-data` / `C:\prts-workspace`。
+ * 数据根默认只读写 `--data-root` 指定隔离目录并拒绝 `C:\prts-data` / `C:\prts-workspace`；
+ * 仅只读 `status` 与显式 owner 操作 `sweep` / `import-asset` 在传入 `--allow-protected` 时允许操作。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { AuditLog } from '../audit/index.ts'
+import { verifyChainRows } from '../chain/index.ts'
 import { initCoreDb } from '../core/init.ts'
 import { createCostArbiter } from '../cost/index.ts'
 import { ExplorationStore } from '../exploration/index.ts'
@@ -36,7 +40,14 @@ import { MemoryStore } from '../memory/index.ts'
 import { EpisodeStore } from '../runtime/episode-recorder.ts'
 import { createLocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { assertNotProtectedPath, loadFrozenDataset } from '../bench/task-e2e-runner.ts'
-import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
+import {
+  MetaAssetGraph,
+  type AssetKind,
+  type AssetTier,
+  type CapabilityManifest,
+  type EvolutionGateReceipt,
+  type MetaAssetProposal,
+} from '../skills/meta-graph.ts'
 import { buildPolicyBundleProposal } from '../skills/policy-bundle.ts'
 import type { ReplaySample } from '../skills/evolution-gate.ts'
 import {
@@ -66,7 +77,7 @@ function emit(args: string[], data: unknown, human: string): void {
 }
 
 function usage(): number {
-  console.error('usage: prts evolve <diagnose|run|run-dual|sweep|status|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
+  console.error('usage: prts evolve <diagnose|run|run-dual|sweep|status|import-asset|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
   return 2
 }
 
@@ -297,20 +308,209 @@ async function sweep(args: string[], dataRoot: string): Promise<number> {
 }
 
 async function status(args: string[], dataRoot: string): Promise<number> {
-  const { graph, audit } = openGraph(dataRoot)
-  const episodes = EpisodeStore.open(join(dataRoot, 'episodes.sqlite'))
+  // 纯只读检查：绝不在目标目录创建或初始化 sqlite / WAL 文件。
+  const assetsDbPath = join(dataRoot, 'meta-assets.sqlite')
+  const episodesDbPath = join(dataRoot, 'episodes.sqlite')
+
+  const assets: Array<{
+    id: string
+    kind: string
+    tier: string
+    phase: string
+    title: string
+    uses: number
+    success: number
+    failure: number
+    gate?: string
+  }> = []
+  if (existsSync(assetsDbPath)) {
+    const db = new DatabaseSync(assetsDbPath, { readOnly: true })
+    try {
+      const hasTable = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='meta_assets'").get()
+      if (hasTable !== undefined) {
+        const rows = db.prepare(
+          'SELECT asset_id, kind, tier, phase, title, effective_uses, success_uses, failure_uses, gate_receipt_json FROM meta_assets ORDER BY created_at_ms ASC, asset_id ASC',
+        ).all() as Array<{
+          asset_id: string
+          kind: string
+          tier: string
+          phase: string
+          title: string
+          effective_uses: number
+          success_uses: number
+          failure_uses: number
+          gate_receipt_json: string | null
+        }>
+        for (const r of rows) {
+          let gate: string | undefined
+          if (r.gate_receipt_json !== null) {
+            try { gate = (JSON.parse(r.gate_receipt_json) as { basis?: string }).basis } catch { /* ignore */ }
+          }
+          assets.push({
+            id: r.asset_id,
+            kind: r.kind,
+            tier: r.tier,
+            phase: r.phase,
+            title: r.title,
+            uses: r.effective_uses,
+            success: r.success_uses,
+            failure: r.failure_uses,
+            ...(gate === undefined ? {} : { gate }),
+          })
+        }
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  let episodesSummary = { total: 0, nonPrivate: 0 }
+  if (existsSync(episodesDbPath)) {
+    const db = new DatabaseSync(episodesDbPath, { readOnly: true })
+    try {
+      const hasTable = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='episodes'").get()
+      if (hasTable !== undefined) {
+        const row = db.prepare(
+          "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN privacy_tier <> 'private' THEN 1 ELSE 0 END), 0) AS nonPrivate FROM episodes",
+        ).get() as { total: number; nonPrivate: number }
+        episodesSummary = { total: Number(row.total ?? 0), nonPrivate: Number(row.nonPrivate ?? 0) }
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  const data = { assets, episodes: episodesSummary }
+  emit(args, data, `资产 ${assets.length} 个；episodes ${data.episodes.total}（非私有 ${data.episodes.nonPrivate}）\n`
+    + assets.map((a) => `  ${a.id} [${a.tier}/${a.phase}] ${a.title}（用 ${a.uses}：成 ${a.success}/败 ${a.failure}）`).join('\n'))
+  return 0
+}
+
+async function importAsset(args: string[], dataRoot: string): Promise<number> {
+  const fromDb = opt(args, '--from-db')
+  const sourceAssetId = opt(args, '--asset')
+  const asCanary = flag(args, '--as-canary')
+  if (fromDb === undefined || sourceAssetId === undefined) return usage()
+  if (!existsSync(fromDb)) {
+    console.error(`import-asset: 源资产库不存在：${fromDb}`)
+    return 1
+  }
+
+  const srcDb = new DatabaseSync(fromDb, { readOnly: true })
+  let srcRow: {
+    asset_id: string
+    kind: AssetKind
+    tier: AssetTier
+    phase: string
+    title: string
+    summary: string
+    structural_tags_json: string
+    source_domains_json: string
+    steps_json: string
+    antipatterns_json: string
+    canary_window_runs: number
+    manifest_json: string | null
+    gate_receipt_json: string | null
+    source_refs_json: string
+  } | undefined
   try {
-    const assets = graph.list().map((a) => ({
-      id: a.id, kind: a.kind, tier: a.tier, phase: a.phase, title: a.title,
-      uses: a.effectiveUses, success: a.successUses, failure: a.failureUses,
-      gate: a.gateReceipt?.basis,
+    const evRows = srcDb.prepare(
+      'SELECT seq, asset_id, revision, kind, actor_json, payload_json, ts, prev_hash, hash FROM meta_asset_events ORDER BY seq ASC',
+    ).all() as Array<{
+      seq: number
+      asset_id: string
+      revision: number
+      kind: string
+      actor_json: string
+      payload_json: string
+      ts: number
+      prev_hash: string
+      hash: string
+    }>
+    const chain = verifyChainRows(evRows, (r) => ({
+      seq: r.seq,
+      asset_id: r.asset_id,
+      revision: r.revision,
+      kind: r.kind,
+      actor_json: r.actor_json,
+      payload_json: r.payload_json,
+      ts: r.ts,
     }))
-    const data = { assets, episodes: { total: episodes.count(), nonPrivate: episodes.count({ excludePrivate: true }) } }
-    emit(args, data, `资产 ${assets.length} 个；episodes ${data.episodes.total}（非私有 ${data.episodes.nonPrivate}）\n`
-      + assets.map((a) => `  ${a.id} [${a.tier}/${a.phase}] ${a.title}（用 ${a.uses}：成 ${a.success}/败 ${a.failure}）`).join('\n'))
+    if (!chain.ok) {
+      console.error(`import-asset: 源库哈希链校验失败（seq=${String(chain.brokenAtSeq)}），拒绝导入`)
+      return 1
+    }
+    srcRow = srcDb.prepare('SELECT * FROM meta_assets WHERE asset_id = ?').get(sourceAssetId) as typeof srcRow
+  } finally {
+    srcDb.close()
+  }
+
+  if (srcRow === undefined) {
+    console.error(`import-asset: 源库中未找到资产 ${sourceAssetId}`)
+    return 1
+  }
+  if (srcRow.phase === 'rejected' || srcRow.phase === 'retired') {
+    console.error(`import-asset: 源资产处于 '${srcRow.phase}' 终态，拒绝导入`)
+    return 1
+  }
+
+  const structuralTags = JSON.parse(srcRow.structural_tags_json) as string[]
+  const sourceDomains = JSON.parse(srcRow.source_domains_json) as string[]
+  const steps = JSON.parse(srcRow.steps_json) as string[]
+  const antipatterns = JSON.parse(srcRow.antipatterns_json) as string[]
+  const sourceRefs = JSON.parse(srcRow.source_refs_json) as string[]
+  const manifest = srcRow.manifest_json === null ? undefined : JSON.parse(srcRow.manifest_json) as CapabilityManifest
+  const gateReceipt = srcRow.gate_receipt_json === null ? undefined : JSON.parse(srcRow.gate_receipt_json) as EvolutionGateReceipt
+
+  const { graph, audit } = openGraph(dataRoot)
+  try {
+    const existing = graph.list().find((a) =>
+      (a.phase === 'candidate' || a.phase === 'canary' || a.phase === 'active' || a.phase === 'observing')
+      && ((a.title === srcRow!.title && JSON.stringify(a.steps) === JSON.stringify(steps))
+        || a.sourceRefs.includes(`imported:${srcRow!.asset_id}`)))
+    if (existing !== undefined) {
+      const skippedOut = {
+        skipped: true,
+        existingAssetId: existing.id,
+        phase: existing.phase,
+        sourceAssetId: srcRow.asset_id,
+      }
+      emit(args, skippedOut, `跳过重复导入：目标库已存在等价资产 ${existing.id}（phase=${existing.phase}）`)
+      return 0
+    }
+
+    const owner = { kind: 'owner' } as const
+    let asset = graph.propose(owner, {
+      kind: srcRow.kind,
+      tier: srcRow.tier,
+      title: srcRow.title,
+      summary: srcRow.summary,
+      structuralTags,
+      sourceDomains,
+      steps,
+      antipatterns,
+      canaryWindowRuns: srcRow.canary_window_runs,
+      ...(manifest === undefined ? {} : { manifest }),
+      sourceRefs: [...new Set([...sourceRefs, `imported:${srcRow.asset_id}`])],
+    })
+    if (gateReceipt !== undefined) {
+      asset = graph.recordGateReceipt(owner, { id: asset.id, revision: asset.revision }, gateReceipt)
+    }
+    if (asCanary && asset.tier === 'soft' && gateReceipt !== undefined) {
+      asset = graph.promoteToCanary(owner, { id: asset.id, revision: asset.revision })
+    }
+    const out = {
+      skipped: false,
+      assetId: asset.id,
+      sourceAssetId: srcRow.asset_id,
+      kind: asset.kind,
+      tier: asset.tier,
+      phase: asset.phase,
+      canaryWindowRuns: asset.canaryWindowRuns,
+    }
+    emit(args, out, `已导入演进资产：${asset.id}（源 ${srcRow.asset_id}，phase=${asset.phase}，window=${asset.canaryWindowRuns}）`)
     return 0
   } finally {
-    episodes.close()
     graph.close()
     audit.close()
   }
@@ -529,13 +729,23 @@ export async function evolveCommand(args: string[]): Promise<number> {
   const sub = args[0]
   const dataRoot = opt(args, '--data-root')
   if (sub === undefined || dataRoot === undefined) return usage()
-  assertNotProtectedPath(dataRoot)
-  mkdirSync(dataRoot, { recursive: true })
+  const allowProtected = flag(args, '--allow-protected')
+  const ownerSafeSub = sub === 'status' || sub === 'sweep' || sub === 'import-asset'
+  if (!(allowProtected && ownerSafeSub)) {
+    assertNotProtectedPath(dataRoot)
+  } else if (!existsSync(dataRoot)) {
+    console.error(`evolve ${sub}: 目标数据根不存在：${dataRoot}`)
+    return 1
+  }
+  if (sub === 'status') return status(args, dataRoot)
+  if (!allowProtected) {
+    mkdirSync(dataRoot, { recursive: true })
+  }
   if (sub === 'diagnose') return diagnose(args, dataRoot)
   if (sub === 'run') return run(args, dataRoot)
   if (sub === 'run-dual') return runDual(args, dataRoot)
   if (sub === 'sweep') return sweep(args, dataRoot)
-  if (sub === 'status') return status(args, dataRoot)
+  if (sub === 'import-asset') return importAsset(args, dataRoot)
   if (sub === 'propose-policy') return proposePolicy(args, dataRoot)
   return usage()
 }

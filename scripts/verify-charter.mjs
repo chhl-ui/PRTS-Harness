@@ -59,6 +59,7 @@ const offlineRuns = [
 const a02OfflineData = readJsonIfPresent(A02_OFFLINE_TMP)
 rmSync(A02_OFFLINE_TMP, { force: true })
 
+const a01Data = readJsonIfPresent(`${BENCH_ROOT}/charter-a01-pool-c-2026-11-26/charter-a01-60-report.json`)
 const a02ModelData = readJsonIfPresent(`${BENCH_ROOT}/kb-a02-50-2026-11-24/verify-result.json`)
 const a03Data = readJsonIfPresent(`${BENCH_ROOT}/memory-a03-2026-11-24/verify-result.json`)
 const a04Data = readJsonIfPresent(`${BENCH_ROOT}/research-a04-2026-11-24/verify-result.json`)
@@ -72,14 +73,34 @@ const a11Data = readJsonIfPresent(`${BENCH_ROOT}/migration-a11-2026-11-24/verify
 const runById = new Map(offlineRuns.map((r) => [r.id, r]))
 const offlineAllOk = offlineRuns.every((r) => r.ok)
 
+const a01Pools = a01Data?.poolBreakdown
+const a01Total = a01Data?.integrity?.totalTasks ?? 60
+const a01Passed = a01Pools
+  ? (Number(a01Pools['pool-a']?.passed ?? 0) + Number(a01Pools['pool-b']?.passed ?? 0) + Number(a01Pools['pool-c']?.passed ?? 0))
+  : Math.round(Number(a01Data?.charterA01Gate?.totalPassRate ?? 0) * a01Total)
+const a01ResearchPassed = a01Pools
+  ? (Number(a01Pools['pool-a']?.researchPassed ?? 0) + Number(a01Pools['pool-b']?.researchPassed ?? 0) + Number(a01Pools['pool-c']?.researchPassed ?? 0))
+  : 0
+const a01DailyPassed = a01Pools
+  ? (Number(a01Pools['pool-a']?.dailyPassed ?? 0) + Number(a01Pools['pool-b']?.dailyPassed ?? 0) + Number(a01Pools['pool-c']?.dailyPassed ?? 0))
+  : 0
+const a01ResearchTotal = a01Data?.integrity?.researchCount ?? 30
+const a01DailyTotal = a01Data?.integrity?.dailyCount ?? 30
+const a01PoolCPassed = Number(a01Pools?.['pool-c']?.passed ?? a01Data?.poolCSummary?.passed ?? 0)
+const a01PoolCTotal = Number(a01Pools?.['pool-c']?.total ?? a01Data?.poolCSummary?.total ?? 20)
+
 const rows = [
   {
     id: 'A01',
     name: '60 项端到端任务（科研 30 + 日常 30，≥85%）',
-    category: 'trial-gated',
-    status: 'PENDING_TRIAL',
-    detail: '依赖 A02/A04/A05 基础就位后的 60 项端到端真实盲集核销',
-    evidence: null,
+    category: a01Data?.charterA01Gate?.passed === true ? 'model-evidence' : 'trial-gated',
+    status: a01Data?.charterA01Gate?.passed === true ? 'PASS' : 'PENDING_TRIAL',
+    detail: a01Data?.charterA01Gate?.passed === true
+      ? `总通过 ${a01Passed}/${a01Total} (${(a01Data.charterA01Gate.totalPassRate * 100).toFixed(1)}%) · 科研 ${a01ResearchPassed}/${a01ResearchTotal} · 日常 ${a01DailyPassed}/${a01DailyTotal} · Pool C ${a01PoolCPassed}/${a01PoolCTotal} (sage-a1.5-q4)`
+      : '依赖 A02/A04/A05 基础就位后的 60 项端到端真实盲集核销',
+    evidence: a01Data?.charterA01Gate?.passed === true
+      ? `${BENCH_ROOT}/charter-a01-pool-c-2026-11-26/charter-a01-60-report.json`
+      : null,
   },
   {
     id: 'A02',

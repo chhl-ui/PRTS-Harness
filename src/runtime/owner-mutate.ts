@@ -16,6 +16,7 @@ import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
 import type { MetaAssetGraph, SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
+import { sweepMetaAssetMetabolism } from '../skills/rsi-runner.ts'
 import {
   promoteBranchArtifact,
   type ExplorationRunner,
@@ -76,7 +77,7 @@ export interface OwnerMutateDeps {
   backgroundActors?: Pick<BackgroundActorPool, 'get' | 'cancel' | 'resume'>
   explorationRunner?: Pick<ExplorationRunner, 'steerBranch' | 'pruneBranch' | 'getRunStatus'>
   explorationStore?: ExplorationStore
-  metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
+  metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome' | 'recordTaskOutcome'>
   workspace?: string
   dataRoot?: string
   currentSessionId(): string
@@ -240,6 +241,7 @@ export function createOwnerMutate(
           const ledger = requireLedger()
           const cur = requireTask(ledger, requireStr(args, 'taskId'))
           const task = ledger.ownerAccept({ id: cur.id, revision: resolveRevision(args, cur.revision) })
+          try { deps.metaAssetInjection?.recordTaskOutcome(task.id, true, deps.currentSessionId()) } catch { /* 归因失败不影响验收 */ }
           return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已验收通过 (done, rev=${task.revision})`)
         }
         case 'task.reject': {
@@ -247,6 +249,7 @@ export function createOwnerMutate(
           const cur = requireTask(ledger, requireStr(args, 'taskId'))
           const reason = requireStr(args, 'reason')
           const task = ledger.ownerReject({ id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
+          try { deps.metaAssetInjection?.recordTaskOutcome(task.id, false, deps.currentSessionId()) } catch { /* 归因失败不影响驳回 */ }
           return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 被验收驳回，退回 active（原因：${reason}）`)
         }
         case 'task.bind': {
@@ -360,6 +363,16 @@ export function createOwnerMutate(
           const asset = deps.metaAssets.rollback(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
           const receipt = `演进资产「${asset.title}」(${asset.id}) 已回滚退役（原因：${reason}）`
           return commit(req, 'skills', { asset }, { asset }, receipt)
+        }
+        case 'asset.sweep': {
+          if (deps.metaAssets === undefined) throw mutateError('unavailable', '演进资产图谱未配置')
+          const dryRun = args.dryRun === true
+          const sweep = sweepMetaAssetMetabolism(deps.metaAssets, { dryRun })
+          const appliedCount = sweep.entries.filter((e) => e.applied).length
+          const receipt = dryRun
+            ? `演进资产代谢预演（dry-run）：待处理 ${sweep.entries.length} 项`
+            : `演进资产代谢完成：共检查 ${sweep.entries.length} 项，已执行 ${appliedCount} 项`
+          return commit(req, 'skills', { sweep }, { sweep }, receipt)
         }
         case 'device.confirm': {
           if (deps.devices === undefined) throw mutateError('unavailable', '设备 Digital Twin 未配置')

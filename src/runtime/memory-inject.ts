@@ -275,6 +275,9 @@ function buildCognitiveContextBlock(
   return kept.length === 0 ? '' : [header, ...kept].join('\n')
 }
 
+const isSyntheticSessionId = (sid?: string): boolean =>
+  typeof sid === 'string' && (sid.startsWith('subtask-') || sid.startsWith('prts-clock-'))
+
 export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectionDeps): MemoryInjection {
   const limit = deps.limit ?? 5
   const factQuota = deps.factQuota ?? 0
@@ -379,6 +382,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
           ...(queryVector === undefined ? {} : { queryVector, semanticTopK: limit * 3, semanticMinSim }),
         })
+        .filter((h) => h.kind !== 'turn' || !isSyntheticSessionId(h.sessionId))
         .filter((h) => h.kind !== 'turn' || h.sessionId !== sessionId || includeOwnSession)
         .filter((h) => !seen.has(h.id))
         .filter((h) => h.kind !== 'turn' || normalizeText(h.text) !== queryKey)

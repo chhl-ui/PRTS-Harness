@@ -29,6 +29,8 @@ export interface MetaAssetTaskContext {
 
 export interface MetaAssetInjectionDeps {
   graph: MetaAssetGraph
+  /** 当前活跃/金丝雀 PolicyBundle 资产 id（worker-blueprint），随任务终态一并记录成败。 */
+  activePolicyAssetId?: string
   taskForSession?: (sessionId: string) => MetaAssetTaskContext | undefined
   /** 近期工具错误签名（如 FS_STALE_VERSION），用于召回反例/修复类资产。 */
   recentErrorTags?: (sessionId: string) => readonly string[]
@@ -211,7 +213,11 @@ export function attachMetaAssetInjection(
     injectedAssetIdsForBranch: (tid, bid) => [...(byBranch.get(`${tid}\u0000${bid}`) ?? [])],
     recordTaskOutcome(taskId, success, sessionId) {
       const done: string[] = []
-      for (const assetId of byTask.get(taskId) ?? []) {
+      const ids = new Set<string>(byTask.get(taskId) ?? [])
+      if (deps.activePolicyAssetId !== undefined && deps.activePolicyAssetId !== '') {
+        ids.add(deps.activePolicyAssetId)
+      }
+      for (const assetId of ids) {
         const k = `${taskId}\u0000${assetId}`
         if (recorded.has(k)) continue
         try {

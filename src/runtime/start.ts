@@ -904,6 +904,15 @@ async function wireBootedRuntime(params: {
     ...(memory === undefined ? {} : { lastOwnerTurnAtMs: () => memory.lastOwnerTurnAtMs() }),
   })
 
+  // 跳过合成会话（时钟/子任务/后台作业/探索分支/已登记子会话）：既不刷新沉默预算，
+  // 也不污染情景记忆 `mem_turns`（防止跨分支上下文串流与无意义巩固）。
+  const isSyntheticMemorySession = (sid: string): boolean =>
+    sid.startsWith('prts-clock-')
+    || sid.startsWith('subtask-')
+    || backgroundActors.isBackgroundSession(sid)
+    || (explorationRunner?.isExplorationSession(sid) ?? false)
+    || authority.isSubagentSession(sid)
+
   const offMemoryTurn = memory === undefined ? undefined : events?.on('agent/inbox/claimed', ((payload: unknown) => {
     try {
       const p = payload as {
@@ -913,16 +922,11 @@ async function wireBootedRuntime(params: {
       }
       const sessionId = p.agent?.session?.id
       if (typeof sessionId !== 'string' || sessionId === '') return
+      if (isSyntheticMemorySession(sessionId)) return
       const text = extractText(p.message?.content)
       if (text === '') return
       const nowMs = Date.now()
-      if (
-        !sessionId.startsWith('prts-clock-')
-        && !sessionId.startsWith('subtask-')
-        && !backgroundActors.isBackgroundSession(sessionId)
-      ) {
-        silenceBudget.recordOwnerActivity(nowMs)
-      }
+      silenceBudget.recordOwnerActivity(nowMs)
       memory?.recordTurn({
         actor: 'system',
         sessionId,
@@ -956,6 +960,7 @@ async function wireBootedRuntime(params: {
       }
       const sid = p.agent?.session?.id
       if (typeof sid !== 'string' || sid === '') return
+      if (isSyntheticMemorySession(sid)) return
       const frame = p.frame
       if (frame?.type !== 'chunk' || frame.chunk?.type !== 'text-delta') return
       const text = frame.chunk.text
@@ -973,6 +978,7 @@ async function wireBootedRuntime(params: {
       if (typeof sid !== 'string' || sid === '') return
       const text = (assistantBuffers.get(sid) ?? '').trim()
       assistantBuffers.delete(sid)
+      if (isSyntheticMemorySession(sid)) return
       if (text === '') return
       memory?.recordTurn({
         actor: 'system',
@@ -1293,6 +1299,7 @@ async function wireBootedRuntime(params: {
       },
       {
         graph: metaAssets,
+        ...(loadedPolicy.sourceAssetId === undefined ? {} : { activePolicyAssetId: loadedPolicy.sourceAssetId }),
         taskForSession: (sid) => {
           const direct = ledger.taskForSession(sid)
           if (direct !== undefined) return direct

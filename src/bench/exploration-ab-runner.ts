@@ -40,6 +40,13 @@ export function resolveExplorationPromptSuffix(
   return DEFAULT_EXPLORATION_PROMPT_SUFFIX
 }
 
+export interface ArmRunErrorSample {
+  seq: number
+  name: string
+  sessionId?: string
+  errorSnippet: string
+}
+
 export interface ArmRunTelemetrySummary {
   passed: boolean
   wallMs: number
@@ -53,6 +60,8 @@ export interface ArmRunTelemetrySummary {
   sharedStateConflicts: number
   explorationUsed: boolean
   failedCheckIds: string[]
+  errorByTool?: Record<string, number>
+  errorSamples?: ArmRunErrorSample[]
 }
 
 export interface PairedABResult {
@@ -129,6 +138,21 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
   ).length
   const sharedStateConflicts = failedCheckIds.filter((id) => id.startsWith('immutable:')).length
   const explorationUsed = calls.some((c) => String(c?.name ?? '').startsWith('prts_explore_'))
+  const errorCalls = calls.filter((c) => c?.isError === true)
+  const errorByTool: Record<string, number> = {}
+  const errorSamples: ArmRunErrorSample[] = []
+  for (const c of errorCalls) {
+    const name = String(c?.name ?? 'unknown')
+    errorByTool[name] = (errorByTool[name] ?? 0) + 1
+    if (errorSamples.length < 20) {
+      errorSamples.push({
+        seq: Number(c?.seq ?? 0),
+        name,
+        ...(typeof c?.sessionId === 'string' && c.sessionId !== '' ? { sessionId: c.sessionId } : {}),
+        errorSnippet: String(c?.errorSnippet ?? ''),
+      })
+    }
+  }
 
   return {
     passed: evalResult.passed === true,
@@ -136,13 +160,14 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     costUsd: Number(t.costUsd ?? 0),
     tokensUsed: Number(t.inputTokens ?? 0) + Number(t.outputTokens ?? 0),
     toolCalls: Number(t.totalToolCalls ?? calls.length),
-    toolErrors: Number(t.errorToolCalls ?? 0),
+    toolErrors: Number(t.errorToolCalls ?? errorCalls.length),
     outsideApprovalsRequested: Number(t.outsideApprovalsRequested ?? 0),
     toolDeniedCount: Number(t.toolDeniedCount ?? 0),
     fsStaleVersionErrors,
     sharedStateConflicts,
     explorationUsed,
     failedCheckIds,
+    ...(errorCalls.length > 0 ? { errorByTool, errorSamples } : {}),
   }
 }
 

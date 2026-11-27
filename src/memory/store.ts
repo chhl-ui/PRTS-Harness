@@ -1044,6 +1044,7 @@ export class MemoryStore {
     sinceMs?: number
     excludeSessionId?: string
     speaker?: string
+    excludeSyntheticSessions?: boolean
   } = {}): RecentTurn[] {
     // 非法 limit 回落 1 而不是 0：0 条与「库里没有数据」不可区分，调用方会误读成空库。
     const rawLimit = opts.limit ?? 5
@@ -1056,6 +1057,10 @@ export class MemoryStore {
       "b.body <> ''",
     ]
     const params: Array<string | number> = [SCOPE]
+    if (opts.excludeSyntheticSessions === true) {
+      where.push("t.session_id NOT LIKE 'subtask-%'")
+      where.push("t.session_id NOT LIKE 'prts-clock-%'")
+    }
     if (opts.sinceMs !== undefined && Number.isFinite(opts.sinceMs)) {
       // 非有限数不当窗口用：`>= NaN` 在 SQLite 里恒假，会静默返回空数组。
       where.push('t.occurred_at_ms >= ?')

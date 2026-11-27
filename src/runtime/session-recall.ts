@@ -183,6 +183,7 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
       limit: maxTurns,
       sinceMs: at - recentWindowMs,
       excludeSessionId: sessionId,
+      excludeSyntheticSessions: true,
     })
     const lines: string[] = []
     for (const r of turns) {

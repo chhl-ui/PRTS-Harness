@@ -125,6 +125,7 @@ export type OwnerMutateOp =
   | 'note.dismiss'
   | 'asset.approve'
   | 'asset.rollback'
+  | 'asset.sweep'
   | 'device.confirm'
   | 'device.safe-reset'
   | 'model.select'

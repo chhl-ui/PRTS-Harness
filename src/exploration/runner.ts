@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { Authority } from '../authority/index.ts'
+import { resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
@@ -150,17 +150,21 @@ function sanitizeSubtaskKey(runId: string, branchId: string): string {
   return `exp-${combined.slice(0, 60)}`
 }
 
-function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch): string {
-  const roleDesc = branch.role === 'scout'
-    ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，禁止修改代码/写文件；尽快向共享黑板写入 finding 或 dead_end。'
+function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, workspace: string): string {
+  const isScout = branch.role === 'scout'
+  const roleDesc = isScout
+    ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，严禁修改文件；读主工作区文件可直接用相对路径或主工作区绝对路径，并尽快向共享黑板写入 finding 或 dead_end。'
     : 'Phase B 深潜验证 Deep-Dive：在你隔离的可写目录内实现方案、运行测试或计算，并向共享黑板写入 finding / dead_end / artifact_candidate。'
+  const cwdLine = isScout
+    ? `当前工作目录(cwd, 只读主工作区): ${workspace}`
+    : `你的隔离可写目录(cwd): ${branch.workDir}`
   const lines = [
     '[探索分支上下文]',
     `探索单: ${run.runId} | 分支: ${branch.branchId} | 角色: ${branch.role}`,
     `探索轴 (angle): ${branch.angle}`,
     `证伪条件 (falsificationCriterion): ${branch.falsificationCriterion}`,
-    `主工作区(只读参考): ${run.goal !== '' ? '' : ''}`,
-    `你的隔离可写目录(cwd): ${branch.workDir}`,
+    `主工作区(只读参考): ${workspace}`,
+    cwdLine,
     roleDesc,
   ]
   if (branch.contextFiles !== undefined && branch.contextFiles.length > 0) {
@@ -173,7 +177,7 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch): stri
     '[分支任务]',
     branch.prompt,
   )
-  return lines.filter((l, idx) => !(idx === 4 && l.endsWith(': '))).join('\n')
+  return lines.join('\n')
 }
 
 export function createExplorationRunner(deps: ExplorationRunnerDeps): ExplorationRunner {
@@ -445,7 +449,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       handle = await createWorkerAgent({
         agents,
         sessionId: branch.sessionId,
-        cwd: branch.workDir,
+        cwd: branch.role === 'scout' ? deps.workspace : branch.workDir,
         parentSessionId: run.parentSessionId,
         provider: deps.provider,
         model: deps.model,
@@ -469,7 +473,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       })
 
       await Promise.resolve(handle.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch) }],
+        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace) }],
         source: { kind: 'user' },
       })))
 
@@ -618,6 +622,16 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         ensureSubtaskDir(plan)
       }
 
+      const protectedRoots = deps.authority.protectedRootPaths()
+      const resolvedContextFiles = spec.contextFiles === undefined
+        ? undefined
+        : spec.contextFiles.map((p) => resolveWorkspacePath(p, {
+          workspace: deps.workspace,
+          protectedRoots,
+          paramName: 'contextFiles',
+          label: '探索分支参考文件',
+        }))
+
       const branch: ExplorationBranch = {
         branchId,
         runId: run.runId,
@@ -628,7 +642,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         angle,
         falsificationCriterion: falsification,
         prompt,
-        ...(spec.contextFiles === undefined ? {} : { contextFiles: [...spec.contextFiles] }),
+        ...(resolvedContextFiles === undefined ? {} : { contextFiles: resolvedContextFiles }),
         status: 'queued',
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
