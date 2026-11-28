@@ -13,6 +13,19 @@ export interface ExplorationBudgetTelemetry {
   branchTimeoutMs?: number
 }
 
+export interface ExplorationEvidenceArtifactTelemetry {
+  /** 黑板条目中的原始 evidenceRef 字符串。 */
+  ref: string
+  status: 'captured' | 'missing' | 'outside-workspace' | 'too-large' | 'binary' | 'non-file' | 'read-error'
+  /** 相对任务工作区路径；越界引用不输出 resolved path。 */
+  path?: string
+  sizeBytes?: number
+  sha256?: string
+  /** UTF-8 文本前段快照（有界），供报告离线复核脚本/数值输出。 */
+  textSnippet?: string
+  truncated?: boolean
+}
+
 export interface ExplorationBoardEntryTelemetry {
   entryId: string
   kind: string
@@ -21,6 +34,8 @@ export interface ExplorationBoardEntryTelemetry {
   evidenceRefs: string[]
   sourceTrust: string
   createdAtMs: number
+  /** evidenceRefs 指向的受控工作区文件快照；只在评测收集时显式提供 workspace 才存在。 */
+  evidenceArtifacts?: ExplorationEvidenceArtifactTelemetry[]
 }
 
 export interface ExplorationBranchTimingTelemetry {
@@ -51,6 +66,8 @@ export interface ExplorationBranchTimingTelemetry {
   noBlackboardProgress?: boolean
   /** 分支自己写入共享黑板的条目摘要；报告自包含，不依赖临时 dataRoot。 */
   boardEntries?: ExplorationBoardEntryTelemetry[]
+  /** deep 分支隔离目录内的小型文本产物快照（有界、跳过 .git/node_modules/密钥类文件）。 */
+  workdirArtifacts?: ExplorationEvidenceArtifactTelemetry[]
 }
 
 export interface ExplorationBranchToolCallTelemetry {

@@ -4,6 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { Authority, cap } from '../../src/authority/index.ts'
 import { summarizeArmOutcome } from '../../src/bench/exploration-ab-runner.ts'
@@ -439,5 +440,95 @@ test('T7: collectExplorationBranchTelemetry 嵌入分支黑板条目摘要，报
       entryId: 'bb-1', kind: 'dead_end', title: '分支侦查截止', content: '已核实: M3 最高',
       evidenceRefs: ['scratch/note.txt'], sourceTrust: 'local', createdAtMs: 123,
     },
+  ])
+})
+
+
+test('T8: collectExplorationBranchTelemetry 捕获工作区内 evidenceRefs 产物快照，越界引用不读本仓外文件', () => {
+  const t = makeTmp('prts-branch-evidence-artifacts-')
+  const workspace = join(t.dir, 'ws')
+  const branchDir = join(workspace, '.prts-subtask', 'exp-run-ev-b-ev')
+  mkdirSync(branchDir, { recursive: true })
+  writeFileSync(join(branchDir, 'calc.py'), 'print("ok")\n', 'utf8')
+  writeFileSync(join(branchDir, 'result.json'), '{"M3":0.9941848263214289}\n', 'utf8')
+  const outsidePath = join(t.dir, 'outside.txt')
+  writeFileSync(outsidePath, 'do not capture\n', 'utf8')
+
+  const runner = {
+    listRuns: () => [{ runId: 'run-ev' }],
+    getRunStatus: () => ({
+      run: { budget: { maxBranches: 1, maxConcurrent: 1, maxRoundsPerBranch: 3, maxTotalCostUsd: 0, maxWallMs: 1000 } },
+      branches: [{ branchId: 'b-ev', sessionId: 's-ev', role: 'deep', status: 'completed', workDir: branchDir }],
+    }),
+  }
+  const store = {
+    listBoardEntries: (runId: string) => runId === 'run-ev' ? [
+      {
+        entryId: 'bb-ev', runId, branchId: 'b-ev', kind: 'artifact_candidate', title: 'TMM 计算产物',
+        content: '已执行 python，结果见产物', evidenceRefs: ['result.json', outsidePath], sourceTrust: 'local', createdAtMs: 123,
+      },
+    ] : [],
+  }
+  const rows = collectExplorationBranchTelemetry(runner as any, {
+    boardEntryStore: store as any,
+    workspace,
+  } as any)
+  const artifacts = rows[0]?.boardEntries?.[0]?.evidenceArtifacts
+  assert.equal(artifacts?.length, 2)
+  assert.equal(artifacts?.[0]?.status, 'captured')
+  assert.equal(artifacts?.[0]?.path?.replaceAll(String.fromCharCode(92), '/').endsWith('result.json'), true)
+  assert.equal(artifacts?.[0]?.sha256, createHash('sha256').update('{"M3":0.9941848263214289}\n', 'utf8').digest('hex'))
+  assert.match(artifacts?.[0]?.textSnippet ?? '', /0\.9941848263214289/)
+  assert.equal(artifacts?.[1]?.status, 'outside-workspace')
+  assert.equal(artifacts?.[1]?.textSnippet, undefined)
+  t.cleanup()
+})
+
+
+test('T9: collectExplorationBranchTelemetry 捕获 deep 分支 workdir 小型产物清单，即使黑板未写成功也可复盘', () => {
+  const t = makeTmp('prts-branch-workdir-artifacts-')
+  const workspace = join(t.dir, 'ws')
+  const branchDir = join(workspace, '.prts-subtask', 'exp-run-wd-b-wd')
+  mkdirSync(branchDir, { recursive: true })
+  writeFileSync(join(branchDir, 'tmm_calc.py'), 'print("calc")\n', 'utf8')
+  writeFileSync(join(branchDir, 'tmm_result.json'), '{"M3":0.9941848263214289}\n', 'utf8')
+  mkdirSync(join(branchDir, '.git'), { recursive: true })
+  writeFileSync(join(branchDir, '.git', 'ignored.txt'), 'skip\n', 'utf8')
+
+  const runner = {
+    listRuns: () => [{ runId: 'run-wd' }],
+    getRunStatus: () => ({
+      run: { budget: { maxBranches: 1, maxConcurrent: 1, maxRoundsPerBranch: 3, maxTotalCostUsd: 0, maxWallMs: 1000 } },
+      branches: [{ branchId: 'b-wd', sessionId: 's-wd', role: 'deep', status: 'failed', workDir: branchDir }],
+    }),
+  }
+  const rows = collectExplorationBranchTelemetry(runner as any, { workspace } as any)
+  const artifacts = rows[0]?.workdirArtifacts
+  assert.equal(artifacts?.length, 2)
+  assert.deepEqual(artifacts?.map((a) => a.ref).sort(), ['tmm_calc.py', 'tmm_result.json'])
+  const result = artifacts?.find((a) => a.ref === 'tmm_result.json')
+  assert.equal(result?.status, 'captured')
+  assert.match(result?.textSnippet ?? '', /0\.9941848263214289/)
+  t.cleanup()
+})
+
+test('T10: summarizeArmOutcome 保留有界工具时间线与参数摘要，支撑父/分支行为归因', () => {
+  const summary = summarizeArmOutcome({
+    passed: true,
+    telemetry: {
+      wallMs: 1,
+      totalToolCalls: 3,
+      toolCalls: [
+        { seq: 1, name: 'prts_explore_start', sessionId: 'parent', isError: false, durationMs: 10, atMs: 100, argumentSnippet: '{"wait":true}' },
+        { seq: 2, name: 'pwsh', sessionId: 'subtask-b1', isError: false, durationMs: 20, atMs: 110, argumentSnippet: '{"command":"python tmm.py"}' },
+        { seq: 3, name: 'write', sessionId: 'parent', isError: false, durationMs: 5, atMs: 120, argumentSnippet: '{"path":"out/tmm_selection.json"}' },
+      ],
+    },
+    failedChecks: [],
+  })
+  assert.deepEqual(summary.toolCallTimeline, [
+    { seq: 1, name: 'prts_explore_start', sessionId: 'parent', isError: false, durationMs: 10, atMs: 100, argumentSnippet: '{"wait":true}' },
+    { seq: 2, name: 'pwsh', sessionId: 'subtask-b1', isError: false, durationMs: 20, atMs: 110, argumentSnippet: '{"command":"python tmm.py"}' },
+    { seq: 3, name: 'write', sessionId: 'parent', isError: false, durationMs: 5, atMs: 120, argumentSnippet: '{"path":"out/tmm_selection.json"}' },
   ])
 })

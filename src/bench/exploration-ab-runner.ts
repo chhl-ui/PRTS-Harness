@@ -51,6 +51,16 @@ export interface ArmRunErrorSample {
   errorSnippet: string
 }
 
+export interface ArmToolCallTimelineItem {
+  seq: number
+  name: string
+  sessionId?: string
+  isError: boolean
+  durationMs: number
+  atMs?: number
+  argumentSnippet?: string
+}
+
 export interface ArmRunTelemetrySummary {
   passed: boolean
   wallMs: number
@@ -67,6 +77,8 @@ export interface ArmRunTelemetrySummary {
   failedCheckDetails?: Array<{ id: string; detail: string }>
   errorByTool?: Record<string, number>
   errorSamples?: ArmRunErrorSample[]
+  /** 有界工具时间线（含参数摘要），用于区分父会话自救与分支产物贡献。 */
+  toolCallTimeline?: ArmToolCallTimelineItem[]
   explorationBranches?: ExplorationBranchTimingTelemetry[]
   /** 本次隔离运行时的本机 GPU 后台容量配置；用于复盘并发实验条件。 */
   gpuMutexEnabled?: boolean
@@ -178,6 +190,15 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
   const explorationBranches = Array.isArray(t.explorationBranches)
     ? t.explorationBranches as ExplorationBranchTimingTelemetry[]
     : undefined
+  const toolCallTimeline = calls.slice(0, 120).map((c) => ({
+    seq: Number(c?.seq ?? 0),
+    name: String(c?.name ?? 'unknown'),
+    ...(typeof c?.sessionId === 'string' && c.sessionId !== '' ? { sessionId: c.sessionId } : {}),
+    isError: c?.isError === true,
+    durationMs: Number(c?.durationMs ?? 0),
+    ...(typeof c?.atMs === 'number' && Number.isFinite(c.atMs) ? { atMs: c.atMs } : {}),
+    ...(typeof c?.argumentSnippet === 'string' && c.argumentSnippet !== '' ? { argumentSnippet: c.argumentSnippet } : {}),
+  }))
 
   return {
     passed: evalResult.passed === true,
@@ -194,6 +215,7 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     failedCheckIds,
     ...(failedCheckDetails.length > 0 ? { failedCheckDetails } : {}),
     ...(errorCalls.length > 0 ? { errorByTool, errorSamples } : {}),
+    ...(toolCallTimeline.length > 0 ? { toolCallTimeline } : {}),
     ...(explorationBranches === undefined || explorationBranches.length === 0 ? {} : { explorationBranches }),
     ...(typeof t.gpuMutexEnabled === 'boolean' ? { gpuMutexEnabled: t.gpuMutexEnabled } : {}),
     ...(typeof t.gpuBackgroundSlots === 'number' && Number.isFinite(t.gpuBackgroundSlots)

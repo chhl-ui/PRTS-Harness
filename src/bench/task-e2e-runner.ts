@@ -15,9 +15,10 @@
  * 因此同一进程内按串行使用。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { isWithin, realpathBestEffort } from '../authority/index.ts'
 import { runChat } from '../cli/chat.ts'
 import { loadApiKey } from '../cli/secret.ts'
 import { openCoreDb } from '../core/init.ts'
@@ -37,6 +38,7 @@ import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
 import type {
   ExplorationBoardEntryTelemetry,
+  ExplorationEvidenceArtifactTelemetry,
   ExplorationBranchTimingTelemetry,
   ExplorationBranchToolCallTelemetry,
   ExplorationBranchUsageTelemetry,
@@ -145,6 +147,31 @@ async function* linesOf(items: readonly string[]): AsyncGenerator<string> {
   for (const item of items) yield item
 }
 
+const TOOL_ARGUMENT_SNIPPET_MAX_CHARS = 300
+
+function redactToolArguments(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactToolArguments)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = /secret|token|password|api[_-]?key|authorization/i.test(key) ? '<redacted>' : redactToolArguments(item)
+    }
+    return out
+  }
+  return value
+}
+
+function toolArgumentSnippet(args: unknown): string | undefined {
+  if (args === undefined) return undefined
+  try {
+    const text = JSON.stringify(redactToolArguments(args))
+    if (text === undefined) return undefined
+    return text.length > TOOL_ARGUMENT_SNIPPET_MAX_CHARS ? text.slice(0, TOOL_ARGUMENT_SNIPPET_MAX_CHARS) : text
+  } catch {
+    return '[unserializable arguments]'
+  }
+}
+
 interface ExplorationRunnerTelemetrySource {
   listRuns(): Array<{ runId: string }>
   getRunStatus(runId: string): {
@@ -152,6 +179,7 @@ interface ExplorationRunnerTelemetrySource {
     branches: Array<{
       branchId: string
       sessionId?: string
+      workDir?: string
       role: string
       status: string
       createdAtMs?: number
@@ -166,12 +194,136 @@ interface ExplorationRunnerTelemetrySource {
   } | undefined
 }
 
+const EVIDENCE_ARTIFACT_MAX_FILE_BYTES = 256 * 1024
+const EVIDENCE_ARTIFACT_TEXT_MAX_CHARS = 2400
+const EVIDENCE_ARTIFACT_MAX_REFS_PER_BRANCH = 8
+
+function captureEvidenceArtifact(
+  ref: string,
+  branchWorkDir: string,
+  workspace: string,
+): ExplorationEvidenceArtifactTelemetry {
+  const workspaceReal = realpathBestEffort(workspace)
+  const baseReal = realpathBestEffort(branchWorkDir)
+  const candidate = isAbsolute(ref) ? ref : resolve(baseReal, ref)
+  const real = realpathBestEffort(candidate)
+  if (!isWithin(real, workspaceReal)) {
+    return { ref, status: 'outside-workspace' }
+  }
+  const rel = relative(workspaceReal, real)
+  const path = rel === '' ? '.' : rel
+  if (!existsSync(real)) {
+    return { ref, status: 'missing', path }
+  }
+  let st
+  try {
+    st = statSync(real)
+  } catch {
+    return { ref, status: 'read-error', path }
+  }
+  if (!st.isFile()) {
+    return { ref, status: 'non-file', path, sizeBytes: st.size }
+  }
+  if (st.size > EVIDENCE_ARTIFACT_MAX_FILE_BYTES) {
+    return { ref, status: 'too-large', path, sizeBytes: st.size }
+  }
+  try {
+    const buf = readFileSync(real)
+    const sha256 = createHash('sha256').update(buf).digest('hex')
+    const base = { ref, path, sizeBytes: st.size, sha256 }
+    if (buf.includes(0)) {
+      return { ...base, status: 'binary' }
+    }
+    const text = buf.toString('utf8')
+    const truncated = text.length > EVIDENCE_ARTIFACT_TEXT_MAX_CHARS
+    return {
+      ...base,
+      status: 'captured',
+      textSnippet: truncated ? text.slice(0, EVIDENCE_ARTIFACT_TEXT_MAX_CHARS) : text,
+      ...(truncated ? { truncated } : {}),
+    }
+  } catch {
+    return { ref, status: 'read-error', path, sizeBytes: st.size }
+  }
+}
+
+function createEvidenceArtifactCapturer(workspace: string, branchWorkDir: string) {
+  const cache = new Map<string, ExplorationEvidenceArtifactTelemetry>()
+  let uniqueRefsSeen = 0
+  return (refs: readonly string[]): ExplorationEvidenceArtifactTelemetry[] => {
+    const out: ExplorationEvidenceArtifactTelemetry[] = []
+    for (const ref of refs) {
+      const cached = cache.get(ref)
+      if (cached !== undefined) {
+        out.push(cached)
+        continue
+      }
+      if (uniqueRefsSeen >= EVIDENCE_ARTIFACT_MAX_REFS_PER_BRANCH) continue
+      uniqueRefsSeen += 1
+      const artifact = captureEvidenceArtifact(ref, branchWorkDir, workspace)
+      cache.set(ref, artifact)
+      out.push(artifact)
+    }
+    return out
+  }
+}
+
+const WORKDIR_ARTIFACT_MAX_FILES = 8
+const WORKDIR_ARTIFACT_MAX_DEPTH = 2
+
+function isSkippedArtifactName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return lower === '.git'
+    || lower === 'node_modules'
+    || lower === 'secrets'
+    || lower === '.env'
+    || lower.endsWith('.key')
+    || lower.endsWith('.pem')
+}
+
+function collectWorkdirArtifactFiles(root: string): string[] {
+  const files: string[] = []
+  const walk = (dir: string, depth: number): void => {
+    if (files.length >= WORKDIR_ARTIFACT_MAX_FILES || depth > WORKDIR_ARTIFACT_MAX_DEPTH) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (files.length >= WORKDIR_ARTIFACT_MAX_FILES) break
+      if (isSkippedArtifactName(ent.name)) continue
+      const abs = join(dir, ent.name)
+      if (ent.isDirectory()) walk(abs, depth + 1)
+      else if (ent.isFile()) files.push(abs)
+    }
+  }
+  walk(root, 0)
+  return files
+}
+
+function captureBranchWorkdirArtifacts(
+  workspace: string,
+  branchWorkDir: string | undefined,
+): ExplorationEvidenceArtifactTelemetry[] | undefined {
+  if (branchWorkDir === undefined) return undefined
+  const workspaceReal = realpathBestEffort(workspace)
+  const rootReal = realpathBestEffort(branchWorkDir)
+  if (!isWithin(rootReal, workspaceReal) || !existsSync(rootReal)) return undefined
+  return collectWorkdirArtifactFiles(rootReal).map((abs) =>
+    captureEvidenceArtifact(relative(rootReal, abs), rootReal, workspace)
+  )
+}
+
 /** 从探索持久化状态提取自包含报告遥测；临时 dataRoot 删除后仍可复盘生效预算与分支生命周期。 */
 export function collectExplorationBranchTelemetry(
   explorationRunner: ExplorationRunnerTelemetrySource,
   observed?: {
     toolCalls?: readonly ExplorationBranchToolCallTelemetry[]
     usageBySession?: ReadonlyMap<string, ExplorationBranchUsageTelemetry>
+    /** 任务工作区根；提供时会捕获 evidenceRefs 指向的工作区内文件快照。 */
+    workspace?: string
   boardEntryStore?: {
     listBoardEntries(runId: string, opts?: { limit?: number }): Array<ExplorationBoardEntryTelemetry & { branchId: string }>
   }
@@ -187,17 +339,24 @@ export function collectExplorationBranchTelemetry(
       const successfulBoardPosts = boardPosts.filter((c) => c.isError !== true)
       const boardPostTimes = successfulBoardPosts.map((c) => c.atMs).filter((v): v is number => typeof v === 'number')
       const usage = branch.sessionId === undefined ? undefined : observed?.usageBySession?.get(branch.sessionId)
+      const captureArtifacts = observed?.workspace === undefined
+        ? undefined
+        : createEvidenceArtifactCapturer(observed.workspace, branch.workDir ?? observed.workspace)
       const boardEntries = observed?.boardEntryStore?.listBoardEntries(run.runId, { limit: 200 })
         .filter((entry) => entry.branchId === branch.branchId)
-        .map((entry) => ({
-          entryId: entry.entryId,
-          kind: entry.kind,
-          title: entry.title,
-          content: entry.content,
-          evidenceRefs: [...entry.evidenceRefs],
-          sourceTrust: entry.sourceTrust,
-          createdAtMs: entry.createdAtMs,
-        }))
+        .map((entry) => {
+          const evidenceArtifacts = captureArtifacts?.(entry.evidenceRefs)
+          return {
+            entryId: entry.entryId,
+            kind: entry.kind,
+            title: entry.title,
+            content: entry.content,
+            evidenceRefs: [...entry.evidenceRefs],
+            sourceTrust: entry.sourceTrust,
+            createdAtMs: entry.createdAtMs,
+            ...(evidenceArtifacts === undefined || evidenceArtifacts.length === 0 ? {} : { evidenceArtifacts }),
+          }
+        })
       out.push({
         runId: run.runId,
         branchId: branch.branchId,
@@ -231,6 +390,12 @@ export function collectExplorationBranchTelemetry(
           ? { noBlackboardProgress: true }
           : {}),
         ...(boardEntries === undefined || boardEntries.length === 0 ? {} : { boardEntries }),
+        ...(observed?.workspace === undefined
+          ? {}
+          : (() => {
+            const workdirArtifacts = captureBranchWorkdirArtifacts(observed.workspace, branch.workDir)
+            return workdirArtifacts === undefined || workdirArtifacts.length === 0 ? {} : { workdirArtifacts }
+          })()),
       })
     }
   }
@@ -419,7 +584,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       })
       : undefined
 
-    const callStarts = new Map<string, number>()
+    const callStarts = new Map<string, { startedAtMs: number; argumentSnippet?: string }>()
     const toolCalls: Array<{
       seq: number
       name: string
@@ -427,6 +592,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       isError: boolean
       durationMs: number
       atMs: number
+      argumentSnippet?: string
       errorSnippet?: string
     }> = []
     let seq = 0
@@ -443,13 +609,18 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     const activePrice = resolveActiveModelPrice(opts.backend === 'local')
 
     const offExec = app.ctx.on('tools/execute', async (exec: any, next: () => unknown) => {
-      callStarts.set(String(exec.callId), Date.now())
+      const argumentSnippet = toolArgumentSnippet(exec?.arguments)
+      callStarts.set(String(exec.callId), {
+        startedAtMs: Date.now(),
+        ...(argumentSnippet === undefined ? {} : { argumentSnippet }),
+      })
       return next()
     })
     const offResult = app.ctx.events?.on?.('tools/result', (exec: any, res: any) => {
       seq += 1
-      const started = callStarts.get(String(exec.callId)) ?? Date.now()
+      const started = callStarts.get(String(exec.callId)) ?? { startedAtMs: Date.now() }
       callStarts.delete(String(exec.callId))
+      const argumentSnippet = toolArgumentSnippet(exec?.arguments) ?? started.argumentSnippet
       const isErr = res?.isError === true
       if (isErr) { consecutiveErrors += 1; if (consecutiveErrors > maxConsecutiveErrors) maxConsecutiveErrors = consecutiveErrors } else consecutiveErrors = 0
       if (isSandboxDenial(res)) toolDeniedCount += 1
@@ -460,8 +631,9 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
         name: String(exec.name ?? 'unknown'),
         ...(typeof sid === 'string' && sid !== '' ? { sessionId: sid } : {}),
         isError: isErr,
-        durationMs: Math.max(0, Date.now() - started),
+        durationMs: Math.max(0, Date.now() - started.startedAtMs),
         atMs: Date.now(),
+        ...(argumentSnippet === undefined ? {} : { argumentSnippet }),
         ...(isErr ? { errorSnippet: raw.slice(0, 140) } : {}),
       })
     })
@@ -550,7 +722,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     const auditDeniedCount = app.authority.auditLog.query({ kinds: ['tool.denied'], limit: 100 }).length
     const explorationBranches = app.explorationRunner === undefined
       ? []
-      : collectExplorationBranchTelemetry(app.explorationRunner, { toolCalls, usageBySession, boardEntryStore: app.explorationStore })
+      : collectExplorationBranchTelemetry(app.explorationRunner, { toolCalls, usageBySession, boardEntryStore: app.explorationStore, workspace })
     const telemetry = {
       settled: lastSettled, wallMs, toolCalls,
       totalToolCalls: toolCalls.length,
