@@ -2,7 +2,7 @@
 
 > 详细判据与恢复命令见 [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md)；已闭环历史记录与审计详录见 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)；探索架构设计见 [`design-long-task-exploration-2026-11-26.md`](design-long-task-exploration-2026-11-26.md)。
 >
-> 最后更新：**2026-11-28**（完成本机 GPU 后台槽位切片：`PRTS_GPU_BACKGROUND_SLOTS` 默认 1、最大钳 2，Pool E harness 支持隔离 seed policy / prompt suffix 并记录 `gpuMutexEnabled/gpuBackgroundSlots`；全量 **321 文件 / 1657 用例 0 失败**，`npm run typecheck` 0 错误；本地双槽受控复跑证明准入瓶颈已消除但 scout 60s 执行质量仍负，继续维持 `triggerMode='manual'`，`C:\prts-data` 零污染）。
+> 最后更新：**2026-11-28**（完成本机 GPU 后台槽位切片：`PRTS_GPU_BACKGROUND_SLOTS` 默认 1、最大钳 2，Pool E harness 支持隔离 seed policy / prompt suffix 并记录 `gpuMutexEnabled/gpuBackgroundSlots`；全量 **321 文件 / 1658 用例 0 失败**，`npm run typecheck` 0 错误；本地双槽受控复跑证明准入瓶颈已消除但 scout 60s 执行质量仍负，继续维持 `triggerMode='manual'`，`C:\prts-data` 零污染）。
 
 ---
 
@@ -59,7 +59,7 @@
 - **分层测试运行器重构（2026-11-27）**：新增 `scripts/run-tests.mjs`（Tier 1 并行 311 文件 + Tier 2 串行 OS/PTY/沙箱 9 文件，含 `taskkill /T` 超时清理），消除 Windows ConPTY / AppContainer 并发竞态；全量 **320 文件 / 1646 用例 0 失败**（`test:unit` 1595/1595、`test:os` 51/51），`npm run typecheck` 0 错误。
 - **执行控制面切片（2026-11-27，`52b14ce`）**：`src/runtime/execution/resource-broker.ts` 统一后台 Actor 与探索分支的 worker 资源准入顺序（先 `LocalGpuMutex`、后 `CostArbiter`），墙钟截止可中断 GPU 排队并在启动 worker 前重算剩余执行预算；`exploration_branches` 幂等迁移出 `queue_wait_ms/resource_wait_ms/setup_ms/execution_ms` 并映射为 `queueWaitMs/resourceWaitMs/setupMs/executionMs`，`task-e2e-runner` → `summarizeArmOutcome` 透传 `explorationBranches` 供 Pool E 归因排队/资源/setup/执行耗时。新增 EC1–EC3、BA4、T4 回归；全量 **321 文件 / 1651 用例 0 失败**。
 - **探索预算/分支执行语义切片（2026-11-28，工作区本轮）**：`branchTimeoutMs` 成为显式预算字段，runner 按「剩余墙钟 / 串行波次数」给分支公平份额，份额不足时以 `insufficient-branch-wall-share` 明确失败；分支提示注入实际秒级预算与反轮询纪律。`wait=true` 不再无限阻塞，缺省最长 `min(120s, 当前回合超时/2)`，也可用 `waitTimeoutMs` 显式控制；超时返回部分快照且分支继续后台运行。Charter A/B 报告新增 `exploredPassCount/exploredPassRate` 条件口径（仅统计 `explorationUsed=true`），不替代原 intent-to-treat 门禁。全量 **321 文件 / 1653 用例 0 失败**。
-- **本机 GPU 后台槽位与 Pool E 受控并发探针（2026-11-28，`e926856` + `c85692b`）**：`PRTS_GPU_BACKGROUND_SLOTS` 显式控制本地后台 worker GPU 租约数，默认 `1`、正整数最大钳 `2`，非法值回退默认；`PRTS_GPU_MUTEX=off` 仍是唯一关闭机制开关。Pool E harness 新增 `--seed-policy` / `--prompt-suffix-file`，报告记录 `gpuMutexEnabled/gpuBackgroundSlots` 与种子 PolicyBundle。全量 **321 文件 / 1657 用例 0 失败**。
+- **本机 GPU 后台槽位与 Pool E 受控并发探针（2026-11-28，`e926856` + `c85692b`）**：`PRTS_GPU_BACKGROUND_SLOTS` 显式控制本地后台 worker GPU 租约数，默认 `1`、正整数最大钳 `2`，非法值回退默认；`PRTS_GPU_MUTEX=off` 仍是唯一关闭机制开关。Pool E harness 新增 `--seed-policy` / `--prompt-suffix-file`，报告记录 `gpuMutexEnabled/gpuBackgroundSlots` 与种子 PolicyBundle。全量 **321 文件 / 1658 用例 0 失败**。
 
 ---
 
