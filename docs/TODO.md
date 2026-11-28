@@ -2,7 +2,7 @@
 
 > 详细判据与恢复命令见 [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md)；已闭环历史记录与审计详录见 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)；探索架构设计见 [`design-long-task-exploration-2026-11-26.md`](design-long-task-exploration-2026-11-26.md)。
 >
-> 最后更新：**2026-11-28**（完成本机 GPU 后台槽位切片：`PRTS_GPU_BACKGROUND_SLOTS` 默认 1、最大钳 2，Pool E harness 支持隔离 seed policy / prompt suffix 并记录 `gpuMutexEnabled/gpuBackgroundSlots`；全量 **321 文件 / 1658 用例 0 失败**，`npm run typecheck` 0 错误；本地双槽受控复跑证明准入瓶颈已消除但 scout 60s 执行质量仍负，继续维持 `triggerMode='manual'`，`C:\prts-data` 零污染）。
+> 最后更新：**2026-11-28**（完成探索回合预算执行与最终回合确定性收敛：`maxRoundsPerBranch` 现在按 `assistant-stream start` 真实剪枝，倒数第二轮会向无黑板产出的分支排入 exact-template `steer`；全量 **321 文件 / 1661 用例 0 失败**，`npm run typecheck` 0 错误；本地 E02 实证两 scout 均有成功黑板写入，但 Explore 仍失败，瓶颈转移到父会话整合/任务执行质量，继续维持 `triggerMode='manual'`，`C:\prts-data` 零污染）。
 
 ---
 
@@ -60,6 +60,7 @@
 - **执行控制面切片（2026-11-27，`52b14ce`）**：`src/runtime/execution/resource-broker.ts` 统一后台 Actor 与探索分支的 worker 资源准入顺序（先 `LocalGpuMutex`、后 `CostArbiter`），墙钟截止可中断 GPU 排队并在启动 worker 前重算剩余执行预算；`exploration_branches` 幂等迁移出 `queue_wait_ms/resource_wait_ms/setup_ms/execution_ms` 并映射为 `queueWaitMs/resourceWaitMs/setupMs/executionMs`，`task-e2e-runner` → `summarizeArmOutcome` 透传 `explorationBranches` 供 Pool E 归因排队/资源/setup/执行耗时。新增 EC1–EC3、BA4、T4 回归；全量 **321 文件 / 1651 用例 0 失败**。
 - **探索预算/分支执行语义切片（2026-11-28，工作区本轮）**：`branchTimeoutMs` 成为显式预算字段，runner 按「剩余墙钟 / 串行波次数」给分支公平份额，份额不足时以 `insufficient-branch-wall-share` 明确失败；分支提示注入实际秒级预算与反轮询纪律。`wait=true` 不再无限阻塞，缺省最长 `min(120s, 当前回合超时/2)`，也可用 `waitTimeoutMs` 显式控制；超时返回部分快照且分支继续后台运行。Charter A/B 报告新增 `exploredPassCount/exploredPassRate` 条件口径（仅统计 `explorationUsed=true`），不替代原 intent-to-treat 门禁。全量 **321 文件 / 1653 用例 0 失败**。
 - **本机 GPU 后台槽位与 Pool E 受控并发探针（2026-11-28，`e926856` + `c85692b`）**：`PRTS_GPU_BACKGROUND_SLOTS` 显式控制本地后台 worker GPU 租约数，默认 `1`、正整数最大钳 `2`，非法值回退默认；`PRTS_GPU_MUTEX=off` 仍是唯一关闭机制开关。Pool E harness 新增 `--seed-policy` / `--prompt-suffix-file`，报告记录 `gpuMutexEnabled/gpuBackgroundSlots` 与种子 PolicyBundle。全量 **321 文件 / 1658 用例 0 失败**。
+- **探索回合预算执行与最终回合确定性收敛（2026-11-28，`f13de4e` + `ea42bfb`）**：`maxRoundsPerBranch` 从纯 schema 字段变为执行约束，`attachLedgerHooks` 旁路观测 `assistant-stream start` 并按分支会话计数，超过预算在第 `N+1` 轮开始前以 `branch-rounds-exceeded(N+1/N)` 剪枝；本地零费用实验也适用。倒数第二轮会对尚无黑板产出的分支排入确定性 `agent.steer()`，给出 `prts_board_post` exact template（`content<=300`）。新增 EC7–EC9；全量 **321 文件 / 1661 用例 0 失败**。本地 E02 实证：未模板化前一 scout `board=1/1`、另一 `0/0`；exact template 后两 scout `board=2/2` 与 `2/1`，但 Explore 仍失败且父会话产物只有 `results.M1/M2/M3` 不合格，说明瓶颈已转移到父会话整合/任务执行质量。
 
 ---
 
