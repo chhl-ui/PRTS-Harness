@@ -60,7 +60,7 @@ import {
 } from '../exploration/index.ts'
 import { priceOf } from '../cost/index.ts'
 import {
-  attachForegroundGpuLock, createLocalGpuMutex, shouldEnableLocalGpuMutex,
+  attachForegroundGpuLock, createLocalGpuMutex, resolveLocalGpuBackgroundSlots, shouldEnableLocalGpuMutex,
   type LocalGpuMutex,
 } from './gpu-mutex.ts'
 import {
@@ -765,6 +765,7 @@ async function wireBootedRuntime(params: {
   })
   const gpuMutex = createLocalGpuMutex({
     enabled: shouldEnableLocalGpuMutex(o.dataRoot),
+    backgroundSlots: resolveLocalGpuBackgroundSlots(),
   })
   let explorationStore: ExplorationStore | undefined
   try {

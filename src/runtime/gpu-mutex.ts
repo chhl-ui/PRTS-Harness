@@ -1,13 +1,16 @@
 /**
- * 本机单卡 GPU 硬互斥锁（ADR-22 / E6）：
+ * 本机单卡 GPU 后台容量锁（ADR-22 / E6）：
  *
- * 针对本机 Strata / llama.cpp 单卡场景，确保后台模型阶段（认知编译、
- * 事实抽取、向量嵌入、自主唤醒、后台任务）绝不在前台流式生成期间
- * 并发抢占本机 GPU 队列，防止并发预填触发 Windows TDR `0x116` 或 OOM。
+ * 针对本机 Strata / llama.cpp 单卡场景，约束后台模型阶段（认知编译、
+ * 事实抽取、向量嵌入、自主唤醒、后台任务）不得在前台流式生成期间新入场，
+ * 以降低并发预填触发 Windows TDR `0x116` 或 OOM 的风险。
  *
  * 纪律：
- * - 前台优先且永不等待：`acquireForeground()` 同步递增引用计数；
- * - 后台尝试式/排队式准入：`tryAcquireBackground()` 在前台或另一后台忙碌时
+ * - 前台优先且永不等待：`acquireForeground()` 同步递增引用计数；前台活跃期间
+ *   只阻止新的后台准入，不抢占已经持有槽位的后台；
+ * - 后台容量显式化：默认 `backgroundSlots=1`（等价旧硬互斥），本机单卡硬上限 2；
+ *   只有实测可控的 llama.cpp 并行槽位场景才应通过 `PRTS_GPU_BACKGROUND_SLOTS=2` 放开；
+ * - 后台尝试式/排队式准入：`tryAcquireBackground()` 在前台活跃或槽位占满时
  *   立即返回 `null`（让调度器延后重排），`acquireBackground()` 挂起等待队列；
  * - 所有 `release()` 幂等，并挂接 `session/event` / `session/disposed` 兜底防止泄漏；
  * - 未开启（`enabled: false`，例如纯 DeepSeek 云端）时所有操作零阻塞退化为直通。
@@ -15,15 +18,22 @@
 import { readLocalFallback, readProfileIfPresent } from './model-profile.ts'
 
 export interface LocalGpuMutexOptions {
-  /** 是否开启硬互斥锁，默认 true。 */
+  /** 是否开启后台容量锁，默认 true。 */
   enabled?: boolean
+  /** 后台并发槽位数；默认 1，本地单卡硬上限 2。 */
+  backgroundSlots?: number
   log?: (msg: string) => void
 }
 
 export interface LocalGpuMutexStats {
   enabled: boolean
   foregroundActive: number
+  /** 兼容字段：是否至少有一个后台槽位被占用。 */
   backgroundActive: boolean
+  /** 当前被占用的后台槽位数。 */
+  backgroundActiveCount: number
+  /** 本实例允许的后台并发槽位数。 */
+  backgroundSlots: number
   backgroundQueued: number
   backgroundDeferred: number
   backgroundCompleted: number
@@ -31,6 +41,7 @@ export interface LocalGpuMutexStats {
 
 export interface LocalGpuMutex {
   readonly enabled: boolean
+  readonly backgroundSlots: number
   isForegroundBusy(): boolean
   acquireForeground(label?: string): () => void
   tryAcquireBackground(label?: string): (() => void) | null
@@ -45,21 +56,43 @@ interface QueuedWaiter {
   cleanupAbort?: () => void
 }
 
+export const DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS = 1
+export const MAX_LOCAL_GPU_BACKGROUND_SLOTS = 2
+
+function normalizeBackgroundSlots(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1) {
+    return DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS
+  }
+  return Math.min(MAX_LOCAL_GPU_BACKGROUND_SLOTS, raw)
+}
+
+/**
+ * 解析本机后台 GPU 并发槽位。默认 1 保持旧硬互斥；`PRTS_GPU_BACKGROUND_SLOTS`
+ * 只接受正整数并钳到本机已验证上限 2，0/非法值回落 1（关闭互斥请用 `PRTS_GPU_MUTEX=off`）。
+ */
+export function resolveLocalGpuBackgroundSlots(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.PRTS_GPU_BACKGROUND_SLOTS?.trim()
+  if (raw === undefined || raw === '') return DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS
+  return normalizeBackgroundSlots(Number(raw))
+}
+
 export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMutex {
   const enabled = opts.enabled ?? true
+  const backgroundSlots = normalizeBackgroundSlots(opts.backgroundSlots)
   let foregroundActive = 0
-  let backgroundActive = false
+  let backgroundActiveCount = 0
   let backgroundDeferred = 0
   let backgroundCompleted = 0
   const waiters: QueuedWaiter[] = []
 
   const drainQueue = (): void => {
-    while (!backgroundActive && foregroundActive === 0 && waiters.length > 0) {
+    while (backgroundActiveCount < backgroundSlots && foregroundActive === 0 && waiters.length > 0) {
       const next = waiters.shift()!
       next.cleanupAbort?.()
-      backgroundActive = true
+      backgroundActiveCount += 1
       next.resolve(makeBackgroundRelease())
-      return
     }
   }
 
@@ -68,7 +101,7 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
     return () => {
       if (released) return
       released = true
-      backgroundActive = false
+      backgroundActiveCount = Math.max(0, backgroundActiveCount - 1)
       backgroundCompleted += 1
       drainQueue()
     }
@@ -76,6 +109,7 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
 
   return {
     enabled,
+    backgroundSlots,
 
     isForegroundBusy(): boolean {
       return enabled && foregroundActive > 0
@@ -102,11 +136,11 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
           backgroundCompleted += 1
         }
       }
-      if (foregroundActive > 0 || backgroundActive) {
+      if (foregroundActive > 0 || backgroundActiveCount >= backgroundSlots) {
         backgroundDeferred += 1
         return null
       }
-      backgroundActive = true
+      backgroundActiveCount += 1
       return makeBackgroundRelease()
     },
 
@@ -122,8 +156,8 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
           backgroundCompleted += 1
         })
       }
-      if (foregroundActive === 0 && !backgroundActive) {
-        backgroundActive = true
+      if (foregroundActive === 0 && backgroundActiveCount < backgroundSlots) {
+        backgroundActiveCount += 1
         return Promise.resolve(makeBackgroundRelease())
       }
       return new Promise<() => void>((resolve, reject) => {
@@ -145,7 +179,9 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
       return {
         enabled,
         foregroundActive,
-        backgroundActive,
+        backgroundActive: backgroundActiveCount > 0,
+        backgroundActiveCount,
+        backgroundSlots,
         backgroundQueued: waiters.length,
         backgroundDeferred,
         backgroundCompleted,

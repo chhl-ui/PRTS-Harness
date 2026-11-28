@@ -216,6 +216,13 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '压缩余量占窗口的比例（默认 1/16 = 6.25%）。0 会让余量归零、生成阶段贴着窗口边缘，故不接受；≥1 会把窗口全吃掉，也不接受。与 config/prts.yml 的 `headroomTokens: DSH_CONTEXT_WINDOW / 16` 同源，改这里必须同步改配置。',
     resolver: 'src/runtime/compaction-budget.ts:resolveCompactionBudget',
   },
+  {
+    name: 'PRTS_GPU_BACKGROUND_SLOTS',
+    source: 'manual',
+    zero: 'invalid',
+    reason: '本机后台 GPU 并发槽位数。0 不是「关闭后台」的合法语义——会让后台资源准入永久排队或静默失败；关闭互斥应用 PRTS_GPU_MUTEX=off。默认 1 保持旧硬互斥，正整数最大钳到本机已实测上限 2。',
+    resolver: 'src/runtime/gpu-mutex.ts:resolveLocalGpuBackgroundSlots',
+  },
 ]
 
 /**
@@ -244,6 +251,8 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_COMPACT_MAX_TOKENS',
   'PRTS_COMPACT_HEADROOM_TOKENS',
   'PRTS_COMPACT_HEADROOM_RATIO',
+  // 2026-11-28：本机后台 GPU 槽位显式化（`resolveLocalGpuBackgroundSlots`）。
+  'PRTS_GPU_BACKGROUND_SLOTS',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */

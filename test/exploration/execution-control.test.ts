@@ -1,8 +1,9 @@
 /**
- * 执行控制面切片测试（EC1–EC3）：
+ * 执行控制面切片测试（EC1–EC6）：
  * - EC1: worker 资源租约先等 GPU、后占 CostArbiter；墙钟截止必须中断 GPU 排队；
  * - EC2: ExplorationRunner 等 GPU 时不得占 arbiter lease，且持久化 queue/resource/setup/execution 计时；
- * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列。
+ * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列；
+ * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,7 +22,7 @@ import {
 } from '../../src/exploration/index.ts'
 import { Ledger, type TaskId } from '../../src/ledger/index.ts'
 import { acquireWorkerResources } from '../../src/runtime/execution/resource-broker.ts'
-import type { LocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
+import { createLocalGpuMutex, type LocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const OWNER = { kind: 'owner' } as const
@@ -226,6 +227,73 @@ test('EC2 ExplorationRunner：GPU 排队不占 arbiter lease，分支持久化�
   }
 })
 
+
+test('EC6 ExplorationRunner 真实 GPU 槽位：backgroundSlots=2 时两分支真并发，默认单槽保持串行', async () => {
+  for (const [backgroundSlots, expectedMaxActive] of [[1, 1], [2, 2]] as const) {
+    const t = makeTmp(`prts-ec6-${backgroundSlots}-`)
+    const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+    let activeFollowups = 0
+    let maxActiveFollowups = 0
+    const runner = createExplorationRunner({
+      ctx: {
+        get: (n: string) => n !== 'agents' ? undefined : {
+          create: async () => {
+            const agent = {
+              status: 'running',
+              followup: () => {
+                activeFollowups += 1
+                maxActiveFollowups = Math.max(maxActiveFollowups, activeFollowups)
+                setTimeout(() => {
+                  activeFollowups = Math.max(0, activeFollowups - 1)
+                  agent.status = 'idle'
+                }, 120)
+              },
+              cancel: () => { agent.status = 'idle' },
+            }
+            return { agent, dispose: async () => {} }
+          },
+        },
+      },
+      store,
+      blackboard,
+      authority,
+      ledger,
+      workspace,
+      dataRoot,
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      gpuMutex: createLocalGpuMutex({ enabled: true, backgroundSlots }),
+      timeoutMs: 2_000,
+      summaryWaitMs: 0,
+    })
+
+    try {
+      const draft = ledger.create(OWNER, { title: `GPU slots ${backgroundSlots}`, objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+      const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+      const { run } = runner.startRun({
+        taskId: task.id,
+        parentSessionId: `lead-ec6-${backgroundSlots}`,
+        goal: 'prove worker GPU slots',
+        branches: [
+          { branchId: `b-slot-${backgroundSlots}-1`, role: 'scout', angle: 'a1', falsificationCriterion: 'f1', prompt: 'p1' },
+          { branchId: `b-slot-${backgroundSlots}-2`, role: 'scout', angle: 'a2', falsificationCriterion: 'f2', prompt: 'p2' },
+        ],
+        budget: { maxBranches: 2, maxConcurrent: 2, maxWallMs: 10_000, branchTimeoutMs: 2_000 },
+      })
+      const settled = await runner.waitForRun(run.runId)
+      assert.deepEqual(settled.branches.map((b) => b.status), ['completed', 'completed'])
+      assert.equal(
+        maxActiveFollowups,
+        expectedMaxActive,
+        `backgroundSlots=${backgroundSlots} 下最大并发 followup 应为 ${expectedMaxActive}，实际 ${maxActiveFollowups}`,
+      )
+    } finally {
+      await runner.dispose()
+      store.close()
+      t.cleanup(ledger, authority)
+    }
+  }
+})
 
 test('EC4 分支执行预算：串行波次按剩余墙钟公平切分，过小份额拒绝空转', async () => {
   assert.equal(resolveBranchExecutionTimeoutMs({

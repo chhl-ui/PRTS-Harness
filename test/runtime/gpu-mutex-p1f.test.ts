@@ -1,10 +1,11 @@
 /**
- * P1-f / ADR-22 本机单卡 GPU 硬互斥锁测试（GM1–GM3）：
+ * P1-f / ADR-22 本机单卡 GPU 后台容量锁测试（GM1–GM5）：
  *
  * - GM1：前台 llm/stream 无论与 attachEphemeralTail 谁先挂钩，计数严格为 1；
  *        流正常完成、抛错、提前 break 时计数归零；前台忙碌期间 memoryScheduler 不调 generator；
  * - GM2：wake-clock 尊重前台忙判据，acquireBackground 在前台退出后按 FIFO 解锁唤醒且支持 AbortSignal；
- * - GM3：shouldEnableLocalGpuMutex 对云端/本地 profile/localhost URL/localFallback/env 覆盖判定正确。
+ * - GM3：shouldEnableLocalGpuMutex 对云端/本地 profile/localhost URL/localFallback/env 覆盖判定正确；
+ * - GM4/GM5：backgroundSlots 默认保持 1，显式 2 时后台可并发但前台仍阻断新准入。
  */
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -16,6 +17,7 @@ import { attachEphemeralTail } from '../../src/runtime/ephemeral-tail.ts'
 import {
   attachForegroundGpuLock,
   createLocalGpuMutex,
+  resolveLocalGpuBackgroundSlots,
   shouldEnableLocalGpuMutex,
 } from '../../src/runtime/gpu-mutex.ts'
 import { attachMemoryScheduler } from '../../src/runtime/memory-scheduler.ts'
@@ -268,4 +270,85 @@ test('GM3: shouldEnableLocalGpuMutex 自动检测云端/本地 profile/localhost
   writeProfile(dataDir, 'deepseek')
   assert.equal(shouldEnableLocalGpuMutex(dataDir, {}), false)
   assert.equal(shouldEnableLocalGpuMutex(dataDir, { PRTS_GPU_MUTEX: 'on' }), true)
+})
+
+test('GM4: backgroundSlots=2 允许两个后台租约并发，前台仍阻断新后台且释放后按 FIFO 补位', async () => {
+  const flush = async (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+  const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 2 })
+  assert.equal(gpuMutex.stats().backgroundSlots, 2)
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 0)
+  assert.equal(gpuMutex.stats().backgroundActive, false)
+
+  const bg1Rel = await gpuMutex.acquireBackground('bg1')
+  const bg2Rel = await gpuMutex.acquireBackground('bg2')
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 2)
+  assert.equal(gpuMutex.stats().backgroundActive, true)
+
+  let bg3Started = false
+  const bg3Promise = gpuMutex.acquireBackground('bg3').then((rel) => {
+    bg3Started = true
+    return rel
+  })
+  await flush()
+  assert.equal(bg3Started, false, '两个槽位占满时第三后台必须排队')
+  assert.equal(gpuMutex.stats().backgroundQueued, 1)
+
+  bg1Rel()
+  const bg3Rel = await bg3Promise
+  assert.equal(bg3Started, true, '释放一个槽位后 FIFO 等待者应补位')
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 2)
+  assert.equal(gpuMutex.stats().backgroundQueued, 0)
+
+  const fgRel = gpuMutex.acquireForeground('fg-turn')
+  bg2Rel()
+  await flush()
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 1, '前台不抢占已持槽后台，但释放应正常计数')
+
+  let bg4Started = false
+  const bg4Promise = gpuMutex.acquireBackground('bg4').then((rel) => {
+    bg4Started = true
+    return rel
+  })
+  await flush()
+  assert.equal(bg4Started, false, '前台忙碌时即使后台槽位空闲也不得新准入')
+  assert.equal(gpuMutex.stats().backgroundQueued, 1)
+
+  fgRel()
+  const bg4Rel = await bg4Promise
+  assert.equal(bg4Started, true, '前台释放后等待者应按 FIFO 补上空闲槽位')
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 2)
+
+  bg3Rel()
+  bg4Rel()
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 0)
+  assert.equal(gpuMutex.stats().backgroundActive, false)
+})
+
+test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBackgroundSlots 默认 1 且最大钳到 2', () => {
+  const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 2 })
+  const r1 = gpuMutex.tryAcquireBackground('try1')
+  const r2 = gpuMutex.tryAcquireBackground('try2')
+  const r3 = gpuMutex.tryAcquireBackground('try3')
+  assert.notEqual(r1, null)
+  assert.notEqual(r2, null)
+  assert.equal(r3, null, '超出显式槽位的尝试式获取必须立即让调度器延后')
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 2)
+  assert.equal(gpuMutex.stats().backgroundDeferred, 1)
+  r1?.()
+  const r4 = gpuMutex.tryAcquireBackground('try4')
+  assert.notEqual(r4, null, '释放一个槽位后尝试式获取应能补位')
+  r2?.()
+  r4?.()
+
+  assert.equal(resolveLocalGpuBackgroundSlots({}), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '2' }), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: ' 2 ' }), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '3' }), 2, '超出本地实测上限必须钳到 2')
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '0' }), 1, '0 不是关闭后台的合法语义')
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '-1' }), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: 'abc' }), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1.5' }), 1)
+
+  const defaulted = createLocalGpuMutex({ enabled: true })
+  assert.equal(defaulted.stats().backgroundSlots, 1, '默认必须保持原有单后台互斥语义')
 })

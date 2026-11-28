@@ -38,7 +38,7 @@ import { createCostArbiter } from '../cost/index.ts'
 import { ExplorationStore } from '../exploration/index.ts'
 import { MemoryStore } from '../memory/index.ts'
 import { EpisodeStore } from '../runtime/episode-recorder.ts'
-import { createLocalGpuMutex } from '../runtime/gpu-mutex.ts'
+import { createLocalGpuMutex, resolveLocalGpuBackgroundSlots } from '../runtime/gpu-mutex.ts'
 import { assertNotProtectedPath, loadFrozenDataset } from '../bench/task-e2e-runner.ts'
 import {
   MetaAssetGraph,
@@ -249,7 +249,7 @@ async function run(args: string[], dataRoot: string): Promise<number> {
       baselineCache: baseline,
       ...(opt(args, '--eval-cache') === undefined ? {} : { evalCacheDir: opt(args, '--eval-cache')! }),
       ...(opt(args, '--max-fresh-evals') === undefined ? {} : { maxFreshEvals: Number(opt(args, '--max-fresh-evals')) }),
-      gpuMutex: createLocalGpuMutex({ enabled: backend === 'local' }),
+      gpuMutex: createLocalGpuMutex({ enabled: backend === 'local', backgroundSlots: resolveLocalGpuBackgroundSlots() }),
       episodes,
       domainPrefixFor: (id) => sampleIdToPrefix.get(id) ?? devIdToPrefix.get(id) ?? holdIdToPrefix.get(id) ?? 'bench',
     })
@@ -666,7 +666,7 @@ async function runDual(args: string[], dataRoot: string): Promise<number> {
       baselineCache: baseline,
       ...(opt(args, '--eval-cache') === undefined ? {} : { evalCacheDir: opt(args, '--eval-cache')! }),
       ...(opt(args, '--max-fresh-evals') === undefined ? {} : { maxFreshEvals: Number(opt(args, '--max-fresh-evals')) }),
-      gpuMutex: createLocalGpuMutex({ enabled: backend === 'local' }),
+      gpuMutex: createLocalGpuMutex({ enabled: backend === 'local', backgroundSlots: resolveLocalGpuBackgroundSlots() }),
       episodes,
       domainPrefixFor: (id) => sampleIdToPrefix.get(id) ?? 'bench',
     })
