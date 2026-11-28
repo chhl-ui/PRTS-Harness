@@ -354,3 +354,39 @@ test('T5: summarizeArmOutcome 保留 GPU 互斥启用状态与后台槽位，支
   assert.equal(summary.gpuMutexEnabled, true)
   assert.equal(summary.gpuBackgroundSlots, 2)
 })
+
+
+test('T6: collectExplorationBranchTelemetry 按 branch sessionId 汇总 turn/tool/token 与黑板进度', () => {
+  const branch = {
+    branchId: 'b1', runId: 'r1', role: 'scout', sessionId: 'subtask-exp-r1-b1', workDir: 'w',
+    angle: 'a', falsificationCriterion: 'f', prompt: 'p', status: 'failed', errorCode: 'branch-timeout',
+    createdAtMs: 100, startedAtMs: 110, finishedAtMs: 200, updatedAtMs: 200,
+  }
+  const run = {
+    runId: 'r1', taskId: 'T', parentSessionId: 'parent', goal: 'g', phase: 'scout',
+    budget: { maxBranches: 2, maxConcurrent: 2, maxRoundsPerBranch: 3, maxTotalCostUsd: 0.4, maxWallMs: 180000, branchTimeoutMs: 60000 },
+    spentUsd: 0, createdAtMs: 90, updatedAtMs: 200,
+  }
+  const source = {
+    listRuns: () => [run],
+    getRunStatus: () => ({ run, branches: [branch], boardCount: 0 }),
+  }
+  const rows = collectExplorationBranchTelemetry(source as any, {
+    toolCalls: [
+      { seq: 1, name: 'read', sessionId: branch.sessionId, isError: false, durationMs: 3, atMs: 120 },
+      { seq: 2, name: 'prts_board_post', sessionId: branch.sessionId, isError: true, durationMs: 2, atMs: 130 },
+      { seq: 3, name: 'read', sessionId: 'other', isError: false, durationMs: 2, atMs: 131 },
+    ] as any,
+    usageBySession: new Map([[branch.sessionId, { turnCount: 3, inputTokens: 1000, outputTokens: 200 }]]) as any,
+  })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].turnCount, 3)
+  assert.equal(rows[0].inputTokens, 1000)
+  assert.equal(rows[0].outputTokens, 200)
+  assert.equal(rows[0].toolCallCount, 2)
+  assert.equal(rows[0].toolErrorCount, 1)
+  assert.equal(rows[0].boardPostAttempts, 1)
+  assert.equal(rows[0].boardPostSuccesses, 0)
+  assert.equal(rows[0].lastBoardPostAtMs, undefined)
+  assert.equal(rows[0].noBlackboardProgress, true)
+})

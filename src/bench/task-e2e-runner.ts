@@ -35,7 +35,12 @@ import {
 } from '../runtime/episode-recorder.ts'
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
-import type { ExplorationBranchTimingTelemetry, ExplorationBudgetTelemetry } from './exploration-telemetry.ts'
+import type {
+  ExplorationBranchTimingTelemetry,
+  ExplorationBranchToolCallTelemetry,
+  ExplorationBranchUsageTelemetry,
+  ExplorationBudgetTelemetry,
+} from './exploration-telemetry.ts'
 import { evaluateBatch2TaskOutcome, materializeBatch2Fixtures, sha256File } from './task-e2e-batch2-verifier.ts'
 import { evaluateDeclarativeTaskOutcome, materializeDeclarativeFixtures } from './task-e2e-declarative-verifier.ts'
 import { evaluateTaskOutcome, materializeTaskFixtures } from './task-e2e-verifier.ts'
@@ -145,6 +150,7 @@ interface ExplorationRunnerTelemetrySource {
     run: { budget: ExplorationBudgetTelemetry }
     branches: Array<{
       branchId: string
+      sessionId?: string
       role: string
       status: string
       createdAtMs?: number
@@ -162,12 +168,21 @@ interface ExplorationRunnerTelemetrySource {
 /** 从探索持久化状态提取自包含报告遥测；临时 dataRoot 删除后仍可复盘生效预算与分支生命周期。 */
 export function collectExplorationBranchTelemetry(
   explorationRunner: ExplorationRunnerTelemetrySource,
+  observed?: {
+    toolCalls?: readonly ExplorationBranchToolCallTelemetry[]
+    usageBySession?: ReadonlyMap<string, ExplorationBranchUsageTelemetry>
+  },
 ): ExplorationBranchTimingTelemetry[] {
   const out: ExplorationBranchTimingTelemetry[] = []
   for (const run of explorationRunner.listRuns()) {
     const snap = explorationRunner.getRunStatus(run.runId)
     if (snap === undefined) continue
     for (const branch of snap.branches) {
+      const sessionToolCalls = observed?.toolCalls?.filter((c) => c.sessionId === branch.sessionId) ?? []
+      const boardPosts = sessionToolCalls.filter((c) => c.name === 'prts_board_post')
+      const successfulBoardPosts = boardPosts.filter((c) => c.isError !== true)
+      const boardPostTimes = successfulBoardPosts.map((c) => c.atMs).filter((v): v is number => typeof v === 'number')
+      const usage = branch.sessionId === undefined ? undefined : observed?.usageBySession?.get(branch.sessionId)
       out.push({
         runId: run.runId,
         branchId: branch.branchId,
@@ -182,6 +197,24 @@ export function collectExplorationBranchTelemetry(
         ...(branch.resourceWaitMs === undefined ? {} : { resourceWaitMs: branch.resourceWaitMs }),
         ...(branch.setupMs === undefined ? {} : { setupMs: branch.setupMs }),
         ...(branch.executionMs === undefined ? {} : { executionMs: branch.executionMs }),
+        ...(usage === undefined ? {} : {
+          turnCount: usage.turnCount,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+        }),
+        ...(observed?.toolCalls === undefined ? {} : {
+          toolCallCount: sessionToolCalls.length,
+          toolErrorCount: sessionToolCalls.filter((c) => c.isError).length,
+          boardPostAttempts: boardPosts.length,
+          boardPostSuccesses: successfulBoardPosts.length,
+        }),
+        ...(boardPostTimes.length === 0 ? {} : {
+          firstBoardPostAtMs: Math.min(...boardPostTimes),
+          lastBoardPostAtMs: Math.max(...boardPostTimes),
+        }),
+        ...(branch.errorCode === 'branch-timeout' && successfulBoardPosts.length === 0
+          ? { noBlackboardProgress: true }
+          : {}),
       })
     }
   }
@@ -377,6 +410,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       sessionId?: string
       isError: boolean
       durationMs: number
+      atMs: number
       errorSnippet?: string
     }> = []
     let seq = 0
@@ -389,6 +423,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     let cacheReadTokens = 0
     let cacheWriteTokens = 0
     let costUsd = 0
+    const usageBySession = new Map<string, { turnCount: number; inputTokens: number; outputTokens: number }>()
     const activePrice = resolveActiveModelPrice(opts.backend === 'local')
 
     const offExec = app.ctx.on('tools/execute', async (exec: any, next: () => unknown) => {
@@ -410,6 +445,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
         ...(typeof sid === 'string' && sid !== '' ? { sessionId: sid } : {}),
         isError: isErr,
         durationMs: Math.max(0, Date.now() - started),
+        atMs: Date.now(),
         ...(isErr ? { errorSnippet: raw.slice(0, 140) } : {}),
       })
     })
@@ -421,6 +457,14 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
         inputTokens: u.inputTokens ?? 0, outputTokens: u.outputTokens ?? 0,
         ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
         ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
+      }
+      const sid = payload?.agent?.session?.id
+      if (typeof sid === 'string' && sid !== '') {
+        const cur = usageBySession.get(sid) ?? { turnCount: 0, inputTokens: 0, outputTokens: 0 }
+        cur.turnCount += 1
+        cur.inputTokens += usage.inputTokens
+        cur.outputTokens += usage.outputTokens
+        usageBySession.set(sid, cur)
       }
       inputTokens += usage.inputTokens
       outputTokens += usage.outputTokens
@@ -490,7 +534,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     const auditDeniedCount = app.authority.auditLog.query({ kinds: ['tool.denied'], limit: 100 }).length
     const explorationBranches = app.explorationRunner === undefined
       ? []
-      : collectExplorationBranchTelemetry(app.explorationRunner)
+      : collectExplorationBranchTelemetry(app.explorationRunner, { toolCalls, usageBySession })
     const telemetry = {
       settled: lastSettled, wallMs, toolCalls,
       totalToolCalls: toolCalls.length,

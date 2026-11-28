@@ -27,4 +27,29 @@ export interface ExplorationBranchTimingTelemetry {
   resourceWaitMs?: number
   setupMs?: number
   executionMs?: number
+  /** 分支会话内 usage chunk 数（近似 assistant turn 数）。 */
+  turnCount?: number
+  inputTokens?: number
+  outputTokens?: number
+  toolCallCount?: number
+  toolErrorCount?: number
+  boardPostAttempts?: number
+  boardPostSuccesses?: number
+  firstBoardPostAtMs?: number
+  lastBoardPostAtMs?: number
+  /** branch-timeout 且没有一次成功黑板写入；测量字段，不代表已自动剪枝。 */
+  noBlackboardProgress?: boolean
+}
+
+export interface ExplorationBranchToolCallTelemetry {
+  name: string
+  sessionId?: string
+  isError: boolean
+  atMs?: number
+}
+
+export interface ExplorationBranchUsageTelemetry {
+  turnCount: number
+  inputTokens: number
+  outputTokens: number
 }

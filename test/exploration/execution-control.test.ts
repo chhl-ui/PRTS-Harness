@@ -453,6 +453,7 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
     assert.equal(result.branches[0]!.status, 'running')
     assert.equal(prompts.length, 1)
     assert.match(prompts[0]!, /执行预算/)
+    assert.match(prompts[0]!, /70%/)
     assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
   } finally {
     tools.dispose()
