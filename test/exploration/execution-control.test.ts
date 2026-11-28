@@ -458,6 +458,8 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
     assert.match(prompts[0]!, /执行预算/)
     assert.match(prompts[0]!, /70%/)
     assert.match(prompts[0]!, /回合预算/)
+    assert.match(prompts[0]!, /evidenceRefs/)
+    assert.match(prompts[0]!, /不得包装成 finding/)
     assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
   } finally {
     tools.dispose()
@@ -777,6 +779,8 @@ test('EC9 最终回合确定性 steer：倒数第二轮排入黑板收尾指令�
     assert.match(steered[0]!, /prts_board_post/)
     assert.match(steered[0]!, /300/)
     assert.match(steered[0]!, /第一个动作必须且只能是/)
+    assert.match(steered[0]!, /evidenceRefs/)
+    assert.match(steered[0]!, /不得写 finding/)
     assert.equal(steeredBySession.get(hasBoard.sessionId)?.length ?? 0, 0)
 
     runner.recordBranchRound(needsSteer.sessionId)

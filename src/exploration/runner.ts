@@ -197,7 +197,7 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, works
   lines.push(
     `执行预算: 本分支最多约 ${Math.max(1, Math.ceil(executionBudgetMs / 1000))} 秒。先收集最关键证据并尽早写黑板；最迟到预算 70% 时必须已写出一条 finding/dead_end/question_for_owner，若预算不足以完成也要说明阻塞，不要静默耗尽时间。`,
     `回合预算: 最多 ${run.budget.maxRoundsPerBranch} 轮模型生成；最后一轮必须用于收敛并写黑板/总结，不得在最后一轮继续发起新侦察。`,
-    `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。`,
+    `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。finding 只是未验证分支主张；数值/计算类结论必须给出可复核 evidenceRefs，否则不得包装成 finding，应写 hypothesis/dead_end/question_for_owner。`,
     '反轮询纪律: 不得反复读取尚不存在的产物或路径；一次不存在后必须改用 glob/working_directory 核实前提、调整策略或写 dead_end。只有你自己刚写入或命令明确产出后，才可复读验证。',
     '',
     '[分支任务]',
@@ -1121,7 +1121,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
             live.handle.agent.steer(createUserMessage({
               content: [{
                 type: 'text',
-                text: '[系统回合预算] 这是最后一次模型生成。你的第一个动作必须且只能是调用 prts_board_post，模板：{"kind":"dead_end","title":"分支侦查截止","content":"已核实: ...；未能完成: ...；证据: ..."}。若有明确结论可把 kind 改为 finding；content 必须 <=300 字。调用成功后立刻结束，禁止再调用任何其他工具。',
+                text: '[系统回合预算] 这是最后一次模型生成。你的第一个动作必须且只能是调用 prts_board_post，模板：{"kind":"dead_end","title":"分支侦查截止","content":"已核实: ...；未能完成: ...；证据: ...","evidenceRefs":["<实际读取或产生的路径>"]}。只有结论明确且 evidenceRefs 可复核时才可把 kind 改为 finding；没有可复核证据不得写 finding。content 必须 <=300 字。调用成功后立刻结束，禁止再调用任何其他工具。',
               }],
               source: { kind: 'user' },
             }))

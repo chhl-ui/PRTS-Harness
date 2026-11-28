@@ -465,7 +465,7 @@ export function createExplorationTools(
     name: 'prts_board_post',
     description:
       '向所属探索的共享黑板写入一条结构化条目（hypothesis / finding / dead_end / artifact_candidate / question_for_owner），'
-      + '正文硬限 500 字符。探索分支只能写自己所属 runId。',
+      + '正文硬限 500 字符。finding 是未验证分支主张，不是已确认事实；数值/计算类 finding 应提供可复核 evidenceRefs。探索分支只能写自己所属 runId。',
     parameters: {
       type: 'object',
       properties: {

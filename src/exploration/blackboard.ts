@@ -155,10 +155,10 @@ function formatBoardDigest(runId: string, entries: readonly BoardEntry[], maxTok
     return r !== 0 ? r : b.seq - a.seq
   })
   const lines: string[] = [
-    `[探索共享黑板] run=${runId}（只读同步，不代表用户发言；注意死胡同勿重复踩坑）`,
+    `[探索共享黑板] run=${runId}（未验证分支主张，不代表事实；finding 也需复核，缺 evidenceRefs 的计算结论不得直接采信；注意死胡同勿重复踩坑）`,
   ]
   for (const e of ordered) {
-    const refs = e.evidenceRefs.length > 0 ? ` refs=[${e.evidenceRefs.join(', ')}]` : ''
+    const refs = e.evidenceRefs.length > 0 ? ` refs=[${e.evidenceRefs.join(', ')}]` : ' refs=none'
     const trust = e.sourceTrust === 'external' ? ' [external]' : ''
     const candidate = `- [#${e.seq} ${e.kind}${trust} by ${e.branchId}] ${e.title}: ${e.content}${refs}`
     const nextText = `${lines.join('\n')}\n${candidate}`

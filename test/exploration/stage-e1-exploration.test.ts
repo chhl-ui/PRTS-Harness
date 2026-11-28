@@ -573,7 +573,12 @@ test('E1-4 (零缓存破坏): explore-board-* 经 assembly -> ephemeralTail 进�
     // 到 llm/stream 瞬间拼到尾部
     assert.equal(streamHandlers.length, 1)
     streamHandlers[0]!({ sessionId: 'lead-ephem', messages: decision.messages }, () => {})
-    assert.ok(sentMessages.some((m) => String((m as { id?: string }).id ?? '').startsWith('explore-board-')))
+    const boardMsg = sentMessages.find((m) => String((m as { id?: string }).id ?? '').startsWith('explore-board-')) as { content?: Array<{ text?: string }> } | undefined
+    assert.ok(boardMsg !== undefined)
+    const boardText = (boardMsg.content ?? []).map((c) => c.text ?? '').join('\n')
+    assert.match(boardText, /未验证分支主张/)
+    assert.match(boardText, /finding 也需复核/)
+    assert.match(boardText, /refs=none/)
 
     // step/end 后即清理，避免跨步残留
     bus.emit('session/event', { id: 'lead-ephem' }, { type: 'step/end' })
