@@ -14,10 +14,10 @@
  * - 与 `LocalGpuMutex`、`CostArbiter('background-task')`、`EpisodeStore` 及 `run.progress` 节流推送协同。
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { resolveWorkspacePath, type Authority } from '../authority/index.ts'
+import { isWithin, realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
@@ -31,6 +31,7 @@ import { L0_SAFE_SUBTASK_TOOLS, type ExplorationPolicyConfig } from '../skills/p
 import type { ExplorationBlackboard } from './blackboard.ts'
 import type { ExplorationStore } from './store.ts'
 import {
+  captureWorktreeDiff,
   cleanupBranchWorktree,
   createBranchWorktree,
   detectGitRepoRoot,
@@ -170,6 +171,87 @@ function isBranchTerminal(status: BranchStatus): boolean {
   return status === 'completed' || status === 'failed' || status === 'pruned'
 }
 
+const TERMINAL_HANDOFF_MAX_FILES = 8
+const TERMINAL_HANDOFF_MAX_DEPTH = 2
+
+function isSkippedTerminalHandoffName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return lower === '.git'
+    || lower === 'node_modules'
+    || lower === 'secrets'
+    || lower === '.env'
+    || lower.endsWith('.key')
+    || lower.endsWith('.pem')
+}
+
+function workspaceRelativeRef(workspaceReal: string, absPath: string): string | undefined {
+  const real = realpathBestEffort(absPath)
+  if (!isWithin(real, workspaceReal)) return undefined
+  const rel = relative(workspaceReal, real)
+  return rel === '' ? '.' : rel.replace(/\\/g, '/')
+}
+
+function collectSubtaskTerminalArtifactRefs(workspace: string, workDir: string): string[] {
+  const workspaceReal = realpathBestEffort(workspace)
+  const rootReal = realpathBestEffort(workDir)
+  if (!isWithin(rootReal, workspaceReal) || !existsSync(rootReal)) return []
+  const out: string[] = []
+  const walk = (dir: string, depth: number): void => {
+    if (out.length >= TERMINAL_HANDOFF_MAX_FILES || depth > TERMINAL_HANDOFF_MAX_DEPTH) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (out.length >= TERMINAL_HANDOFF_MAX_FILES) break
+      if (isSkippedTerminalHandoffName(ent.name)) continue
+      const abs = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        walk(abs, depth + 1)
+      } else if (ent.isFile()) {
+        const ref = workspaceRelativeRef(workspaceReal, abs)
+        if (ref !== undefined) out.push(ref)
+      }
+    }
+  }
+  walk(rootReal, 0)
+  return out
+}
+
+function collectWorktreeTerminalArtifactRefs(workspace: string, worktreePath: string): string[] {
+  const workspaceReal = realpathBestEffort(workspace)
+  const rootReal = realpathBestEffort(worktreePath)
+  if (!isWithin(rootReal, workspaceReal) || !existsSync(rootReal)) return []
+  const out: string[] = []
+  for (const changed of captureWorktreeDiff(rootReal, 1024).changedFiles) {
+    if (out.length >= TERMINAL_HANDOFF_MAX_FILES) break
+    if (changed.includes(' -> ')) continue
+    const parts = changed.split(/[\\/]/)
+    if (parts.some(isSkippedTerminalHandoffName)) continue
+    const abs = join(rootReal, changed)
+    try {
+      if (!statSync(abs).isFile()) continue
+    } catch {
+      continue
+    }
+    const ref = workspaceRelativeRef(workspaceReal, abs)
+    if (ref !== undefined && !out.includes(ref)) out.push(ref)
+  }
+  return out
+}
+
+function collectTerminalArtifactRefs(workspace: string, branch: ExplorationBranch): string[] {
+  try {
+    return branch.worktreePath === undefined
+      ? collectSubtaskTerminalArtifactRefs(workspace, branch.workDir)
+      : collectWorktreeTerminalArtifactRefs(workspace, branch.worktreePath)
+  } catch {
+    return []
+  }
+}
+
 function sanitizeSubtaskKey(runId: string, branchId: string): string {
   const combined = `${runId}-${branchId}`.replace(/[^A-Za-z0-9_-]/g, '_')
   if (TASK_ID.test(combined)) return combined
@@ -276,6 +358,32 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
 
   const snapshotBoardEntries = (runId: string): BoardEntry[] =>
     deps.store.listBoardEntries(runId, { limit: 12, tail: true })
+
+  const writeTerminalHandoffIfSilent = (branch: ExplorationBranch): void => {
+    if (!isBranchTerminal(branch.status)) return
+    try {
+      const hasBranchEntry = deps.store.listBoardEntries(branch.runId, { limit: 200 })
+        .some((entry) => entry.branchId === branch.branchId)
+      if (hasBranchEntry) return
+      const artifactRefs = collectTerminalArtifactRefs(deps.workspace, branch)
+      const errorDetail = branch.errorCode === undefined ? '' : `(${branch.errorCode})`
+      const title = '系统终态交接'
+      const content = artifactRefs.length > 0
+        ? `runner 代写：分支终态 ${branch.status}${errorDetail}，未自行写黑板。隔离目录扫描到 ${artifactRefs.length} 个候选产物，路径见 evidenceRefs；这些产物未验证，可能不完整或错误，主会话必须打开复核或重算后才可采信。`
+        : `runner 代写：分支终态 ${branch.status}${errorDetail}，未自行写黑板，也未发现候选产物。该分支不得视为已有结论；若仍需该方向，主会话应显式重算或另开分支。`
+      deps.blackboard.post({
+        runId: branch.runId,
+        branchId: branch.branchId,
+        sessionId: branch.sessionId,
+        kind: artifactRefs.length > 0 ? 'artifact_candidate' : 'dead_end',
+        title,
+        content,
+        evidenceRefs: artifactRefs,
+      })
+    } catch (error) {
+      log(`[prts] exploration-runner terminal handoff failed for ${branch.branchId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   const resolveDeepAllowedTools = (): readonly string[] => {
     const base = deps.allowedTools === undefined
@@ -617,14 +725,15 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       if (handle !== undefined) {
         try { await handle.dispose() } catch { /* ignore */ }
       }
+      try {
+        deps.store.upsertBranch(live.branch)
+        writeTerminalHandoffIfSilent(live.branch)
+      } catch (error) {
+        log(`[prts] exploration-runner persist branch failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
       // F1：blocked / interrupted 保留子会话身份，仅终态释放
       if (isBranchTerminal(live.branch.status)) {
         safeReleaseSession(branch.sessionId)
-      }
-      try {
-        deps.store.upsertBranch(live.branch)
-      } catch (error) {
-        log(`[prts] exploration-runner persist branch failed: ${error instanceof Error ? error.message : String(error)}`)
       }
       recordEpisodeLinkIfPresent(live.branch)
       resourceLease?.release()

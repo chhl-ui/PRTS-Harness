@@ -8,7 +8,7 @@
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Authority } from '../../src/authority/index.ts'
@@ -853,6 +853,89 @@ test('EC10 wait 快照携带黑板条目：waitTimedOut 部分快照也可直接
     assert.equal(snap.boardEntries?.[11]?.title, '部分结论 13')
     assert.equal(snap.boardEntries?.[0]?.content, 'wait snapshot must include me')
     assert.deepEqual(snap.boardEntries?.[0]?.evidenceRefs, ['data/input-2.json'])
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+
+test('EC11 终态分支不得静默：runner 为零黑板终态分支确定性生成交接条目', async () => {
+  const t = makeTmp('prts-ec11-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    timeoutMs: 120,
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: 'terminal handoff', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec11',
+      goal: 'terminal branches must not be silent',
+      runId: 'exp-ec11',
+      branches: [
+        { branchId: 'b-silent', role: 'deep', angle: 'silent-artifact-axis', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-has-board', role: 'deep', angle: 'manual-board-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 2,
+        maxConcurrent: 2,
+        maxRoundsPerBranch: 3,
+        maxTotalCostUsd: 1,
+        maxWallMs: 10_000,
+      },
+    })
+    const silent = branches.find((b) => b.branchId === 'b-silent')!
+    const hasBoard = branches.find((b) => b.branchId === 'b-has-board')!
+    writeFileSync(join(silent.workDir, 'tmm_compute.py'), 'print("partial")\n', 'utf8')
+    blackboard.post({
+      runId: run.runId,
+      branchId: hasBoard.branchId,
+      sessionId: hasBoard.sessionId,
+      kind: 'dead_end',
+      title: '分支自行交接',
+      content: 'branch wrote its own terminal note',
+    })
+
+    const snap = await runner.waitForRun(run.runId, { timeoutMs: 2_000 })
+    for (const branch of snap.branches) {
+      assert.equal(branch.status, 'failed')
+      assert.equal(branch.errorCode, 'branch-timeout')
+    }
+
+    const systemEntries = snap.boardEntries.filter((entry) => entry.title.startsWith('系统终态交接'))
+    assert.equal(systemEntries.length, 1, '只有零黑板分支应由 runner 补写终态交接')
+    const handoff = systemEntries[0]!
+    assert.equal(handoff.branchId, silent.branchId)
+    assert.equal(handoff.kind, 'artifact_candidate')
+    assert.match(handoff.content, /runner 代写/)
+    assert.match(handoff.content, /branch-timeout/)
+    assert.match(handoff.content, /未验证/)
+    assert.ok(
+      handoff.evidenceRefs.some((ref) => ref.replace(/\\/g, '/').endsWith('.prts-subtask/exp-ec11-b-silent/tmm_compute.py')),
+      `evidenceRefs 应包含工作区相对产物路径，实际 ${JSON.stringify(handoff.evidenceRefs)}`,
+    )
+    assert.equal(snap.boardEntries.some((entry) => entry.branchId === hasBoard.branchId && entry.title.startsWith('系统终态交接')), false)
   } finally {
     await runner.dispose()
     store.close()
