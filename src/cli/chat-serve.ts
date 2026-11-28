@@ -20,8 +20,12 @@
  * 所有宿主回显都会打进服务端进程的 stdout，分离客户端看不到——
  * 而这不会让任何断言变红。
  */
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { connectControl, StopController, type RuntimeStopLevel } from '../stop/index.ts'
+import { createStopHooks } from '../runtime/stop-hooks.ts'
+import { Ledger } from '../ledger/index.ts'
+import { AuditLog } from '../audit/index.ts'
 import { loadApiKey } from './secret.ts'
 import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
@@ -45,6 +49,32 @@ if (!dataRoot || !workspace || !configPath) {
   console.error('prts chat:serve: 需要 PRTS_DATA_ROOT / PRTS_WORKSPACE / PRTS_CONFIG 三个环境变量')
   process.exit(2)
 }
+
+// K3 控制管道：被 Supervisor 拉起时必须先于任何子进程派生（含 loadApiKey 的凭据查询与 startRuntime）
+// 调用 connectControl，读即删 PRTS_CONTROL_PIPE / PRTS_CONTROL_TOKEN 防子进程继承；裸跑时跳过。
+let stopImpl: ((level: RuntimeStopLevel) => Promise<unknown>) | null = null
+let stopRequestedBeforeReady = false
+const control = process.env.PRTS_CONTROL_PIPE
+  ? await connectControl({
+    onStop: async (level) => {
+      if (stopImpl !== null) return stopImpl(level)
+      if (level === 'S2') stopRequestedBeforeReady = true
+      const dbPath = process.env.PRTS_DB ?? join(dataRoot, 'core.sqlite')
+      if (!existsSync(dbPath)) {
+        return { level, durationMs: 0, stoppedTasks: [], failures: [] }
+      }
+      const ledger = Ledger.open(dbPath)
+      const audit = AuditLog.open(dbPath)
+      try {
+        const hooks = { stopSpeech: async () => {}, cancelAllTurns: async () => {}, killAllJobs: async () => {} }
+        return await new StopController({ hooks, ledger, audit }).stop(level)
+      } finally {
+        ledger.close()
+        audit.close()
+      }
+    },
+  })
+  : undefined
 
 const serveLogger = installServeFileLogger({ dataRoot, attachConsoleError: true })
 
@@ -98,6 +128,19 @@ const app = await startRuntime({
   mode: 'normal',
   credentials,
 })
+
+// K3 完整停机钩子：复用已打开的 app.ledger / app.authority.auditLog（不重开第二句柄）；
+// 收到 S2 时同步关闭命名管道，让主循环退出并走完 finally（删端点 + app.dispose）。
+stopImpl = async (level) => {
+  const report = await new StopController({
+    hooks: createStopHooks(app.ctx),
+    ledger: app.ledger,
+    audit: app.authority.auditLog,
+  }).stop(level)
+  if (level === 'S2') term.close()
+  return report
+}
+if (stopRequestedBeforeReady) term.close()
 
 // M3：工具活动上通道——UI 侧的活动流水（桌面客户端与 chat:remote 都能看到
 // 模型调用的是哪个工具）。纯观测，不进入守卫/审批路径。
@@ -223,5 +266,6 @@ try {
     }
   }
   await app.dispose()
+  control?.close()
   serveLogger.dispose()
 }
