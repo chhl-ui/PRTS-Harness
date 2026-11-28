@@ -9,9 +9,9 @@ import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { Authority } from '../../src/authority/index.ts'
+import { Authority, realpathBestEffort } from '../../src/authority/index.ts'
 import { createCostArbiter, type CostArbiter } from '../../src/cost/index.ts'
 import {
   createExplorationBlackboard,
@@ -931,9 +931,11 @@ test('EC11 终态分支不得静默：runner 为零黑板终态分支确定性�
     assert.match(handoff.content, /runner 代写/)
     assert.match(handoff.content, /branch-timeout/)
     assert.match(handoff.content, /未验证/)
-    assert.ok(
-      handoff.evidenceRefs.some((ref) => ref.replace(/\\/g, '/').endsWith('.prts-subtask/exp-ec11-b-silent/tmm_compute.py')),
-      `evidenceRefs 应包含工作区相对产物路径，实际 ${JSON.stringify(handoff.evidenceRefs)}`,
+    assert.equal(handoff.evidenceRefs.length, 1)
+    assert.equal(isAbsolute(handoff.evidenceRefs[0]!), true, `evidenceRefs 必须用绝对路径避免 branch/workdir 二次解析漂移: ${handoff.evidenceRefs[0]}`)
+    assert.equal(
+      realpathBestEffort(handoff.evidenceRefs[0]!),
+      realpathBestEffort(join(silent.workDir, 'tmm_compute.py')),
     )
     assert.equal(snap.boardEntries.some((entry) => entry.branchId === hasBoard.branchId && entry.title.startsWith('系统终态交接')), false)
   } finally {

@@ -15,7 +15,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isWithin, realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
@@ -184,11 +184,10 @@ function isSkippedTerminalHandoffName(name: string): boolean {
     || lower.endsWith('.pem')
 }
 
-function workspaceRelativeRef(workspaceReal: string, absPath: string): string | undefined {
+function workspaceContainedArtifactRef(workspaceReal: string, absPath: string): string | undefined {
   const real = realpathBestEffort(absPath)
   if (!isWithin(real, workspaceReal)) return undefined
-  const rel = relative(workspaceReal, real)
-  return rel === '' ? '.' : rel.replace(/\\/g, '/')
+  return real
 }
 
 function collectSubtaskTerminalArtifactRefs(workspace: string, workDir: string): string[] {
@@ -211,7 +210,7 @@ function collectSubtaskTerminalArtifactRefs(workspace: string, workDir: string):
       if (ent.isDirectory()) {
         walk(abs, depth + 1)
       } else if (ent.isFile()) {
-        const ref = workspaceRelativeRef(workspaceReal, abs)
+        const ref = workspaceContainedArtifactRef(workspaceReal, abs)
         if (ref !== undefined) out.push(ref)
       }
     }
@@ -236,7 +235,7 @@ function collectWorktreeTerminalArtifactRefs(workspace: string, worktreePath: st
     } catch {
       continue
     }
-    const ref = workspaceRelativeRef(workspaceReal, abs)
+    const ref = workspaceContainedArtifactRef(workspaceReal, abs)
     if (ref !== undefined && !out.includes(ref)) out.push(ref)
   }
   return out
