@@ -2,7 +2,7 @@
 
 > 详细判据与恢复命令见 [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md)；已闭环历史记录与审计详录见 [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md)；探索架构设计见 [`design-long-task-exploration-2026-11-26.md`](design-long-task-exploration-2026-11-26.md)。
 >
-> 最后更新：**2026-11-28**（完成架构收口 Phase 1–3 与 P3-B：冻结 240s 本地单卡探索测试床至 §D；`episodes.sqlite` 纳入 `backup.ts` / `archive.ts` 补齐 12 库覆盖；抽离 `runtime/agent-turn.ts`、`runtime/trial-report.ts` 与 `runtime/rsi-diagnosis.ts` + `evolve/rsi-cycle.ts`，全仓 7 组模块环清掉 6 组（仅留 `exploration<->runtime`）并新增 `AB1–AB4` 架构守卫；`src/runtime/start.ts` 拆分为 5 个 `src/runtime/boot/` 组合子 + 7 阶段托管 `DisposeRegistry`（2,242 → 1,145 行）；新增 `chat:supervised` 守护入口与 `chat-serve.ts` K3 `connectControl` 接线，`prts-desktop` 接入守护启动/重启链并扩充 `PC1–PC5` 契约测试；`npm run test:unit` **316 文件 / 1,639 用例 0 失败**，`npm run typecheck` 0 错误，`C:\prts-data` 零污染）。
+> 最后更新：**2026-11-28**（完成架构收口 Phase 1–3 与 P3-B：冻结 240s 本地单卡探索测试床至 §D；`episodes.sqlite` 纳入 `backup.ts` / `archive.ts` 补齐 12 库覆盖；抽离 `runtime/agent-turn.ts`、`runtime/trial-report.ts` 与 `runtime/rsi-diagnosis.ts` + `evolve/rsi-cycle.ts`，全仓 7 组模块环清掉 6 组（仅留 `exploration<->runtime`）并新增 `AB1–AB4` 架构守卫；`src/runtime/start.ts` 拆分为 5 个 `src/runtime/boot/` 组合子 + 7 阶段托管 `DisposeRegistry`（2,242 → 1,145 行）；新增 `chat:supervised` 守护入口与 `chat-serve.ts` K3 `connectControl` 接线，`prts-desktop` 接入守护启动/重启链并扩充 `PC1–PC5` 契约测试；全量验证通过：`npm run test:unit` **316 文件 / 1,639 用例 0 失败** + 原生 PowerShell `npm run test:os`（9 文件 / 51 用例）与 `npm run verify:e10` 退出码 0，`npm run typecheck` 0 错误，`C:\prts-data` 零污染）。
 
 ---
 
