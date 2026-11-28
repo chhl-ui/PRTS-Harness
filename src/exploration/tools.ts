@@ -12,8 +12,10 @@
  *   6. `prts_board_post`
  *   7. `prts_board_read`
  */
+import { existsSync, statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import { resolveTurnTimeoutMs } from '../cli/chat.ts'
-import type { Authority } from '../authority/index.ts'
+import { realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'
 import type { MetaAssetInjection } from '../runtime/meta-asset-inject.ts'
@@ -73,6 +75,39 @@ function requireNonEmptyStr(v: unknown, label: string): string {
     throw new Error(`prts: ${label} 必须是非空字符串`)
   }
   return v.trim()
+}
+
+function validateHighConfidenceEvidenceRefs(
+  kind: BoardEntryKind,
+  evidenceRefs: readonly string[] | undefined,
+  workspace: string,
+  protectedRoots: readonly string[],
+): void {
+  if (kind !== 'finding' && kind !== 'artifact_candidate') return
+  if (evidenceRefs === undefined || evidenceRefs.length === 0) {
+    throw new Error('prts: evidenceRefs 至少包含一个工作区内已存在文件的绝对路径；无法提供可复核证据时请改用 hypothesis/dead_end')
+  }
+  for (const [index, ref] of evidenceRefs.entries()) {
+    if (!isAbsolute(ref)) {
+      throw new Error(`prts: evidenceRefs[${index}] 必须是绝对路径：${ref}；相对路径在分支目录/主工作区之间存在解析歧义`)
+    }
+    const abs = resolveWorkspacePath(ref, {
+      workspace,
+      protectedRoots,
+      paramName: `evidenceRefs[${index}]`,
+      label: '黑板证据',
+    })
+    const real = realpathBestEffort(abs)
+    let isFile = false
+    try {
+      isFile = existsSync(real) && statSync(real).isFile()
+    } catch {
+      isFile = false
+    }
+    if (!isFile) {
+      throw new Error(`prts: evidenceRefs[${index}] 必须引用工作区内已存在文件：${ref}；先创建产物再写 finding/artifact_candidate，否则改用 dead_end`)
+    }
+  }
 }
 
 function genericOutput() {
@@ -465,7 +500,7 @@ export function createExplorationTools(
     name: 'prts_board_post',
     description:
       '向所属探索的共享黑板写入一条结构化条目（hypothesis / finding / dead_end / artifact_candidate / question_for_owner），'
-      + '正文硬限 500 字符。finding 是未验证分支主张，不是已确认事实；数值/计算类 finding 应提供可复核 evidenceRefs。探索分支只能写自己所属 runId。',
+      + '正文硬限 500 字符。finding 是未验证分支主张，不是已确认事实；finding/artifact_candidate 的 evidenceRefs 必须是工作区内已存在文件的绝对路径；无法提供时请写 hypothesis/dead_end。探索分支只能写自己所属 runId。',
     parameters: {
       type: 'object',
       properties: {
@@ -507,14 +542,19 @@ export function createExplorationTools(
       }
 
       const evidenceRefs = Array.isArray(a.evidenceRefs)
-        ? a.evidenceRefs.filter((v): v is string => typeof v === 'string')
+        ? a.evidenceRefs
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => v.trim())
+          .filter((v) => v !== '')
         : undefined
+      const kind = requireNonEmptyStr(a.kind, 'kind') as BoardEntryKind
+      validateHighConfidenceEvidenceRefs(kind, evidenceRefs, deps.workspace, deps.authority.protectedRootPaths())
 
       return deps.blackboard.post({
         runId,
         branchId,
         sessionId,
-        kind: requireNonEmptyStr(a.kind, 'kind') as BoardEntryKind,
+        kind,
         title: requireNonEmptyStr(a.title, 'title'),
         content: requireNonEmptyStr(a.content, 'content'),
         ...(evidenceRefs === undefined ? {} : { evidenceRefs }),

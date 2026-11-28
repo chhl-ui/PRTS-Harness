@@ -170,9 +170,11 @@ test('E1-1 (红线 #1/#2/#3): 深度闸=1、跨run黑板隔离、500字限制、
       reg.call('prts_board_post', { runId: 'other-run', kind: 'finding', title: 't', content: 'c' }, branches[0]!.sessionId),
       /FORBIDDEN/,
     )
-    // > 500 字拒写黑板
+    const evidencePath = join(workspace, 'evidence-snippet.txt')
+    writeFileSync(evidencePath, 'evidence for board entries\n', 'utf8')
+    // > 500 字拒写黑板（提供合规证据，确保命中的仍是长度不变量）
     await assert.rejects(
-      reg.call('prts_board_post', { kind: 'finding', title: 'too-long', content: 'x'.repeat(501) }, branches[0]!.sessionId),
+      reg.call('prts_board_post', { kind: 'finding', title: 'too-long', content: 'x'.repeat(501), evidenceRefs: [evidencePath] }, branches[0]!.sessionId),
       /500/,
     )
 
@@ -182,6 +184,7 @@ test('E1-1 (红线 #1/#2/#3): 深度闸=1、跨run黑板隔离、500字限制、
       kind: 'finding',
       title: 'external clue',
       content: 'snippet from external doc',
+      evidenceRefs: [evidencePath],
     }, branches[0]!.sessionId) as { sourceTrust: string }
     assert.equal(entry.sourceTrust, 'external')
 

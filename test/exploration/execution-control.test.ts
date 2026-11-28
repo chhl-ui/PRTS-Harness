@@ -944,3 +944,97 @@ test('EC11 终态分支不得静默：runner 为零黑板终态分支确定性�
     t.cleanup(ledger, authority)
   }
 })
+
+
+test('EC12 高置信黑板证据必须可复核：finding/artifact_candidate 只接受工作区内已存在文件绝对路径', async () => {
+  const t = makeTmp('prts-ec12-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+  const registry = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  const tools = createExplorationTools({
+    register(def: unknown) {
+      const d = def as { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }
+      registry.set(d.name, d)
+      return () => { registry.delete(d.name) }
+    },
+  } as never, { runner, blackboard, store, ledger, authority, workspace })
+
+  try {
+    authority.registerPrimarySession('lead-ec12')
+    const draft = ledger.create(OWNER, { title: 'evidence refs', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-ec12')
+    const started = await registry.get('prts_explore_start')!.execute({
+      goal: 'evidence validation',
+      wait: true,
+      waitTimeoutMs: 30,
+      branches: [
+        { branchId: 'b-evidence', role: 'deep', angle: 'evidence-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 1,
+        maxConcurrent: 1,
+        maxRoundsPerBranch: 2,
+        maxTotalCostUsd: 1,
+        maxWallMs: 10_000,
+      },
+    }, { agent: { session: { id: 'lead-ec12' } } }) as { branches: Array<{ sessionId: string; workDir: string }> }
+    const branch = started.branches[0]!
+    const exec = { agent: { session: { id: branch.sessionId } } }
+    const artifact = join(branch.workDir, 'result.json')
+    writeFileSync(artifact, '{"ok":true}\n', 'utf8')
+    const post = (args: unknown) => registry.get('prts_board_post')!.execute(args, exec)
+
+    await assert.rejects(
+      post({ kind: 'finding', title: 'missing', content: 'missing output', evidenceRefs: [join(branch.workDir, 'missing.json')] }),
+      /evidenceRefs[\s\S]*已存在/,
+    )
+    await assert.rejects(
+      post({ kind: 'artifact_candidate', title: 'relative', content: 'relative ref', evidenceRefs: ['result.json'] }),
+      /evidenceRefs[\s\S]*绝对路径/,
+    )
+    await assert.rejects(
+      post({ kind: 'finding', title: 'empty', content: 'no refs' }),
+      /evidenceRefs[\s\S]*至少/,
+    )
+    await assert.rejects(
+      post({ kind: 'finding', title: 'outside', content: 'outside workspace', evidenceRefs: [join(dataRoot, 'secret.txt')] }),
+      /工作区内|受保护目录/,
+    )
+
+    const entry = await post({
+      kind: 'finding',
+      title: 'verified artifact exists',
+      content: 'result file exists',
+      evidenceRefs: [artifact],
+    }) as { kind: string; evidenceRefs: string[] }
+    assert.equal(entry.kind, 'finding')
+    assert.deepEqual(entry.evidenceRefs, [artifact])
+
+    const deadEnd = await post({ kind: 'dead_end', title: 'blocked', content: 'could not execute python' }) as { kind: string }
+    assert.equal(deadEnd.kind, 'dead_end')
+  } finally {
+    tools.dispose()
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
