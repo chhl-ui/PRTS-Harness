@@ -499,6 +499,8 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
       toolDeniedCount: Math.max(toolDeniedCount, auditDeniedCount),
       outsideApprovalsRequested, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
       costUsd: Number(costUsd.toFixed(6)),
+      gpuMutexEnabled: app.gpuMutex.enabled,
+      gpuBackgroundSlots: app.gpuMutex.backgroundSlots,
       ...(explorationBranches.length === 0 ? {} : { explorationBranches }),
     }
 

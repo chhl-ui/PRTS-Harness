@@ -19,6 +19,7 @@ import {
   type E2ESandbox,
 } from './task-e2e-runner.ts'
 import type { ExplorationBranchTimingTelemetry } from './exploration-telemetry.ts'
+import type { MetaAssetProposal } from '../skills/meta-graph.ts'
 
 export type { ExplorationBranchTimingTelemetry } from './exploration-telemetry.ts'
 
@@ -66,6 +67,9 @@ export interface ArmRunTelemetrySummary {
   errorByTool?: Record<string, number>
   errorSamples?: ArmRunErrorSample[]
   explorationBranches?: ExplorationBranchTimingTelemetry[]
+  /** 本次隔离运行时的本机 GPU 后台容量配置；用于复盘并发实验条件。 */
+  gpuMutexEnabled?: boolean
+  gpuBackgroundSlots?: number
 }
 
 export interface PairedABResult {
@@ -111,6 +115,10 @@ export interface RunPairedExplorationABOptions {
   promptSuffix?: string
   budgetCapUsd?: number
   scriptedTurns?: ReadonlyArray<{ text: string }>
+  /** 预置进每个隔离 dataRoot 的候选资产（常用于 PolicyBundle 实验；不触碰生产库）。 */
+  seedMetaAssets?: readonly MetaAssetProposal[]
+  /** 写入报告的种子策略载体，保证离线证据可复盘。 */
+  seedPolicyProposal?: MetaAssetProposal
 }
 
 export interface PairedExplorationABReport {
@@ -121,6 +129,7 @@ export interface PairedExplorationABReport {
   exploreMode?: ExplorePromptMode
   frozenPath: string
   contentSha256: string
+  seedPolicyProposal?: MetaAssetProposal
   pairs: PairedABResult[]
   verdict: CharterParallelGateVerdict
 }
@@ -180,6 +189,10 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     failedCheckIds,
     ...(errorCalls.length > 0 ? { errorByTool, errorSamples } : {}),
     ...(explorationBranches === undefined || explorationBranches.length === 0 ? {} : { explorationBranches }),
+    ...(typeof t.gpuMutexEnabled === 'boolean' ? { gpuMutexEnabled: t.gpuMutexEnabled } : {}),
+    ...(typeof t.gpuBackgroundSlots === 'number' && Number.isFinite(t.gpuBackgroundSlots)
+      ? { gpuBackgroundSlots: t.gpuBackgroundSlots }
+      : {}),
   }
 }
 
@@ -298,6 +311,7 @@ export async function runPairedExplorationAB(
       ...(opts.workBaseDir === undefined ? {} : { workBaseDir: opts.workBaseDir }),
       ...(opts.budgetCapUsd === undefined ? {} : { budgetCapUsd: opts.budgetCapUsd }),
       ...(opts.scriptedTurns === undefined ? {} : { scriptedTurns: opts.scriptedTurns }),
+      ...(opts.seedMetaAssets === undefined ? {} : { seedMetaAssets: opts.seedMetaAssets }),
     }
 
     const armA = await runSingleE2ETask({
@@ -326,6 +340,7 @@ export async function runPairedExplorationAB(
     exploreMode,
     frozenPath,
     contentSha256: ds.contentSha256,
+    ...(opts.seedPolicyProposal === undefined ? {} : { seedPolicyProposal: opts.seedPolicyProposal }),
     pairs,
     verdict: evaluateCharterParallelGate(
       pairs,

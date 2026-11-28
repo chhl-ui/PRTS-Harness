@@ -4,8 +4,13 @@
  * 用法示例：
  * - `node --disable-warning=ExperimentalWarning scripts/verify-exploration-ab.mjs --backend scripted --limit 2`
  * - `node --disable-warning=ExperimentalWarning scripts/verify-exploration-ab.mjs --backend local --out C:/prts-benchmark/pool-e-ab.json`
+ * - 可加 `--seed-policy <policy.json>` 在每个隔离 dataRoot 预置 PolicyBundle（例如 localMaxConcurrent=2 对照实验）
+ * - 可加 `--prompt-suffix-file <suffix.txt>` 覆盖 Arm B 探索提示（用于受控预算/并发实验）
  */
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { runPairedExplorationAB } from '../src/bench/exploration-ab-runner.ts'
+import { buildPolicyBundleProposal } from '../src/skills/index.ts'
 
 function argOf(flag, fallback) {
   const idx = process.argv.indexOf(flag)
@@ -42,6 +47,28 @@ if (exploreMode !== 'optional' && exploreMode !== 'guided' && exploreMode !== 'f
   console.error(`invalid --explore-mode '${exploreMode}' (expected optional | guided | forced)`)
   process.exit(2)
 }
+const promptSuffixPath = argOf('--prompt-suffix-file')
+const promptSuffix = promptSuffixPath === undefined
+  ? undefined
+  : readFileSync(resolve(promptSuffixPath), 'utf8')
+const seedPolicyPath = argOf('--seed-policy')
+let seedPolicyProposal
+if (seedPolicyPath !== undefined) {
+  const absSeedPolicyPath = resolve(seedPolicyPath)
+  const built = buildPolicyBundleProposal(
+    JSON.parse(readFileSync(absSeedPolicyPath, 'utf8')),
+    {
+      title: `seed-policy:${absSeedPolicyPath}`,
+      summary: 'verify-exploration-ab --seed-policy 预置软配置',
+      sourceDomains: ['seed-policy'],
+      canaryWindowRuns: 3,
+    },
+  )
+  seedPolicyProposal = built.proposal
+  if (built.clamped.length > 0) {
+    console.error(`[Pool E A/B] seed policy clamped: ${built.clamped.join('; ')}`)
+  }
+}
 const minExploreUsageRaw = argOf('--min-explore-usage')
 const minExploreUsageRate = minExploreUsageRaw === undefined ? undefined : Number(minExploreUsageRaw)
 if (
@@ -63,6 +90,11 @@ const report = await runPairedExplorationAB({
   ...(taskIds === undefined ? {} : { taskIds }),
   ...(frozenPath === undefined ? {} : { frozenPath }),
   ...(outPath === undefined ? {} : { outPath }),
+  ...(promptSuffix === undefined ? {} : { promptSuffix }),
+  ...(seedPolicyProposal === undefined ? {} : {
+    seedMetaAssets: [seedPolicyProposal],
+    seedPolicyProposal,
+  }),
 })
 
 const v = report.verdict

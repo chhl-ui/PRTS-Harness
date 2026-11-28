@@ -332,3 +332,25 @@ test('T4: summarizeArmOutcome 保留探索分支生效预算、时间戳与 queu
   })
   assert.deepEqual(summary.explorationBranches, explorationBranches)
 })
+
+test('T5: summarizeArmOutcome 保留 GPU 互斥启用状态与后台槽位，支撑 Pool E 报告自包含复盘', () => {
+  const summary = summarizeArmOutcome({
+    passed: true,
+    failedChecks: [],
+    telemetry: {
+      wallMs: 100,
+      costUsd: 0,
+      inputTokens: 1,
+      outputTokens: 1,
+      totalToolCalls: 0,
+      errorToolCalls: 0,
+      outsideApprovalsRequested: 0,
+      toolDeniedCount: 0,
+      toolCalls: [],
+      gpuMutexEnabled: true,
+      gpuBackgroundSlots: 2,
+    },
+  })
+  assert.equal(summary.gpuMutexEnabled, true)
+  assert.equal(summary.gpuBackgroundSlots, 2)
+})
