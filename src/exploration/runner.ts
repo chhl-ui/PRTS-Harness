@@ -1409,10 +1409,12 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       return new Promise<RunStatusSnapshot>((resolve) => {
         let finished = false
         let timer: NodeJS.Timeout | undefined
+        let poller: NodeJS.Timeout | undefined
         const finish = (timedOut: boolean): void => {
           if (finished) return
           finished = true
           if (timer !== undefined) clearTimeout(timer)
+          if (poller !== undefined) clearInterval(poller)
           const snap = snapshot()
           resolve({
             ...snap,
@@ -1434,6 +1436,17 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
           }
           finish(true)
         }, boundedMs)
+        poller = setInterval(() => {
+          if (finished) return
+          try {
+            const hasEvidence = deps.store.listBoardEntries(runId, { limit: 200 })
+              .some((e) => (e.kind === 'finding' || e.kind === 'artifact_candidate') && e.evidenceRefs.length > 0)
+            if (!hasEvidence) return
+            const anyTerminal = deps.store.listBranches(runId)
+              .some((b) => isBranchTerminal(b.status))
+            if (anyTerminal) finish(false)
+          } catch { /* 轮询失败不阻断有界等待 */ }
+        }, 1000)
       })
     },
 

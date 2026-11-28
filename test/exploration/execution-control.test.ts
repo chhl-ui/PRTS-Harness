@@ -625,6 +625,64 @@ test('EC7 分支回合预算：recordBranchRound 超过 maxRoundsPerBranch 即�
   }
 })
 
+test('EC15 wait 提前醒：高置信证据就绪且有终态分支即返回，不空等固定窗口', async () => {
+  const t = makeTmp('prts-ec15-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store, blackboard, authority, ledger, workspace, dataRoot,
+    provider: 'deepseek-official', model: 'deepseek-chat', summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '提前醒', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id, parentSessionId: 'lead-ec15', goal: 'early wake on evidence',
+      branches: [
+        { branchId: 'b-fast', role: 'deep', angle: 'a', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-slow', role: 'deep', angle: 'a2', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: { maxBranches: 2, maxConcurrent: 2, maxRoundsPerBranch: 2, maxTotalCostUsd: 1, maxWallMs: 60_000, branchTimeoutMs: 30_000 },
+    })
+    const bFast = branches[0]!
+    for (let i = 0; i < 30; i += 1) {
+      if (store.getBranch(bFast.branchId)?.status === 'running') break
+      await tick(5)
+    }
+
+    const w1 = await runner.waitForRun(run.runId, { timeoutMs: 900 })
+    assert.equal(w1.waitTimedOut, true, '无证据时必须用满等待窗')
+
+    blackboard.post({
+      runId: run.runId, branchId: bFast.branchId, sessionId: bFast.sessionId,
+      kind: 'finding', title: '结果', content: 'done', evidenceRefs: [join(workspace, 'out', 'r.json')],
+    })
+    runner.recordBranchRound(bFast.sessionId)
+    runner.recordBranchRound(bFast.sessionId)
+    runner.recordBranchRound(bFast.sessionId)
+    assert.equal(store.getBranch(bFast.branchId)?.status, 'completed')
+
+    const t0 = Date.now()
+    const w2 = await runner.waitForRun(run.runId, { timeoutMs: 8000 })
+    const elapsed = Date.now() - t0
+    assert.equal(w2.waitTimedOut, undefined, '证据就绪且有终态分支不得标超时')
+    assert.ok(elapsed < 4000, `应提前醒而非空等 8s，实际 ${elapsed}ms`)
+    assert.equal(w2.activeBranchCount, 1, '慢分支仍在后台，快照如实反映')
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
 test('EC14 已交高置信黑板证据的分支超回合应为 completed 而非 pruned', async () => {
   const t = makeTmp('prts-ec14-')
   const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
