@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # 分层测试运行器（scripts/run-tests.mjs）：324 个测试文件（1687 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：325 个测试文件（1690 用例）
 npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（315 个文件，1636 用例）
 npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
@@ -81,6 +81,7 @@ PRTS_CONFIG=C:\prts-system\config\prts.yml npm run chat
 
 ```sh
 npm run chat:serve     # 起运行时 + 命名管道；端点原子发布到 <dataRoot>\terminal.endpoint
+npm run chat:supervised # K3 守护入口：在 Windows Job Object 内拉起 chat:serve 并发布 supervisor.endpoint
 npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 ```
 
@@ -154,7 +155,7 @@ src\
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact / evolve）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
 scripts\        分层测试运行器（run-tests.mjs）与离线冻结验收/基准脚本
-test\           324 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           325 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
@@ -190,7 +191,7 @@ test\           324 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：分层基线 **324 个测试文件 / 1687 用例**（2026-11-28：`npm run test:unit` Tier 1 实测 315 文件 1636 passed / 0 failed；Tier 2 串行 OS/PTY 9 文件 51 passed 基线未变；`npm run typecheck` 零错误）。
+- **测试**：分层基线 **325 个测试文件 / 1690 用例**（2026-11-28：`npm run test:unit` Tier 1 实测 316 文件 1639 passed / 0 failed；Tier 2 串行 OS/PTY 9 文件 51 passed 基线未变；`npm run typecheck` 零错误）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 9 项（含 V1-08 上下文）、机制级 1 项（V1-05）、部分 2 项、未验 5 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
