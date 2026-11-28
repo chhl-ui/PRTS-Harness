@@ -14,7 +14,7 @@
  */
 import { existsSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { resolveTurnTimeoutMs } from '../cli/chat.ts'
+import { resolveTurnTimeoutMs } from '../runtime/agent-turn.ts'
 import { realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'

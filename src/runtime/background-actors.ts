@@ -17,7 +17,7 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Authority, Capability } from '../authority/index.ts'
-import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
+import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from './agent-turn.ts'
 import type { CostArbiter } from '../cost/index.ts'
 import type { ExplorationStore, PersistedBackgroundJob } from '../exploration/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'

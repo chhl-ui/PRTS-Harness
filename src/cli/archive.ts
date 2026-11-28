@@ -53,6 +53,8 @@ const SKILLS_TABLES = ['skill_events', 'skills']
 const KB_TABLES = ['kb_documents', 'kb_chunks']
 const EMOTION_TABLES = ['emotion_events', 'emotion_state']
 const META_ASSETS_TABLES = ['meta_asset_events', 'meta_assets']
+/** RSI 黑匣子（无链）：导出按一致性副本 + sha，导入只核对条数。 */
+const EPISODES_TABLES = ['episodes']
 const EXPLORATION_TABLES = [
   'bg_jobs',
   'exploration_runs',
@@ -310,6 +312,14 @@ export function exportArchive(input: {
     for (const t of EXPLORATION_TABLES) counts[t] = countIn(dest, t)
   }
 
+  const episodesDbSrc = join(input.dataRoot, 'episodes.sqlite')
+  if (existsSync(episodesDbSrc)) {
+    const dest = join(input.outDir, 'episodes.sqlite')
+    vacuumInto(episodesDbSrc, dest)
+    sha256['episodes.sqlite'] = sha256File(dest)
+    for (const t of EPISODES_TABLES) counts[t] = countIn(dest, t)
+  }
+
   // 人格快照：整份 profile 文件复制进归档。人设嵌在其中的 agent-preset.persona 里，
   // 单独抽出来需要 YAML 解析 + 回写，格式一漂移人设就失效；整份存 + 哈希比对更稳。
   let persona: PersonaSnapshot | null = null
@@ -417,6 +427,11 @@ export function importArchive(input: {
   )
   verifyImportedStore(
     join(input.dataRoot, 'exploration.sqlite'), EXPLORATION_TABLES, manifest.counts, counts,
+    () => ({ ok: true }), '',
+  )
+
+  verifyImportedStore(
+    join(input.dataRoot, 'episodes.sqlite'), EPISODES_TABLES, manifest.counts, counts,
     () => ({ ok: true }), '',
   )
 

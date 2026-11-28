@@ -42,7 +42,7 @@ const IV_LEN = 12
 const TAG_LEN = 16
 const BACKUP_FORMAT = 1
 
-const ALL_BACKUP_DBS: readonly string[] = [
+export const ALL_BACKUP_DBS: readonly string[] = [
   'memory.sqlite',
   'core.sqlite',
   'persona.sqlite',
@@ -54,6 +54,7 @@ const ALL_BACKUP_DBS: readonly string[] = [
   'cost.sqlite',
   'meta-assets.sqlite',
   'exploration.sqlite',
+  'episodes.sqlite',
 ]
 
 const TABLE_GROUPS: Record<string, readonly string[]> = {
@@ -73,6 +74,7 @@ const TABLE_GROUPS: Record<string, readonly string[]> = {
   'skills.sqlite': ['skill_events', 'skills'],
   'emotion.sqlite': ['emotion_events', 'emotion_state'],
   'meta-assets.sqlite': ['meta_asset_events', 'meta_assets'],
+  'episodes.sqlite': ['episodes'],
   'exploration.sqlite': [
     'bg_jobs',
     'exploration_runs',

@@ -38,7 +38,7 @@ import type { ClosureSentinel } from './closure-sentinel.ts'
 import { checkCostGate, startOfLocalDay, type CostCapConfig } from '../cost/gate.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { KbStore } from '../kb/index.ts'
-import { buildTrialReport } from '../cli/trial.ts'
+import { buildTrialReport } from './trial-report.ts'
 import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
 

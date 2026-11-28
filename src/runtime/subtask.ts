@@ -18,7 +18,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { isWithin, realpathBestEffort, resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
-import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from '../cli/chat.ts'
+import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from './agent-turn.ts'
 import { prematerializeLocalWriteGrant } from '../sandbox/workspace-acl.ts'
 import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
 import { createWorkerAgent, type WorkerAgentsService } from './worker-agent.ts'
