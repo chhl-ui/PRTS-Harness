@@ -3,8 +3,9 @@
  * - EC1: worker 资源租约先等 GPU、后占 CostArbiter；墙钟截止必须中断 GPU 排队；
  * - EC2: ExplorationRunner 等 GPU 时不得占 arbiter lease，且持久化 queue/resource/setup/execution 计时；
  * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列；
- * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发。
+ * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线。
  */
+import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
@@ -22,6 +23,8 @@ import {
 } from '../../src/exploration/index.ts'
 import { Ledger, type TaskId } from '../../src/ledger/index.ts'
 import { acquireWorkerResources } from '../../src/runtime/execution/resource-broker.ts'
+import { attachLedgerHooks } from '../../src/runtime/ledger-wiring.ts'
+import { createStepAllocator } from '../../src/runtime/task-tools.ts'
 import { createLocalGpuMutex, type LocalGpuMutex } from '../../src/runtime/gpu-mutex.ts'
 import { makeTmp } from '../support/tmp.ts'
 
@@ -454,6 +457,7 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
     assert.equal(prompts.length, 1)
     assert.match(prompts[0]!, /执行预算/)
     assert.match(prompts[0]!, /70%/)
+    assert.match(prompts[0]!, /回合预算/)
     assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
   } finally {
     tools.dispose()
@@ -536,5 +540,155 @@ test('EC3 exploration_branches 旧表幂等迁移出执行计时列', () => {
   } finally {
     store.close()
     t.cleanup()
+  }
+})
+
+
+test('EC7 分支回合预算：recordBranchRound 超过 maxRoundsPerBranch 即剪枝，零费用本地后端也计数', async () => {
+  const t = makeTmp('prts-ec7-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: {
+            status: 'running',
+            followup: () => {},
+            cancel: () => {},
+          },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '回合预算', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec7',
+      goal: 'enforce branch round budget',
+      branches: [
+        { branchId: 'b-rounds', role: 'scout', angle: 'round-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 1,
+        maxConcurrent: 1,
+        maxRoundsPerBranch: 2,
+        maxTotalCostUsd: 1,
+        maxWallMs: 60_000,
+        branchTimeoutMs: 30_000,
+      },
+    })
+    const branch = branches[0]!
+    for (let i = 0; i < 30; i += 1) {
+      if (store.getBranch(branch.branchId)?.status === 'running') break
+      await tick(5)
+    }
+    assert.equal(store.getBranch(branch.branchId)?.status, 'running')
+
+    runner.recordBranchRound(branch.sessionId)
+    runner.recordBranchRound(branch.sessionId)
+    assert.notEqual(store.getBranch(branch.branchId)?.errorCode, 'branch-rounds-exceeded(3/2)')
+    runner.recordBranchRound(branch.sessionId)
+
+    const settled = await runner.waitForRun(run.runId, { timeoutMs: 500 })
+    const finalBranch = settled.branches.find((b) => b.branchId === branch.branchId)
+    assert.equal(finalBranch?.status, 'pruned')
+    assert.equal(finalBranch?.errorCode, 'branch-rounds-exceeded(3/2)')
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+
+test('EC8 assistant-stream start 接线：每轮模型生成开始即计入分支回合预算', async () => {
+  const t = makeTmp('prts-ec8-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const emitter = new EventEmitter()
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: {
+            status: 'running',
+            followup: () => {},
+            cancel: () => {},
+          },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+  const hooks = attachLedgerHooks({
+    ctx: { on: () => () => {} },
+    events: { on: (n, fn) => { emitter.on(n, fn); return () => emitter.off(n, fn) } },
+    ledger,
+    stepAllocator: createStepAllocator(ledger),
+    authority,
+    costPrice: { inputPerM: 0.27, outputPerM: 1.1, cacheReadPerM: 0.07, cacheWritePerM: 0 },
+    onAssistantRound: ({ sessionId }) => { runner.recordBranchRound(sessionId) },
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '回合预算接线', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec8',
+      goal: 'wire round budget',
+      branches: [
+        { branchId: 'b-wire-rounds', role: 'scout', angle: 'round-wire-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 1,
+        maxConcurrent: 1,
+        maxRoundsPerBranch: 1,
+        maxTotalCostUsd: 1,
+        maxWallMs: 60_000,
+        branchTimeoutMs: 30_000,
+      },
+    })
+    const branch = branches[0]!
+    for (let i = 0; i < 30; i += 1) {
+      if (store.getBranch(branch.branchId)?.status === 'running') break
+      await tick(5)
+    }
+    assert.equal(store.getBranch(branch.branchId)?.status, 'running')
+
+    const frame = { agent: { session: { id: branch.sessionId } }, frame: { type: 'start' } }
+    emitter.emit('agent/assistant-stream', frame)
+    assert.notEqual(store.getBranch(branch.branchId)?.status, 'pruned')
+    emitter.emit('agent/assistant-stream', frame)
+    await tick(10)
+    const stored = store.getBranch(branch.branchId)
+    assert.equal(stored?.status, 'pruned')
+    assert.equal(stored?.errorCode, 'branch-rounds-exceeded(2/1)')
+  } finally {
+    hooks.dispose()
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
   }
 })

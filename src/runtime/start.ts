@@ -856,6 +856,9 @@ async function wireBootedRuntime(params: {
         if (usd > 0) explorationRunner.recordBranchUsage(u.sessionId, usd)
       }
     },
+    onAssistantRound: ({ sessionId }) => {
+      explorationRunner?.recordBranchRound(sessionId)
+    },
     resolveParentTaskId: (sid) => {
       const expTask = explorationRunner?.taskIdForSession(sid)
       if (expTask !== undefined) return expTask

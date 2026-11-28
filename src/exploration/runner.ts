@@ -122,6 +122,7 @@ export interface ExplorationRunner {
   listRuns(filter?: { taskId?: TaskId; phase?: ExplorationPhase }): ExplorationRun[]
   handleUnauthorized(req: BackgroundUnauthorizedEvent): boolean
   handleLoopSuspected(e: SuspectEvent): boolean
+  recordBranchRound(sessionId: string): void
   recordBranchUsage(sessionId: string, costUsd: number): void
   isExplorationSession(sessionId: string): boolean
   taskIdForSession(sessionId: string): TaskId | undefined
@@ -195,6 +196,7 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, works
   }
   lines.push(
     `执行预算: 本分支最多约 ${Math.max(1, Math.ceil(executionBudgetMs / 1000))} 秒。先收集最关键证据并尽早写黑板；最迟到预算 70% 时必须已写出一条 finding/dead_end/question_for_owner，若预算不足以完成也要说明阻塞，不要静默耗尽时间。`,
+    `回合预算: 最多 ${run.budget.maxRoundsPerBranch} 轮模型生成；最后一轮必须用于收敛并写黑板/总结，不得在最后一轮继续发起新侦察。`,
     `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。`,
     '反轮询纪律: 不得反复读取尚不存在的产物或路径；一次不存在后必须改用 glob/working_directory 核实前提、调整策略或写 dead_end。只有你自己刚写入或命令明确产出后，才可复读验证。',
     '',
@@ -210,6 +212,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
   const summaryWaitMs = deps.summaryWaitMs ?? DEFAULT_SUMMARY_WAIT_MS
 
   const sessionToBranchId = new Map<string, string>()
+  const branchRoundCount = new Map<string, number>()
   const sessionToRunId = new Map<string, string>()
   const sessionToTaskId = new Map<string, TaskId>()
   const liveBranches = new Map<string, LiveBranchState>()
@@ -1092,6 +1095,22 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       live.abortController.abort(new Error(live.branch.errorCode))
       live.signalStop?.()
       return true
+    },
+
+    recordBranchRound(sessionId: string): void {
+      const branchId = sessionToBranchId.get(sessionId)
+      if (branchId === undefined) return
+      const live = liveBranches.get(sessionId)
+      const branch = live?.branch ?? deps.store.getBranch(branchId)
+      if (branch === undefined || isBranchTerminal(branch.status)) return
+      const run = deps.store.getRun(branch.runId)
+      if (run === undefined) return
+      const nextRound = (branchRoundCount.get(sessionId) ?? 0) + 1
+      branchRoundCount.set(sessionId, nextRound)
+      const maxRounds = run.budget.maxRoundsPerBranch
+      if (nextRound > maxRounds) {
+        this.pruneBranch(branch.runId, branch.branchId, `branch-rounds-exceeded(${nextRound}/${maxRounds})`)
+      }
     },
 
     recordBranchUsage(sessionId: string, costUsd: number): void {

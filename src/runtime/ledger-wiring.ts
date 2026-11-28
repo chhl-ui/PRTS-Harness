@@ -37,6 +37,8 @@ export interface LedgerHooksDeps {
     cacheReadTokens?: number
     cacheWriteTokens?: number
   }) => void
+  /** assistant-stream start 帧旁路观测：用于探索分支按模型生成回合执行预算。 */
+  onAssistantRound?: (info: { sessionId: string }) => void
   /** 将未直接绑定的子会话/后台会话映射到父任务 ID（修复 F4 子会话用量归属）。 */
   resolveParentTaskId?: (sessionId: string) => TaskId | undefined
   /** 任务累计用量超限并自动转 blocked 时触发（用于联动取消该任务下后台作业）。 */
@@ -183,6 +185,12 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
               cacheWriteTokens?: number
             }
           }
+        }
+      }
+      if (p.frame?.type === 'start') {
+        const sessionId = sessionOf(payload)
+        if (sessionId !== undefined) {
+          try { deps.onAssistantRound?.({ sessionId }) } catch { /* 回合预算观测失败不阻断流 */ }
         }
       }
       const chunk = p.frame?.chunk
