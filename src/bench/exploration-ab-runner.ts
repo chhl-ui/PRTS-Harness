@@ -29,10 +29,10 @@ export const DEFAULT_EXPLORATION_PROMPT_SUFFIX =
   '[可选协作指引] 本题复杂度较高。若你需要探索多种解法或隔离排查多个模块，可先启动一次低并发 Phase A Scout（只读）或 Phase B Deep-Dive（git 仓库可用 isolation="worktree"）探索，利用 prts_board_post 共享结论与死胡同，并在收敛后用 prts_explore_adjudicate / prts_explore_promote 落盘；若直接单线求解更快更稳，也可单智能体完成。'
 
 export const GUIDED_EXPLORATION_PROMPT_SUFFIX =
-  '[探索协作指引] 本题涉及多模块/多假设/多来源综合。开局优先调用一次 prts_explore_start（phase="scout", wait=true, branches 设 2 个互斥 angle 的只读 scout，明确 falsificationCriterion）。预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支上限，waitTimeoutMs 只是主会话有界等待；wait 超时返回部分快照且分支继续后台运行。侦察分支应快速读关键输入并把发现/反例写入 prts_board_post；主会话拿到当前快照后继续整合，必要时再查询黑板或开 phase="deep" 落盘并登记证据。'
+  '[探索协作指引] 本题涉及多模块/多假设/多来源综合。开局优先调用一次 prts_explore_start（phase="scout", wait=true, branches 设 2 个互斥 angle 的只读 scout，明确 falsificationCriterion）。预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支上限，waitTimeoutMs 只是主会话有界等待；wait 超时返回部分快照且分支继续后台运行。侦察分支应快速读关键输入并把发现/反例写入 prts_board_post；主会话拿到快照后先看 integration/artifactManifest，终态分支不得重复 prune，只打开决定结论所需的最小文件集并做一次独立复核；若已有足以回答主任务的最终结果，先写入主工作区 out/ 再交叉复核/修订，严禁 Start-Sleep、循环轮询或反复 status 空等分支；随后完成主任务落盘，立即连续调用 prts_task_add_evidence 与 prts_task_claim_done。'
 
 export const FORCED_EXPLORATION_PROMPT_SUFFIX =
-  '[强制探索指引] 必须先调用一次 prts_explore_start（phase="scout", wait=true，至少 2 个互斥 angle 的分支）完成前置侦察与假设证伪；maxWallMs/branchTimeoutMs/waitTimeoutMs 必须自洽，wait 超时只表示返回部分快照，分支仍继续后台运行。随后基于黑板/分支返回结果完成主任务落盘、登记证据与 prts_task_claim_done。'
+  '[强制探索指引] 必须先调用一次 prts_explore_start（phase="scout", wait=true，至少 2 个互斥 angle 的分支）完成前置侦察与假设证伪；maxWallMs/branchTimeoutMs/waitTimeoutMs 必须自洽，wait 超时只表示返回部分快照，分支仍继续后台运行。随后基于快照 integration/artifactManifest 与黑板结果完成主任务落盘；终态分支不得重复 prune，严禁 Start-Sleep、循环轮询或反复 status 空等分支，最终交付物独立复核后立即连续调用 prts_task_add_evidence 与 prts_task_claim_done。'
 
 export function resolveExplorationPromptSuffix(
   mode: ExplorePromptMode = 'optional',

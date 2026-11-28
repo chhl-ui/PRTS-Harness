@@ -3,7 +3,7 @@
  * - EC1: worker 资源租约先等 GPU、后占 CostArbiter；墙钟截止必须中断 GPU 排队；
  * - EC2: ExplorationRunner 等 GPU 时不得占 arbiter lease，且持久化 queue/resource/setup/execution 计时；
  * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列；
- * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线；EC9: 最终回合确定性收敛 steer；EC10: wait 快照携带黑板条目。
+ * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线；EC9: 最终回合确定性收敛 steer；EC10: wait 快照携带黑板条目；EC13: wait 快照整合清单与收尾契约。
  */
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
@@ -1033,6 +1033,145 @@ test('EC12 高置信黑板证据必须可复核：finding/artifact_candidate 只
     assert.equal(deadEnd.kind, 'dead_end')
   } finally {
     tools.dispose()
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+test('EC13 wait 快照提供整合清单：产物 manifest、终态禁 prune 与证据/收尾契约', async () => {
+  const t = makeTmp('prts-ec13-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async (o: unknown) => {
+          const sessionId = String((o as { sessionId?: unknown })?.sessionId ?? '')
+          const agent = {
+            status: 'running',
+            followup: () => {
+              if (sessionId.includes('b-done')) {
+                setTimeout(() => { agent.status = 'idle' }, 5)
+              }
+            },
+            cancel: () => { agent.status = 'idle' },
+          }
+          return { agent, dispose: async () => {} }
+        },
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: 'integration snapshot', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec13',
+      goal: 'parent integration guide',
+      branches: [
+        { branchId: 'b-done', role: 'deep', angle: 'done-axis', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-active', role: 'deep', angle: 'active-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 2,
+        maxConcurrent: 2,
+        maxRoundsPerBranch: 3,
+        maxTotalCostUsd: 1,
+        maxWallMs: 60_000,
+        branchTimeoutMs: 30_000,
+      },
+    })
+    const done = branches.find((b) => b.branchId === 'b-done')!
+    const active = branches.find((b) => b.branchId === 'b-active')!
+    mkdirSync(done.workDir, { recursive: true })
+    mkdirSync(active.workDir, { recursive: true })
+    mkdirSync(join(workspace, 'data'), { recursive: true })
+    const activeArtifact = join(active.workDir, 'partial-result.json')
+    writeFileSync(activeArtifact, '{"partial":"M3"}\n', 'utf8')
+    const helperScript = join(done.workDir, 'calc.py')
+    const artifact = join(done.workDir, 'result.json')
+    const inputEvidence = join(workspace, 'data', 'input.json')
+    writeFileSync(helperScript, 'print("partial")\n', 'utf8')
+    writeFileSync(artifact, '{"winner":"M3"}\n', 'utf8')
+    writeFileSync(inputEvidence, '{"input":true}\n', 'utf8')
+    blackboard.post({
+      runId: run.runId,
+      branchId: done.branchId,
+      sessionId: done.sessionId,
+      kind: 'finding',
+      title: 'decisive numeric result',
+      content: 'M3 passes threshold',
+      evidenceRefs: [helperScript, artifact],
+    })
+    blackboard.post({
+      runId: run.runId,
+      branchId: done.branchId,
+      sessionId: done.sessionId,
+      kind: 'dead_end',
+      title: 'input-only reconnaissance note',
+      content: 'input was inspected but no candidate artifact was produced',
+      evidenceRefs: [inputEvidence],
+    })
+
+    for (let i = 0; i < 100; i += 1) {
+      const st = store.getBranch(done.branchId)?.status
+      if (st === 'completed' || st === 'failed' || st === 'pruned') break
+      await tick(5)
+    }
+    assert.equal(store.getBranch(done.branchId)?.status, 'completed')
+
+    const snap = await runner.waitForRun(run.runId, { timeoutMs: 30 })
+    assert.equal(snap.waitTimedOut, true)
+    const integration = (snap as unknown as { integration?: any }).integration
+    assert.ok(integration, 'wait 快照必须携带 integration 整合清单')
+    assert.equal(integration.state, 'partial-active')
+    assert.deepEqual(integration.activeBranchIds, [active.branchId])
+    assert.deepEqual(integration.terminalBranchIds, [done.branchId])
+    assert.deepEqual(integration.prunableBranchIds, [active.branchId])
+    assert.deepEqual(integration.doNotPruneBranchIds, [done.branchId])
+    assert.match(integration.prunePolicy, /终态/)
+    assert.match(integration.prunePolicy, /不要重复 prune|不得重复 prune/)
+
+    const item = integration.artifactManifest.find((x: any) => x.branchId === done.branchId)
+    assert.ok(item, 'manifest 必须包含黑板 evidenceRefs 指向的产物')
+    assert.equal(isAbsolute(item.path), true)
+    assert.equal(realpathBestEffort(item.path), realpathBestEffort(artifact))
+    assert.equal(item.boardKind, 'finding')
+    assert.equal(item.sourceTrust, 'local')
+    assert.equal(item.provenance, 'model-board-evidence')
+    assert.equal(item.verification, 'unverified')
+    assert.ok(item.sizeBytes > 0)
+    assert.equal(
+      integration.artifactManifest.some((x: any) => realpathBestEffort(x.path) === realpathBestEffort(inputEvidence)),
+      false,
+      'artifactManifest 只列分支候选产物/最终输出，不把输入数据伪装成产物',
+    )
+    const activeItem = integration.artifactManifest.find((x: any) => x.branchId === active.branchId)
+    assert.ok(activeItem, '活跃分支已落盘但尚未写黑板的候选产物也必须进入 manifest')
+    assert.equal(realpathBestEffort(activeItem.path), realpathBestEffort(activeArtifact))
+    assert.equal(activeItem.provenance, 'runner-workdir-scan')
+    assert.equal(activeItem.verification, 'unverified')
+
+    assert.equal(integration.finishContract.taskId, task.id)
+    assert.equal(integration.finishContract.taskPhase, 'active')
+    assert.equal(integration.finishContract.registeredEvidenceCount, 0)
+    const actions = integration.recommendedNextActions.join('\n')
+    assert.match(actions, /prts_task_add_evidence/)
+    assert.match(actions, /prts_task_claim_done/)
+    assert.match(actions, /不要重复 prune|不得重复 prune/)
+    assert.match(actions, /Start-Sleep|空等|轮询/)
+    assert.match(actions, /先.*主工作区.*out/)
+  } finally {
     await runner.dispose()
     store.close()
     t.cleanup(ledger, authority)

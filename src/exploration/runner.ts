@@ -15,12 +15,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isWithin, realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
-import type { Ledger, TaskId } from '../ledger/index.ts'
+import type { Ledger, TaskId, TaskPhase } from '../ledger/index.ts'
 import type { BackgroundActionCard, BackgroundUnauthorizedEvent } from '../runtime/background-actors.ts'
 import { acquireWorkerResources, type WorkerResourceLease } from '../runtime/execution/resource-broker.ts'
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
@@ -43,13 +43,16 @@ import {
   MIN_EXPLORATION_BRANCH_TIMEOUT_MS,
   SCOUT_ALLOWED_TOOLS,
   type BoardEntry,
+  type BoardEntryKind,
   type BranchSpec,
   type BranchStatus,
   type ExplorationBranch,
   type ExplorationBudgetEnvelope,
   type ExplorationPhase,
+  type ExplorationRole,
   type ExplorationRun,
   type RunProgressEvent,
+  type SourceTrust,
 } from './types.ts'
 
 export interface StartExplorationRunInput {
@@ -62,7 +65,48 @@ export interface StartExplorationRunInput {
   runId?: string
 }
 
+export interface ExplorationArtifactManifestItem {
+  path: string
+  sizeBytes: number
+  modifiedAtMs: number
+  branchId: string
+  branchRole: ExplorationRole
+  branchStatus: BranchStatus
+  angle: string
+  boardEntryId: string
+  boardKind: BoardEntryKind
+  boardTitle: string
+  sourceTrust: SourceTrust
+  provenance: 'model-board-evidence' | 'runner-terminal-handoff' | 'runner-workdir-scan'
+  verification: 'unverified'
+}
+
+export interface ExplorationFinishContract {
+  taskId: TaskId
+  taskPhase: TaskPhase | 'unknown'
+  registeredEvidenceCount: number
+  registeredEvidencePaths: string[]
+  requiredOrder: string[]
+  warning: string
+}
+
+export interface ExplorationIntegrationGuide {
+  state: 'partial-active' | 'ready-to-integrate' | 'no-board-output'
+  summary: string
+  activeBranchIds: string[]
+  suspendedBranchIds: string[]
+  terminalBranchIds: string[]
+  prunableBranchIds: string[]
+  doNotPruneBranchIds: string[]
+  prunePolicy: string
+  artifactManifest: ExplorationArtifactManifestItem[]
+  finishContract: ExplorationFinishContract
+  recommendedNextActions: string[]
+}
+
 export interface RunStatusSnapshot {
+  /** 父会话整合入口：产物清单、分支处置边界与任务收尾契约。 */
+  integration: ExplorationIntegrationGuide
   run: ExplorationRun
   branches: ExplorationBranch[]
   boardCount: number
@@ -173,6 +217,20 @@ function isBranchTerminal(status: BranchStatus): boolean {
 
 const TERMINAL_HANDOFF_MAX_FILES = 8
 const TERMINAL_HANDOFF_MAX_DEPTH = 2
+const ARTIFACT_MANIFEST_MAX_ITEMS = 24
+const FINAL_ARTIFACT_EXTENSIONS = new Set([
+  '.json', '.csv', '.md', '.txt', '.xlsx', '.docx', '.pdf', '.png', '.jpg', '.jpeg', '.html',
+])
+const SUPPORT_ARTIFACT_EXTENSIONS = new Set([
+  '.py', '.js', '.ts', '.mjs', '.cjs', '.ps1', '.sh', '.bat', '.cmd',
+])
+
+function artifactManifestPriority(path: string): number {
+  const ext = extname(path).toLowerCase()
+  if (FINAL_ARTIFACT_EXTENSIONS.has(ext)) return 0
+  if (SUPPORT_ARTIFACT_EXTENSIONS.has(ext)) return 2
+  return 1
+}
 
 function isSkippedTerminalHandoffName(name: string): boolean {
   const lower = name.toLowerCase()
@@ -358,6 +416,226 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
   const snapshotBoardEntries = (runId: string): BoardEntry[] =>
     deps.store.listBoardEntries(runId, { limit: 12, tail: true })
 
+  const manifestPathKey = (p: string): string =>
+    process.platform === 'win32' ? p.toLowerCase() : p
+
+  const resolveBoardEvidenceFile = (
+    rawRef: string,
+    branch: ExplorationBranch | undefined,
+  ): { path: string; sizeBytes: number; modifiedAtMs: number } | undefined => {
+    const candidates: string[] = []
+    if (isAbsolute(rawRef)) {
+      candidates.push(rawRef)
+    } else {
+      if (branch !== undefined) candidates.push(resolve(branch.worktreePath ?? branch.workDir, rawRef))
+      candidates.push(resolve(deps.workspace, rawRef))
+    }
+    const tried = new Set<string>()
+    for (const candidate of candidates) {
+      const tryKey = manifestPathKey(candidate)
+      if (tried.has(tryKey)) continue
+      tried.add(tryKey)
+      try {
+        const abs = resolveWorkspacePath(candidate, {
+          workspace: deps.workspace,
+          protectedRoots: deps.authority.protectedRootPaths(),
+          paramName: 'evidenceRefs',
+          label: '黑板证据',
+        })
+        const real = realpathBestEffort(abs)
+        const st = statSync(real)
+        if (!st.isFile()) continue
+        return { path: real, sizeBytes: st.size, modifiedAtMs: Math.round(st.mtimeMs) }
+      } catch { /* 尝试下一个解析基点 */ }
+    }
+    return undefined
+  }
+
+  const isCandidateArtifactFile = (path: string, branch: ExplorationBranch): boolean => {
+    const real = realpathBestEffort(path)
+    const branchRoot = realpathBestEffort(branch.worktreePath ?? branch.workDir)
+    if (isWithin(real, branchRoot)) return true
+    for (const dir of ['out', 'archive']) {
+      if (isWithin(real, realpathBestEffort(join(deps.workspace, dir)))) return true
+    }
+    return false
+  }
+
+  const buildArtifactManifest = (runId: string, branches: readonly ExplorationBranch[]): ExplorationArtifactManifestItem[] => {
+    const branchById = new Map(branches.map((b) => [b.branchId, b]))
+    const items: ExplorationArtifactManifestItem[] = []
+    const seen = new Set<string>()
+    const entries = deps.store.listBoardEntries(runId, { limit: 200 })
+    for (const entry of [...entries].reverse()) {
+      const branch = branchById.get(entry.branchId)
+      if (branch === undefined) continue
+      for (const ref of entry.evidenceRefs) {
+        const resolved = resolveBoardEvidenceFile(ref, branch)
+        if (resolved === undefined || !isCandidateArtifactFile(resolved.path, branch)) continue
+        const key = manifestPathKey(resolved.path)
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push({
+          path: resolved.path,
+          sizeBytes: resolved.sizeBytes,
+          modifiedAtMs: resolved.modifiedAtMs,
+          branchId: branch.branchId,
+          branchRole: branch.role,
+          branchStatus: branch.status,
+          angle: branch.angle,
+          boardEntryId: entry.entryId,
+          boardKind: entry.kind,
+          boardTitle: entry.title,
+          sourceTrust: entry.sourceTrust,
+          provenance: entry.title.startsWith('系统终态交接') ? 'runner-terminal-handoff' : 'model-board-evidence',
+          verification: 'unverified',
+        })
+      }
+    }
+    for (const branch of branches) {
+      for (const ref of collectTerminalArtifactRefs(deps.workspace, branch)) {
+        const resolved = resolveBoardEvidenceFile(ref, branch)
+        if (resolved === undefined || !isCandidateArtifactFile(resolved.path, branch)) continue
+        const key = manifestPathKey(resolved.path)
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push({
+          path: resolved.path,
+          sizeBytes: resolved.sizeBytes,
+          modifiedAtMs: resolved.modifiedAtMs,
+          branchId: branch.branchId,
+          branchRole: branch.role,
+          branchStatus: branch.status,
+          angle: branch.angle,
+          boardEntryId: `runner-scan:${branch.branchId}`,
+          boardKind: 'artifact_candidate',
+          boardTitle: isBranchTerminal(branch.status) ? 'runner 工作区扫描' : 'runner 工作区扫描（分支进行中）',
+          sourceTrust: 'local',
+          provenance: 'runner-workdir-scan',
+          verification: 'unverified',
+        })
+      }
+    }
+    return items
+      .sort((a, b) =>
+        artifactManifestPriority(a.path) - artifactManifestPriority(b.path)
+        || b.modifiedAtMs - a.modifiedAtMs
+        || a.path.localeCompare(b.path)
+      )
+      .slice(0, ARTIFACT_MANIFEST_MAX_ITEMS)
+  }
+
+  const buildFinishContract = (taskId: TaskId): ExplorationFinishContract => {
+    let taskPhase: TaskPhase | 'unknown' = 'unknown'
+    let registeredEvidenceCount = 0
+    let evidencePaths: string[] = []
+    try {
+      const task = deps.ledger.get(taskId)
+      taskPhase = task.phase
+      const allEvidencePaths = deps.ledger.evidence(taskId).map((e) => e.artifactPath)
+      registeredEvidenceCount = allEvidencePaths.length
+      evidencePaths = allEvidencePaths.slice(-8)
+    } catch { /* 快照仍必须可用；账本读取失败时 phase/evidence 标记 unknown/空 */ }
+    return {
+      taskId,
+      taskPhase,
+      registeredEvidenceCount,
+      registeredEvidencePaths: evidencePaths,
+      requiredOrder: [
+        '1. 将最终交付物写入主工作区；分支目录里的 evidenceRefs 只是候选证据，不等于最终交付',
+        '2. 用独立方法复核最终交付物（重新读取落盘文件、换脚本或换口径；内部自洽不算复核）',
+        '3. 调用 prts_task_add_evidence，artifactPath 指向主工作区最终交付物',
+        '4. addEvidence 成功后立即调用 prts_task_claim_done；不要先输出最终答复，不要继续重读分支源码',
+      ],
+      warning: '黑板 evidenceRefs 只证明文件存在且可复核，不证明数值正确，也不会自动登记为任务证据。',
+    }
+  }
+
+  const buildIntegrationGuide = (run: ExplorationRun, branches: readonly ExplorationBranch[]): ExplorationIntegrationGuide => {
+    const activeBranchIds = branches
+      .filter((b) => b.status === 'queued' || b.status === 'running')
+      .map((b) => b.branchId)
+    const suspendedBranchIds = branches
+      .filter((b) => b.status === 'blocked' || b.status === 'interrupted')
+      .map((b) => b.branchId)
+    const terminalBranchIds = branches
+      .filter((b) => isBranchTerminal(b.status))
+      .map((b) => b.branchId)
+    const prunableBranchIds = [...activeBranchIds]
+    const artifactManifest = buildArtifactManifest(run.runId, branches)
+    const finishContract = buildFinishContract(run.taskId)
+    const boardCount = deps.store.countBoardEntries(run.runId)
+    const state: ExplorationIntegrationGuide['state'] =
+      activeBranchIds.length > 0 || suspendedBranchIds.length > 0
+        ? 'partial-active'
+        : boardCount > 0
+          ? 'ready-to-integrate'
+          : 'no-board-output'
+    const summary = `分支 ${branches.length} 条：活跃 ${activeBranchIds.length}、挂起 ${suspendedBranchIds.length}、终态 ${terminalBranchIds.length}；黑板 ${boardCount} 条、可复核文件 ${artifactManifest.length} 个。`
+    const recommendedNextActions: string[] = []
+    if (activeBranchIds.length > 0) {
+      recommendedNextActions.push(
+        `仍有 ${activeBranchIds.length} 条 queued/running 分支；wait 超时不是失败，先利用当前 boardEntries 与 artifactManifest 推进主线，只有确认某条活跃分支无价值时才 prune；严禁用 Start-Sleep、循环轮询或反复 status 空等分支。`,
+      )
+    }
+    if (suspendedBranchIds.length > 0) {
+      recommendedNextActions.push(
+        `blocked/interrupted 分支不是终态：先处理动作卡、审批或恢复；不要把它们当作已完成结论，也不要误 prune。`,
+      )
+    }
+    if (terminalBranchIds.length > 0) {
+      recommendedNextActions.push(
+        `终态分支 ${terminalBranchIds.join(', ')} 已固定，不得重复 prune；直接使用其黑板交接与 evidenceRefs，不要对已终态分支再次调用 prts_explore_prune。`,
+      )
+    }
+    if (artifactManifest.length > 0) {
+      recommendedNextActions.push(
+        `artifactManifest 已列出 ${artifactManifest.length} 个当前存在的可复核文件；只打开决定结论所需的最小文件集，不要遍历重读全部分支源码；若其中已有足以回答主任务的最终结果，先把最佳结果写入主工作区 out/ 作为当前交付物，再用其他分支结论交叉复核或修订，不要空等全部后台分支结束。`,
+      )
+    } else {
+      recommendedNextActions.push(
+        '当前没有可复核产物文件；不能凭分支印象编结论，需要主线重算、等待活跃分支或把失败方向记为 dead_end。',
+      )
+    }
+    if (finishContract.registeredEvidenceCount === 0) {
+      recommendedNextActions.push(
+        '收尾优先级：最终交付物写入主工作区并独立复核后，下一工具必须是 prts_task_add_evidence（artifactPath=最终交付物路径），成功后立即 prts_task_claim_done；不要先输出最终答复。',
+      )
+    } else {
+      recommendedNextActions.push(
+        `已登记 ${finishContract.registeredEvidenceCount} 件任务证据；若全部必需交付物都已登记，下一工具必须是 prts_task_claim_done，若仍缺交付物则先补 prts_task_add_evidence。`,
+      )
+    }
+    return {
+      state,
+      summary,
+      activeBranchIds,
+      suspendedBranchIds,
+      terminalBranchIds,
+      prunableBranchIds,
+      doNotPruneBranchIds: [...terminalBranchIds],
+      prunePolicy: '终态分支（completed/failed/pruned）已不可改变，不得重复 prune；只有 queued/running 且确无价值的分支才应剪枝，blocked/interrupted 先处理审批或恢复。',
+      artifactManifest,
+      finishContract,
+      recommendedNextActions,
+    }
+  }
+
+  const buildRunStatusSnapshot = (runId: string, fallbackRun?: ExplorationRun): RunStatusSnapshot => {
+    const run = deps.store.getRun(runId) ?? fallbackRun
+    if (run === undefined) throw new Error(`exploration-runner: unknown run ${runId}`)
+    const branches = deps.store.listBranches(runId)
+    const activeBranchCount = branches.filter((b) => b.status === 'queued' || b.status === 'running').length
+    return {
+      integration: buildIntegrationGuide(run, branches),
+      run,
+      branches,
+      boardCount: deps.store.countBoardEntries(runId),
+      boardEntries: snapshotBoardEntries(runId),
+      activeBranchCount,
+    }
+  }
+
   const writeTerminalHandoffIfSilent = (branch: ExplorationBranch): void => {
     if (!isBranchTerminal(branch.status)) return
     try {
@@ -467,12 +745,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     const waiters = runWaiters.get(runId)
     if (waiters !== undefined && waiters.length > 0) {
       runWaiters.delete(runId)
-      const snap = {
-        run: deps.store.getRun(runId) ?? run,
-        branches,
-        boardCount: deps.store.countBoardEntries(runId),
-        boardEntries: snapshotBoardEntries(runId),
-      }
+      const snap = buildRunStatusSnapshot(runId, run)
       for (const resolve of waiters) resolve(snap)
     }
   }
@@ -1075,17 +1348,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       if (run === undefined) {
         return Promise.reject(new Error(`exploration-runner: unknown run ${runId}`))
       }
-      const snapshot = (): RunStatusSnapshot => {
-        const branches = deps.store.listBranches(runId)
-        const activeBranchCount = branches.filter((b) => b.status === 'queued' || b.status === 'running').length
-        return {
-          run: deps.store.getRun(runId) ?? run,
-          branches,
-          boardCount: deps.store.countBoardEntries(runId),
-          boardEntries: snapshotBoardEntries(runId),
-          activeBranchCount,
-        }
-      }
+      const snapshot = (): RunStatusSnapshot => buildRunStatusSnapshot(runId, run)
       const initial = snapshot()
       if (initial.activeBranchCount === 0) return Promise.resolve(initial)
       const timeoutMs = opts?.timeoutMs
@@ -1131,12 +1394,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     getRunStatus(runId: string): RunStatusSnapshot | undefined {
       const run = deps.store.getRun(runId)
       if (run === undefined) return undefined
-      return {
-        run,
-        branches: deps.store.listBranches(runId),
-        boardCount: deps.store.countBoardEntries(runId),
-        boardEntries: snapshotBoardEntries(runId),
-      }
+      return buildRunStatusSnapshot(runId, run)
     },
 
     listRuns(filter?: { taskId?: TaskId; phase?: ExplorationPhase }): ExplorationRun[] {

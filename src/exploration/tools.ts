@@ -151,6 +151,9 @@ export function createExplorationTools(
       + '推荐低摩擦起手式：传 phase="scout"、wait=true，并设 2 个互斥 angle 的只读 scout 分支（明确 falsificationCriterion）。'
       + '预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支执行上限，串行波次会按剩余墙钟公平切分；'
       + 'wait=true 只按 waitTimeoutMs 做有界等待，超时返回部分快照且分支继续后台运行，不是失败。'
+      + 'wait/status 快照先看 integration：artifactManifest 是当前存在的可复核文件清单，terminalBranchIds 不得重复 prune；'
+      + '若已有足以回答主任务的最终结果，先写入主工作区 out/ 再交叉复核/修订，严禁 Start-Sleep、循环轮询或反复 status 空等分支；'
+      + '最终交付物写入主工作区并独立复核后，必须连续调用 prts_task_add_evidence→prts_task_claim_done。'
       + 'Deep-Dive 在 git 仓库中可用 isolation="worktree"。不传 wait（默认 false）时非阻塞返回 runId。',
     parameters: {
       type: 'object',
@@ -256,7 +259,7 @@ export function createExplorationTools(
 
   reg({
     name: 'prts_explore_status',
-    description: '只读查询某次多分支探索的阶段、预算花费与全部自分支状态。',
+    description: '只读查询某次多分支探索的阶段、预算花费、全部分支状态与 integration 整合清单（产物 manifest / 终态禁 prune / 收尾契约）。',
     parameters: {
       type: 'object',
       properties: {

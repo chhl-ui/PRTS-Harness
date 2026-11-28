@@ -1,5 +1,5 @@
 /**
- * 当前任务工作台瞬态注入（`src/runtime/task-workbench-inject.ts`）测试（TW1–TW4）。
+ * 当前任务工作台瞬态注入（`src/runtime/task-workbench-inject.ts`）测试（TW1–TW10）。
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -312,6 +312,63 @@ test('TW8: 列出工作区输入文件、禁手调 step_begin/end，evidence>0 �
     assert.match(txtVerifying, /收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本/)
     assert.doesNotMatch(txtVerifying, /执行纪律:/)
     wb.dispose()
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('TW9: out/ 有候选产物且 evidence=0 时给出首候选的精确收尾动作', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'prts-tw9-'))
+  try {
+    mkdirSync(join(ws, 'out'), { recursive: true })
+    writeFileSync(join(ws, 'out/res.json'), '{"ok":true}', 'utf8')
+    const hook = makeHookCtx()
+    const wb = attachTaskWorkbenchInjection(hook.ctx, {
+      workspace: ws,
+      ledger: {
+        taskForSession: () => makeTask(),
+        steps: () => [makeStep(1)],
+        evidence: () => [],
+      },
+    })
+
+    const d = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    wb.dispose()
+    assert.equal(d.kind, 'enter')
+    const txt = ((d as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txt, /下一收尾动作:/)
+    assert.match(txt, /prts_task_add_evidence（artifactPath="out\/res\.json"）/)
+    assert.match(txt, /prts_task_claim_done/)
+    assert.match(txt, /不要继续重读分支源码或长篇推演/)
+    assert.match(txt, /Start-Sleep|循环轮询|空等/)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+
+test('TW10: 收尾候选优先选择最终交付物而非辅助脚本', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'prts-tw10-'))
+  try {
+    mkdirSync(join(ws, 'out'), { recursive: true })
+    writeFileSync(join(ws, 'out/calc.py'), 'print(1)\n', 'utf8')
+    writeFileSync(join(ws, 'out/selection.json'), '{"ok":true}', 'utf8')
+    const hook = makeHookCtx()
+    const wb = attachTaskWorkbenchInjection(hook.ctx, {
+      workspace: ws,
+      ledger: {
+        taskForSession: () => makeTask(),
+        steps: () => [makeStep(1)],
+        evidence: () => [],
+      },
+    })
+
+    const d = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    wb.dispose()
+    assert.equal(d.kind, 'enter')
+    const txt = ((d as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txt, /prts_task_add_evidence（artifactPath="out\/selection\.json"）/)
+    assert.ok(txt.indexOf('out/selection.json') < txt.indexOf('out/calc.py') || !txt.includes('out/calc.py'), '最终交付物应排在辅助脚本前')
   } finally {
     rmSync(ws, { recursive: true, force: true })
   }

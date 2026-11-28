@@ -12,8 +12,8 @@
  * - id 前缀为 `task-wb-`，由 `ephemeral-tail` 剥离为瞬态尾块，不写 `session.v4.jsonl`。
  */
 import { randomUUID } from 'node:crypto'
-import { readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { readdirSync, statSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
 import type { Ledger, TaskId } from '../ledger/index.ts'
 import type { ExplorationTriggerMode } from '../skills/policy-bundle.ts'
 
@@ -72,20 +72,38 @@ function detectWorkspaceInputs(workspace: string, maxEntries = 16): { entries: s
   return { entries: all.slice(0, maxEntries), total: all.length }
 }
 
+const FINAL_OUTPUT_EXTENSIONS = new Set([
+  '.json', '.csv', '.md', '.txt', '.xlsx', '.docx', '.pdf', '.png', '.jpg', '.jpeg', '.html',
+])
+const SUPPORT_OUTPUT_EXTENSIONS = new Set([
+  '.py', '.js', '.ts', '.mjs', '.cjs', '.ps1', '.sh', '.bat', '.cmd',
+])
+
 function detectWorkspaceOutputs(workspace: string): string[] {
-  const found: string[] = []
+  const found: Array<{ path: string; priority: number; modifiedAtMs: number }> = []
   for (const dir of ['out', 'archive']) {
     try {
       const entries = readdirSync(join(workspace, dir), { withFileTypes: true })
       for (const ent of entries) {
-        if (ent.isFile()) {
-          found.push(`${dir}/${ent.name}`)
-          if (found.length >= 8) return found
-        }
+        if (!ent.isFile()) continue
+        const ext = extname(ent.name).toLowerCase()
+        const priority = FINAL_OUTPUT_EXTENSIONS.has(ext) ? 0 : SUPPORT_OUTPUT_EXTENSIONS.has(ext) ? 2 : 1
+        let modifiedAtMs = 0
+        try {
+          modifiedAtMs = statSync(join(workspace, dir, ent.name)).mtimeMs
+        } catch { /* stat 失败时保持 0，仅影响同级排序 */ }
+        found.push({ path: `${dir}/${ent.name}`, priority, modifiedAtMs })
       }
     } catch { /* 目录不存在或不可读时静默跳过 */ }
   }
   return found
+    .sort((a, b) =>
+      a.priority - b.priority
+      || b.modifiedAtMs - a.modifiedAtMs
+      || a.path.localeCompare(b.path)
+    )
+    .slice(0, 8)
+    .map((entry) => entry.path)
 }
 
 export function attachTaskWorkbenchInjection(
@@ -158,6 +176,13 @@ export function attachTaskWorkbenchInjection(
             `收尾提醒: 已执行 ${steps.length} 步且检测到候选产物但尚未登记证据；`
             + '若核心产物已复核通过，请立即调用 prts_task_add_evidence（repro 未用字段请直接省略）并调用 prts_task_claim_done，不要反复微调或长篇推演。',
           )
+          if (outputs.length > 0) {
+            lines.push(
+              `下一收尾动作: 若 ${outputs[0]} 是任务要求的最终交付物且已独立复核，立即调用 `
+              + `prts_task_add_evidence（artifactPath="${outputs[0]}"），成功后马上调用 prts_task_claim_done；`
+              + '不要继续重读分支源码或长篇推演。',
+            )
+          }
         }
         if (evidence.length > 0) {
           lines.push(
@@ -167,7 +192,7 @@ export function attachTaskWorkbenchInjection(
         lines.push(
           '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
           + '宿主已自动记录执行步骤，切勿手动调用 prts_task_step_begin/prts_task_step_end；'
-          + '思考保持简洁直接行动，优先用脚本一步产出并复核；写 JSON/CSV 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM 与 Export-Csv 多余引号）；'
+          + '思考保持简洁直接行动，优先用脚本一步产出并复核；等待后台分支时禁止 Start-Sleep、循环轮询或反复 status 空等，必须推进主线落盘或复核；写 JSON/CSV 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM 与 Export-Csv 多余引号）；'
           + '绘图/PNG 优先用已安装的 Pillow (PIL) 或纯 Python/Node，不要浪费时间盲试未安装库或 pip install；'
           + '写完 .xlsx/.docx/.png/.pdf/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
           + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'

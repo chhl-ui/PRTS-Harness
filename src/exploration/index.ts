@@ -42,6 +42,9 @@ export {
 export {
   createExplorationRunner,
   resolveBranchExecutionTimeoutMs,
+  type ExplorationArtifactManifestItem,
+  type ExplorationFinishContract,
+  type ExplorationIntegrationGuide,
   type ExplorationRunner,
   type ExplorationRunnerDeps,
   type RunStatusSnapshot,
