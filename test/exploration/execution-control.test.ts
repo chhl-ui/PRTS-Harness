@@ -424,7 +424,8 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
 
   try {
     authority.registerPrimarySession('lead-ec5')
-    const draft = ledger.create(OWNER, { title: '有界等待', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const objective = '权威主任务目标：输出 out/result.json，results.M3 必须是扁平浮点数'
+    const draft = ledger.create(OWNER, { title: '有界等待', objective, acceptance: { kind: 'owner-confirm' } })
     let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
     task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-ec5')
 
@@ -463,6 +464,13 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
     assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
     assert.match(prompts[0]!, /严禁写入主工作区/)
     assert.match(prompts[0]!, /主工作区 out\//)
+    assert.match(prompts[0]!, /权威主任务目标/)
+    assert.match(prompts[0]!, /results\.M3/)
+    assert.match(prompts[0]!, /探索目标.*bounded wait/)
+    assert.ok(
+      prompts[0]!.indexOf('主任务目标(权威上下文)') < prompts[0]!.indexOf('分支: b-wait'),
+      '同 run 权威上下文必须排在 branchId 之前，保留跨分支共享前缀',
+    )
   } finally {
     tools.dispose()
     await runner.dispose()
@@ -1167,7 +1175,9 @@ test('EC13 wait 快照提供整合清单：产物 manifest、终态禁 prune 与
     assert.equal(integration.finishContract.taskId, task.id)
     assert.equal(integration.finishContract.taskPhase, 'active')
     assert.equal(integration.finishContract.registeredEvidenceCount, 0)
+    assert.match(integration.finishContract.requiredOrder.join('\n'), /prts_explore_promote/)
     const actions = integration.recommendedNextActions.join('\n')
+    assert.match(actions, /prts_explore_promote/)
     assert.match(actions, /prts_task_add_evidence/)
     assert.match(actions, /prts_task_claim_done/)
     assert.match(actions, /不要重复 prune|不得重复 prune/)

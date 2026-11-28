@@ -12,7 +12,7 @@
  * - 若所有候选均未通过 `cleanRoomVerdict === 'pass' && allArtifactsOk`，`recommendedBranchId` 保持 `undefined`（绝不矮子里拔高）。
  */
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { basename, extname, isAbsolute, join, resolve } from 'node:path'
+import { extname, isAbsolute, join, resolve } from 'node:path'
 import { verifyArtifact } from '../artifacts/index.ts'
 import { isWithin, realpathBestEffort, type Authority } from '../authority/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
@@ -402,7 +402,7 @@ export async function adjudicateExplorationRun(
         kind: 'finding',
         title: `Clean-Room 盲验结论 (${rows.length} 路候选)`,
         content,
-        evidenceRefs: top?.artifactPaths.map((p) => basename(p)) ?? [],
+        evidenceRefs: top?.artifactPaths ?? [],
       })
     } catch { /* 黑板摘要写入失败不影响矩阵返回 */ }
   }

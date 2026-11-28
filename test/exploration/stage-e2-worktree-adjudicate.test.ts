@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { Authority } from '../../src/authority/index.ts'
 import {
   evaluateCharterParallelGate,
@@ -331,7 +331,10 @@ test('E2-2 & E2-3: Clean-Room 多分支交叉盲验隔离屏障、矩阵排序�
 
     // 黑板写入 verifier finding
     const bb = blackboard.read({ runId: run.runId, readerSessionId: 'lead-adj', kind: 'finding' })
-    assert.equal(bb.entries.some((e) => e.branchId === 'verifier' && e.content.includes('推荐=br-good')), true)
+    const verifierEntry = bb.entries.find((e) => e.branchId === 'verifier' && e.content.includes('推荐=br-good'))
+    assert.ok(verifierEntry, 'Clean-Room 结论必须写黑板')
+    assert.ok(verifierEntry.evidenceRefs.length > 0, 'Clean-Room 结论必须引用可复核产物')
+    assert.equal(verifierEntry.evidenceRefs.every((ref) => isAbsolute(ref)), true, `verifier evidenceRefs 必须沿用绝对路径: ${verifierEntry.evidenceRefs.join(', ')}`)
 
     // 全 FAIL 时不推选胜出分支
     const allFail = await adjudicateExplorationRun(

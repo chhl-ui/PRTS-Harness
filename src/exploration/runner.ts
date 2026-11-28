@@ -20,7 +20,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isWithin, realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../cli/chat.ts'
 import type { CostArbiter } from '../cost/index.ts'
-import type { Ledger, TaskId, TaskPhase } from '../ledger/index.ts'
+import type { Ledger, TaskId, TaskPhase, TaskSnapshot } from '../ledger/index.ts'
 import type { BackgroundActionCard, BackgroundUnauthorizedEvent } from '../runtime/background-actors.ts'
 import { acquireWorkerResources, type WorkerResourceLease } from '../runtime/execution/resource-broker.ts'
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
@@ -315,7 +315,32 @@ function sanitizeSubtaskKey(runId: string, branchId: string): string {
   return `exp-${combined.slice(0, 60)}`
 }
 
-function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, workspace: string, executionBudgetMs: number): string {
+const BRANCH_TASK_OBJECTIVE_MAX_CHARS = 2400
+
+function clipMiddlePreserveEnds(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const budget = Math.max(0, maxChars - 80)
+  const headChars = Math.ceil(budget * 0.6)
+  const tailChars = Math.floor(budget * 0.4)
+  const omitted = text.length - headChars - tailChars
+  return `${text.slice(0, headChars)}\n…[主任务目标中段截断 ${omitted} 字符，头尾保留]…\n${text.slice(text.length - tailChars)}`
+}
+
+function formatTaskAcceptance(acceptance: TaskSnapshot['acceptance']): string {
+  if (acceptance.kind === 'owner-confirm') return 'owner-confirm（最终由所有者确认）'
+  return `checks: ${acceptance.checks.map((check) => {
+    if (check.kind === 'file-exists') return `file-exists(${check.path})`
+    return `file-sha256(${check.path}, ${check.sha256})`
+  }).join('; ')}`
+}
+
+function buildBranchPrompt(
+  run: ExplorationRun,
+  branch: ExplorationBranch,
+  workspace: string,
+  executionBudgetMs: number,
+  task?: Pick<TaskSnapshot, 'objective' | 'acceptance'>,
+): string {
   const isScout = branch.role === 'scout'
   const roleDesc = isScout
     ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，严禁修改文件；读主工作区文件可直接用相对路径或主工作区绝对路径，并尽快向共享黑板写入 finding 或 dead_end。'
@@ -325,22 +350,34 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, works
     : `你的隔离可写目录(cwd): ${branch.workDir}`
   const lines = [
     '[探索分支上下文]',
-    `探索单: ${run.runId} | 分支: ${branch.branchId} | 角色: ${branch.role}`,
+    `探索单: ${run.runId}`,
+  ]
+  if (task !== undefined && task.objective.trim() !== '') {
+    lines.push(
+      `主任务目标(权威上下文): ${clipMiddlePreserveEnds(task.objective.trim(), BRANCH_TASK_OBJECTIVE_MAX_CHARS)}`,
+      `主任务验收: ${formatTaskAcceptance(task.acceptance)}`,
+    )
+  }
+  lines.push(
+    `探索目标(goal): ${clipMiddlePreserveEnds(run.goal.trim(), 1200)}`,
+    `主工作区(只读参考): ${workspace}`,
+    `执行预算: 本分支最多约 ${Math.max(1, Math.ceil(executionBudgetMs / 1000))} 秒。先收集最关键证据并尽早写黑板；最迟到预算 70% 时必须已写出一条 finding/dead_end/question_for_owner，若预算不足以完成也要说明阻塞，不要静默耗尽时间。`,
+    `回合预算: 最多 ${run.budget.maxRoundsPerBranch} 轮模型生成；最后一轮必须用于收敛并写黑板/总结，不得在最后一轮继续发起新侦察。`,
+    `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。finding 只是未验证分支主张；数值/计算类结论必须给出可复核 evidenceRefs（工作区内已存在文件的绝对路径），否则不得包装成 finding，应写 hypothesis/dead_end/question_for_owner。`,
+    '反轮询纪律: 不得反复读取尚不存在的产物或路径；一次不存在后必须改用 glob/working_directory 核实前提、调整策略或写 dead_end。只有你自己刚写入或命令明确产出后，才可复读验证。',
+    '',
+    '[分支分工]',
+    `分支: ${branch.branchId} | 角色: ${branch.role}`,
     `探索轴 (angle): ${branch.angle}`,
     `证伪条件 (falsificationCriterion): ${branch.falsificationCriterion}`,
-    `主工作区(只读参考): ${workspace}`,
     cwdLine,
     roleDesc,
-  ]
+  )
   if (branch.contextFiles !== undefined && branch.contextFiles.length > 0) {
     lines.push('参考文件(只读):')
     for (const f of branch.contextFiles) lines.push(`- ${f}`)
   }
   lines.push(
-    `执行预算: 本分支最多约 ${Math.max(1, Math.ceil(executionBudgetMs / 1000))} 秒。先收集最关键证据并尽早写黑板；最迟到预算 70% 时必须已写出一条 finding/dead_end/question_for_owner，若预算不足以完成也要说明阻塞，不要静默耗尽时间。`,
-    `回合预算: 最多 ${run.budget.maxRoundsPerBranch} 轮模型生成；最后一轮必须用于收敛并写黑板/总结，不得在最后一轮继续发起新侦察。`,
-    `黑板纪律: 关键结论、死胡同或候选产物路径请调用 prts_board_post（runId='${run.runId}'，单条 <= 500 字，长内容落你的工作目录并在 evidenceRefs 引用路径）。finding 只是未验证分支主张；数值/计算类结论必须给出可复核 evidenceRefs（工作区内已存在文件的绝对路径），否则不得包装成 finding，应写 hypothesis/dead_end/question_for_owner。`,
-    '反轮询纪律: 不得反复读取尚不存在的产物或路径；一次不存在后必须改用 glob/working_directory 核实前提、调整策略或写 dead_end。只有你自己刚写入或命令明确产出后，才可复读验证。',
     '',
     '[分支任务]',
     branch.prompt,
@@ -542,12 +579,13 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       registeredEvidenceCount,
       registeredEvidencePaths: evidencePaths,
       requiredOrder: [
-        '1. 将最终交付物写入主工作区；分支目录里的 evidenceRefs 只是候选证据，不等于最终交付',
-        '2. 用独立方法复核最终交付物（重新读取落盘文件、换脚本或换口径；内部自洽不算复核）',
-        '3. 调用 prts_task_add_evidence，artifactPath 指向主工作区最终交付物',
-        '4. addEvidence 成功后立即调用 prts_task_claim_done；不要先输出最终答复，不要继续重读分支源码',
+        '1. 先核对黑板与 artifactManifest；多候选冲突时优先用 prts_explore_adjudicate 做结构校验与同基准 Clean-Room 盲验，不要靠分支投票或印象取舍',
+        '2. 若胜出候选已经与主任务最终 schema 完全一致，调用 prts_explore_promote（runId/branchId/sourcePath/destRelPath）；Promotion Gate 会原子复制到主工作区并自动登记 K1 evidence，不要手工复制后重复登记',
+        '3. 若候选产物仍需转换/合并/修订，将最终交付物写入主工作区；分支目录里的 evidenceRefs 只是候选证据，不等于最终交付',
+        '4. 用独立方法复核最终交付物（重新读取落盘文件、换脚本或换口径；内部自洽不算复核）',
+        '5. 若未由 prts_explore_promote 自动登记，调用 prts_task_add_evidence，artifactPath 指向主工作区最终交付物；证据登记成功后立即调用 prts_task_claim_done，不要先输出最终答复，不要继续重读分支源码',
       ],
-      warning: '黑板 evidenceRefs 只证明文件存在且可复核，不证明数值正确，也不会自动登记为任务证据。',
+      warning: '黑板 evidenceRefs 只证明文件存在且可复核，不证明数值正确，也不会自动登记为任务证据；只有 prts_explore_promote 成功后才算已自动登记 evidence。',
     }
   }
 
@@ -590,7 +628,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     }
     if (artifactManifest.length > 0) {
       recommendedNextActions.push(
-        `artifactManifest 已列出 ${artifactManifest.length} 个当前存在的可复核文件；只打开决定结论所需的最小文件集，不要遍历重读全部分支源码；若其中已有足以回答主任务的最终结果，先把最佳结果写入主工作区 out/ 作为当前交付物，再用其他分支结论交叉复核或修订，不要空等全部后台分支结束。`,
+        `artifactManifest 已列出 ${artifactManifest.length} 个当前存在的可复核文件；只打开决定结论所需的最小文件集，不要遍历重读全部分支源码；若其中已有与主任务 schema 完全一致的最终结果，优先经 prts_explore_adjudicate/prts_explore_promote 走 Clean-Room 与 Promotion Gate；若仍需转换或合并，先把最佳结果写入主工作区 out/ 作为当前交付物，再用其他分支结论交叉复核或修订，不要空等全部后台分支结束。`,
       )
     } else {
       recommendedNextActions.push(
@@ -599,7 +637,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     }
     if (finishContract.registeredEvidenceCount === 0) {
       recommendedNextActions.push(
-        '收尾优先级：最终交付物写入主工作区并独立复核后，下一工具必须是 prts_task_add_evidence（artifactPath=最终交付物路径），成功后立即 prts_task_claim_done；不要先输出最终答复。',
+        '收尾优先级：若最终交付物可由分支候选直接晋升，下一工具优先是 prts_explore_promote（它会自动登记 evidence）；否则最终交付物写入主工作区并独立复核后，下一工具必须是 prts_task_add_evidence（artifactPath=最终交付物路径），成功后立即 prts_task_claim_done；不要先输出最终答复。',
       )
     } else {
       recommendedNextActions.push(
@@ -937,9 +975,17 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         return
       }
 
+      let branchTaskContext: Pick<TaskSnapshot, 'objective' | 'acceptance'> | undefined
+      try {
+        const task = deps.ledger.get(run.taskId)
+        branchTaskContext = { objective: task.objective, acceptance: task.acceptance }
+      } catch {
+        branchTaskContext = undefined
+      }
+
       const executionStartedAtMs = Date.now()
       await Promise.resolve(handle.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace, effectiveTimeoutMs) }],
+        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace, effectiveTimeoutMs, branchTaskContext) }],
         source: { kind: 'user' },
       })))
 
