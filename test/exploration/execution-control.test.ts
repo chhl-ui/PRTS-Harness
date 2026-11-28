@@ -3,7 +3,7 @@
  * - EC1: worker 资源租约先等 GPU、后占 CostArbiter；墙钟截止必须中断 GPU 排队；
  * - EC2: ExplorationRunner 等 GPU 时不得占 arbiter lease，且持久化 queue/resource/setup/execution 计时；
  * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列；
- * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线。
+ * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线；EC9: 最终回合确定性收敛 steer。
  */
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
@@ -687,6 +687,101 @@ test('EC8 assistant-stream start 接线：每轮模型生成开始即计入分�
     assert.equal(stored?.errorCode, 'branch-rounds-exceeded(2/1)')
   } finally {
     hooks.dispose()
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+
+test('EC9 最终回合确定性 steer：倒数第二轮排入黑板收尾指令，已有黑板产出则不重复加轮', async () => {
+  const t = makeTmp('prts-ec9-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const steeredBySession = new Map<string, string[]>()
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async (opts: { sessionId: string }) => {
+          const steered: string[] = []
+          steeredBySession.set(opts.sessionId, steered)
+          return {
+            agent: {
+              status: 'running',
+              followup: () => {},
+              steer: (m: unknown) => { steered.push(JSON.stringify(m)) },
+              cancel: () => {},
+            },
+            dispose: async () => {},
+          }
+        },
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '最终回合 steer', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec9',
+      goal: 'force final-round blackboard convergence',
+      branches: [
+        { branchId: 'b-needs-steer', role: 'scout', angle: 'steer-axis', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-has-board', role: 'scout', angle: 'board-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 2,
+        maxConcurrent: 2,
+        maxRoundsPerBranch: 3,
+        maxTotalCostUsd: 1,
+        maxWallMs: 60_000,
+        branchTimeoutMs: 30_000,
+      },
+    })
+    for (const branch of branches) {
+      for (let i = 0; i < 30; i += 1) {
+        if (store.getBranch(branch.branchId)?.status === 'running') break
+        await tick(5)
+      }
+      assert.equal(store.getBranch(branch.branchId)?.status, 'running')
+    }
+    const needsSteer = branches.find((b) => b.branchId === 'b-needs-steer')!
+    const hasBoard = branches.find((b) => b.branchId === 'b-has-board')!
+    blackboard.post({
+      runId: needsSteer.runId,
+      branchId: hasBoard.branchId,
+      sessionId: hasBoard.sessionId,
+      kind: 'finding',
+      title: '已有产出',
+      content: 'already wrote board',
+    })
+
+    runner.recordBranchRound(needsSteer.sessionId)
+    runner.recordBranchRound(hasBoard.sessionId)
+    assert.equal(steeredBySession.get(needsSteer.sessionId)?.length ?? 0, 0)
+
+    runner.recordBranchRound(needsSteer.sessionId)
+    runner.recordBranchRound(hasBoard.sessionId)
+    const steered = steeredBySession.get(needsSteer.sessionId) ?? []
+    assert.equal(steered.length, 1)
+    assert.match(steered[0]!, /最后一次模型生成/)
+    assert.match(steered[0]!, /prts_board_post/)
+    assert.match(steered[0]!, /300/)
+    assert.match(steered[0]!, /第一个动作必须且只能是/)
+    assert.equal(steeredBySession.get(hasBoard.sessionId)?.length ?? 0, 0)
+
+    runner.recordBranchRound(needsSteer.sessionId)
+    assert.equal(steeredBySession.get(needsSteer.sessionId)?.length, 1)
+  } finally {
     await runner.dispose()
     store.close()
     t.cleanup(ledger, authority)

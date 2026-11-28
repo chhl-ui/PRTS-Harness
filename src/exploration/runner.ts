@@ -1110,6 +1110,23 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       const maxRounds = run.budget.maxRoundsPerBranch
       if (nextRound > maxRounds) {
         this.pruneBranch(branch.runId, branch.branchId, `branch-rounds-exceeded(${nextRound}/${maxRounds})`)
+        return
+      }
+
+      if (nextRound === maxRounds - 1 && live?.handle?.agent.steer !== undefined) {
+        const hasBoardProgress = deps.store.listBoardEntries(run.runId, { limit: 200 })
+          .some((entry) => entry.branchId === branch.branchId)
+        if (!hasBoardProgress) {
+          try {
+            live.handle.agent.steer(createUserMessage({
+              content: [{
+                type: 'text',
+                text: '[系统回合预算] 这是最后一次模型生成。你的第一个动作必须且只能是调用 prts_board_post，模板：{"kind":"dead_end","title":"分支侦查截止","content":"已核实: ...；未能完成: ...；证据: ..."}。若有明确结论可把 kind 改为 finding；content 必须 <=300 字。调用成功后立刻结束，禁止再调用任何其他工具。',
+              }],
+              source: { kind: 'user' },
+            }))
+          } catch { /* 收敛 steer 失败不阻断回合预算执行 */ }
+        }
       }
     },
 
