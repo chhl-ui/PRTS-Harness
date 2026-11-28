@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { AuditLog } from '../../src/audit/index.ts'
 import { initCoreDb } from '../../src/core/init.ts'
 import { MetaAssetGraph, type ReplaySample } from '../../src/skills/index.ts'
-import { runRsiEvolutionCycle, sweepMetaAssetMetabolism } from '../../src/skills/rsi-runner.ts'
+import { runRsiEvolutionCycle, sweepMetaAssetMetabolism } from '../../src/evolve/rsi-cycle.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const OWNER = { kind: 'owner' } as const

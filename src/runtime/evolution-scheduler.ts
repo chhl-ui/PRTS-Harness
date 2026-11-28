@@ -19,7 +19,7 @@ import {
   sweepMetaAssetMetabolism,
   type DiagnosisReport,
   type SweepResult,
-} from '../skills/rsi-runner.ts'
+} from './rsi-diagnosis.ts'
 import type { EpisodeStore } from './episode-recorder.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
 import { startOfLocalMonth } from './hybrid-router.ts'

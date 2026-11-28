@@ -16,7 +16,7 @@ import {
 } from '../../src/bench/task-e2e-declarative-verifier.ts'
 import { Ledger } from '../../src/ledger/index.ts'
 import { EpisodeStore } from '../../src/runtime/episode-recorder.ts'
-import { diagnoseEpisodes, importBenchmarkReportAsEpisodes, isSealedPoolCRef } from '../../src/skills/rsi-runner.ts'
+import { diagnoseEpisodes, importBenchmarkReportAsEpisodes, isSealedPoolCRef } from '../../src/runtime/rsi-diagnosis.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 test('A01-1 四份冻结集 60 题（30R+30D）三池 20/20/20 完整性与 contentSha256 校验', () => {

@@ -40,7 +40,7 @@ import {
   loadBaselineFromReport,
   runDualPoolPolicyEvolutionCycle,
   sweepMetaAssetMetabolism,
-} from '../../src/skills/rsi-runner.ts'
+} from '../../src/evolve/rsi-cycle.ts'
 import { makeTmp } from '../support/tmp.ts'
 
 const OWNER = { kind: 'owner' } as const

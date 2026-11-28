@@ -77,3 +77,12 @@ test('AB3 所有生产 sqlite 库名都在 ALL_BACKUP_DBS 中', () => {
   const missing = [...found].filter(([name]) => !ALL_BACKUP_DBS.includes(name))
   assert.deepEqual(missing.map(([n, f]) => `${n}（${f}）`), [], '存在未纳入备份清单的 sqlite 库')
 })
+
+test('AB4 skills/ 纯净机制层不依赖上层编排，cli/ 不反向依赖 bench/', () => {
+  const upperForSkills = new Set(['runtime', 'exploration', 'bench', 'cli', 'evolve'])
+  const badSkills = edges.filter((e) => e.from === 'skills' && upperForSkills.has(e.to))
+  assert.deepEqual(badSkills.map((e) => `${e.file} -> ${e.to}`), [])
+
+  const badCliBench = edges.filter((e) => e.from === 'cli' && e.to === 'bench')
+  assert.deepEqual(badCliBench.map((e) => `${e.file} -> bench`), [])
+})

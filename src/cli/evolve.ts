@@ -39,7 +39,6 @@ import { ExplorationStore } from '../exploration/index.ts'
 import { MemoryStore } from '../memory/index.ts'
 import { EpisodeStore } from '../runtime/episode-recorder.ts'
 import { createLocalGpuMutex, resolveLocalGpuBackgroundSlots } from '../runtime/gpu-mutex.ts'
-import { assertNotProtectedPath, loadFrozenDataset } from '../bench/task-e2e-runner.ts'
 import {
   MetaAssetGraph,
   type AssetKind,
@@ -51,19 +50,21 @@ import {
 import { buildPolicyBundleProposal } from '../skills/policy-bundle.ts'
 import type { ReplaySample } from '../skills/evolution-gate.ts'
 import {
+  assertNotProtectedPath,
   createE2ESampleEvaluator,
   diagnoseEpisodes,
   diagnoseExplorationDeep,
   EvalPausedError,
   importBenchmarkReportAsEpisodes,
   isSealedPoolCRef,
+  loadFrozenDataset,
   loadBaselineFromReport,
   proposeDiagnosisAssets,
   runDualPoolPolicyEvolutionCycle,
   runRsiEvolutionCycle,
   sweepMetaAssetMetabolism,
   type DeepDiagnosisReport,
-} from '../skills/rsi-runner.ts'
+} from '../evolve/rsi-cycle.ts'
 
 function opt(args: string[], name: string): string | undefined {
   const i = args.indexOf(name)

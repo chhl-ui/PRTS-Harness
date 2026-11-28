@@ -16,7 +16,7 @@ import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
 import type { MetaAssetGraph, SkillId, SkillSnapshot, SkillStore } from '../skills/index.ts'
-import { sweepMetaAssetMetabolism } from '../skills/rsi-runner.ts'
+import { sweepMetaAssetMetabolism } from './rsi-diagnosis.ts'
 import {
   promoteBranchArtifact,
   type ExplorationRunner,
