@@ -333,7 +333,7 @@ export function createExplorationTools(
 
   reg({
     name: 'prts_explore_promote',
-    description: '经 Promotion Gate 对胜出分支产物执行边界校验与结构核验后原子晋升至主工作区并登记 K1 证据。',
+    description: '经 Promotion Gate 对 adjudicate 胜出（或已轻量核对通过）且与最终 schema 一致的分支产物执行边界校验与结构核验后，原子晋升至主工作区并自动登记 K1 证据（登记后不要重复调 prts_task_add_evidence）；产物仍需转换/合并时不要用它，改写主工作区交付物后走 prts_task_add_evidence。',
     parameters: {
       type: 'object',
       properties: {
@@ -390,7 +390,7 @@ export function createExplorationTools(
   reg({
     name: 'prts_explore_adjudicate',
     description:
-      '在收敛阶段对多个探索分支的候选产物执行结构校验与同基准 Clean-Room 盲验（源码读隔离），生成对比矩阵并给出推荐分支（或全部拒批）。',
+      '独立复核的指定路径：对探索分支候选产物执行结构校验与同基准 Clean-Room 盲验（验证者读不到分支求解源码，复核结论与你不同源，满足任务的独立复核要求），生成对比矩阵并给出推荐分支（或全部拒批）。多候选并行验证、单候选成本有界（超时降级 inconclusive 不毁矩阵）；采信任一分支产物（含单一候选）前优先走此路径，严禁在整合阶段亲自全量重算重数值工作——自我重算既非同源独立、成本又无界。',
     parameters: {
       type: 'object',
       properties: {

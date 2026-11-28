@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Authority, realpathBestEffort } from '../../src/authority/index.ts'
 import { createCostArbiter, type CostArbiter } from '../../src/cost/index.ts'
 import {
+  adjudicateExplorationRun,
   createExplorationBlackboard,
   createExplorationRunner,
   createExplorationTools,
@@ -1340,3 +1341,229 @@ test('EC13 wait 快照提供整合清单：产物 manifest、终态禁 prune 与
     t.cleanup(ledger, authority)
   }
 })
+
+test('EC16 整合快照预算感知：budgetOutlook 实测成本证据 + 收尾契约定 adjudicate 为独立复核指定路径并禁止整合期重算', async () => {
+  const t = makeTmp('prts-ec16-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async (o: unknown) => {
+          const sessionId = String((o as { sessionId?: unknown })?.sessionId ?? '')
+          const agent = {
+            status: 'running',
+            followup: () => {
+              if (sessionId.includes('b-done')) {
+                setTimeout(() => { agent.status = 'idle' }, 5)
+              }
+            },
+            cancel: () => { agent.status = 'idle' },
+          }
+          return { agent, dispose: async () => {} }
+        },
+      },
+    },
+    store, blackboard, authority, ledger, workspace, dataRoot,
+    provider: 'deepseek-official', model: 'deepseek-chat', summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: 'budget outlook', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id, parentSessionId: 'lead-ec16', goal: 'budget aware integration',
+      branches: [
+        { branchId: 'b-done', role: 'deep', angle: 'done-axis', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-active', role: 'deep', angle: 'active-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: { maxBranches: 2, maxConcurrent: 2, maxRoundsPerBranch: 3, maxTotalCostUsd: 1, maxWallMs: 180_000, branchTimeoutMs: 30_000 },
+    })
+    const done = branches.find((b) => b.branchId === 'b-done')!
+    mkdirSync(done.workDir, { recursive: true })
+    const artifact = join(done.workDir, 'result.json')
+    writeFileSync(artifact, '{"winner":"M3"}\n', 'utf8')
+    blackboard.post({
+      runId: run.runId, branchId: done.branchId, sessionId: done.sessionId,
+      kind: 'finding', title: 'decisive numeric result', content: 'M3 passes', evidenceRefs: [artifact],
+    })
+    for (let i = 0; i < 100; i += 1) {
+      const st = store.getBranch(done.branchId)?.status
+      if (st === 'completed' || st === 'failed' || st === 'pruned') break
+      await tick(5)
+    }
+    assert.equal(store.getBranch(done.branchId)?.status, 'completed')
+    // 注入实测执行成本（模拟真实分支 38–51s 量级的重数值执行）。
+    const cur = store.getBranch(done.branchId)!
+    store.upsertBranch({ ...cur, executionMs: 47_000 })
+
+    const snap = await runner.waitForRun(run.runId, { timeoutMs: 30 })
+    const integration = (snap as unknown as { integration?: any }).integration
+    const outlook = integration.budgetOutlook
+    assert.ok(outlook, 'integration 必须携带 budgetOutlook 预算感知性决策输入')
+    assert.equal(typeof outlook.runElapsedMs, 'number')
+    assert.ok(outlook.runElapsedMs >= 0, `runElapsedMs 必须非负，实际 ${outlook.runElapsedMs}`)
+    assert.equal(typeof outlook.runRemainingWallMs, 'number')
+    assert.ok(outlook.runRemainingWallMs <= 180_000, `runRemainingWallMs 不得超 maxWallMs，实际 ${outlook.runRemainingWallMs}`)
+    assert.ok(
+      Math.abs((outlook.runElapsedMs + outlook.runRemainingWallMs) - 180_000) < 5_000,
+      `elapsed+remaining 应与 maxWallMs 一致，实际 ${outlook.runElapsedMs}+${outlook.runRemainingWallMs}`,
+    )
+    assert.equal(
+      outlook.recomputeCostFloorMs,
+      47_000,
+      `recomputeCostFloorMs 必须取终态分支实测 executionMs 最大值作为全量重算成本下限证据，实际 ${outlook.recomputeCostFloorMs}`,
+    )
+    assert.ok(
+      Array.isArray(outlook.branchExecutionEvidence)
+        && outlook.branchExecutionEvidence.some((x: any) => x.branchId === done.branchId && x.executionMs === 47_000),
+      'branchExecutionEvidence 必须逐分支列出实测执行成本',
+    )
+    assert.match(String(outlook.decisionLine ?? ''), /重算|adjudicate/i, 'decisionLine 必须给出重算 vs adjudicate 的决策表述')
+
+    const order = integration.finishContract.requiredOrder.join('\n')
+    assert.match(order, /prts_explore_adjudicate/, '收尾契约必须包含 adjudicate')
+    assert.match(order, /独立复核/, '收尾契约必须把 adjudicate 表述为独立复核路径')
+    assert.match(order, /单一候选|单候选|多候选冲突.*不|不只/, '契约必须明确 adjudicate 不只用于多候选冲突，单一候选依赖同样适用')
+    assert.match(order, /禁止|严禁/, '契约必须含禁止性条款')
+    assert.match(order, /重算/, '禁止性条款必须针对整合期全量重算')
+    assert.match(order, /schema|量级|不变量/, '契约必须枚举轻量核对项（schema/量级/不变量抽查）')
+    assert.match(order, /inconclusive/i, '契约必须覆盖 adjudicate inconclusive 的降级路径')
+    const warningText = `${integration.finishContract.warning}\n${order}`
+    assert.match(warningText, /不是重算许可|不得转为重算|降级/, 'inconclusive 必须明确不等于重算许可证')
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+test('EC17 adjudicate 并行盲验与降级：候选并发执行、verifier 异常降级 inconclusive 不毁矩阵、超时有界', async () => {
+  const t = makeTmp('prts-ec17-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store, blackboard, authority, ledger, workspace, dataRoot,
+    provider: 'deepseek-official', model: 'deepseek-chat', summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: 'parallel adjudicate', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id, parentSessionId: 'lead-ec17', goal: 'parallel verification',
+      branches: [
+        { branchId: 'br-a', role: 'deep', angle: 'axis-a', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'br-b', role: 'deep', angle: 'axis-b', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: { maxBranches: 2, maxConcurrent: 2, maxRoundsPerBranch: 3, maxTotalCostUsd: 1, maxWallMs: 60_000, branchTimeoutMs: 30_000 },
+    })
+    const brA = branches[0]!
+    const brB = branches[1]!
+    mkdirSync(brA.workDir, { recursive: true })
+    mkdirSync(brB.workDir, { recursive: true })
+    const artA = join(brA.workDir, 'result.txt')
+    const artB = join(brB.workDir, 'result.txt')
+    writeFileSync(artA, 'winner=A\n', 'utf8')
+    writeFileSync(artB, 'winner=B\n', 'utf8')
+    blackboard.post({
+      runId: run.runId, branchId: brA.branchId, sessionId: brA.sessionId,
+      kind: 'artifact_candidate', title: 'a result', content: 'ready', evidenceRefs: [artA],
+    })
+    blackboard.post({
+      runId: run.runId, branchId: brB.branchId, sessionId: brB.sessionId,
+      kind: 'artifact_candidate', title: 'b result', content: 'ready', evidenceRefs: [artB],
+    })
+
+    // 1) 并行：两候选各阻塞 120ms，区间必须重叠；同时记录 verifyFn 收到的 timeoutMs。
+    const spans: Array<{ key: string; start: number; end: number }> = []
+    const seenTimeoutMs: number[] = []
+    const slowVerify = async (d: any, spec: any) => {
+      if (typeof d?.timeoutMs === 'number') seenTimeoutMs.push(d.timeoutMs)
+      const key = String(spec.artifactPaths[0]).includes('br-a') ? 'br-a' : 'br-b'
+      const start = Date.now()
+      await new Promise((r) => setTimeout(r, 120))
+      const end = Date.now()
+      spans.push({ key, start, end })
+      return {
+        sessionId: spec.verifierJobId, workDir: workspace, verdict: 'pass' as const,
+        summary: 'VERDICT: PASS', brief: '', evidenceCount: 0, reproVerified: false,
+      }
+    }
+    await adjudicateExplorationRun(
+      {
+        ctx: { get: () => undefined }, store, blackboard, authority, ledger, workspace, dataRoot,
+        provider: 'deepseek-official', model: 'deepseek-chat',
+        verifyFn: slowVerify as any,
+      },
+      { runId: run.runId, problemSpec: 'check both candidates', postToBoard: false },
+    )
+    const spanA = spans.find((s) => s.key === 'br-a')!
+    const spanB = spans.find((s) => s.key === 'br-b')!
+    assert.ok(spanA && spanB, '两个候选都必须被盲验')
+    assert.ok(
+      spanA.start < spanB.end && spanB.start < spanA.end,
+      '两候选盲验必须并行重叠执行（A ' + spanA.start + '-' + spanA.end + ', B ' + spanB.start + '-' + spanB.end + '）',
+    )
+    assert.equal(seenTimeoutMs.length, 2, 'verifyFn 必须收到显式 timeoutMs')
+    for (const ms of seenTimeoutMs) {
+      assert.ok(ms <= 90_000, 'verifier 超时必须有界（<=90s）而非继承整回合超时，实际 ' + ms)
+    }
+
+    // 2) 超时覆盖：显式 verifierTimeoutMs 必须透传。
+    const overrideSeen: number[] = []
+    await adjudicateExplorationRun(
+      {
+        ctx: { get: () => undefined }, store, blackboard, authority, ledger, workspace, dataRoot,
+        provider: 'deepseek-official', model: 'deepseek-chat',
+        verifierTimeoutMs: 33_000,
+        verifyFn: (async (d: any, spec: any) => {
+          if (typeof d?.timeoutMs === 'number') overrideSeen.push(d.timeoutMs)
+          return {
+            sessionId: spec.verifierJobId, workDir: workspace, verdict: 'pass' as const,
+            summary: 'VERDICT: PASS', brief: '', evidenceCount: 0, reproVerified: false,
+          }
+        }) as any,
+      },
+      { runId: run.runId, problemSpec: 'check timeout override', postToBoard: false },
+    )
+    assert.ok(overrideSeen.length > 0 && overrideSeen.every((ms) => ms === 33_000), '显式 verifierTimeoutMs 必须透传，实际 ' + overrideSeen.join(','))
+
+    // 3) 降级：br-b verifier 抛错（如超时未收敛）不得毁矩阵，该行降级 inconclusive，br-a 仍正常推荐。
+    const mixedVerify = async (_d: any, spec: any) => {
+      if (String(spec.artifactPaths[0]).includes('br-b')) {
+        throw new Error('clean-room verifier: 子会话未在时限内收敛')
+      }
+      return {
+        sessionId: spec.verifierJobId, workDir: workspace, verdict: 'pass' as const,
+        summary: 'VERDICT: PASS', brief: '', evidenceCount: 0, reproVerified: false,
+      }
+    }
+    const matrix = await adjudicateExplorationRun(
+      {
+        ctx: { get: () => undefined }, store, blackboard, authority, ledger, workspace, dataRoot,
+        provider: 'deepseek-official', model: 'deepseek-chat',
+        verifyFn: mixedVerify as any,
+      },
+      { runId: run.runId, problemSpec: 'degradation check', postToBoard: false },
+    )
+    assert.equal(matrix.rows.length, 2, '单候选 verifier 异常不得丢弃整行')
+    const rowB = matrix.rows.find((r) => r.branchId === 'br-b')!
+    assert.equal(rowB.cleanRoomVerdict, 'inconclusive', 'verifier 异常必须降级为 inconclusive 而非 throw 毁矩阵')
+    assert.match(rowB.cleanRoomSummary, /未在时限内收敛|verifier|错误|异常/i, '降级行摘要必须保留 verifier 失败原因供归因')
+    const rowA = matrix.rows.find((r) => r.branchId === 'br-a')!
+    assert.equal(rowA.cleanRoomVerdict, 'pass')
+    assert.equal(matrix.recommendedBranchId, 'br-a', '健康候选的推荐不得被异常候选连坐')
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+   

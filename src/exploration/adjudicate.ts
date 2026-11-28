@@ -93,13 +93,25 @@ export interface AdjudicateRunDeps {
   provider: string
   model: string
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
+  /**
+   * 单候选 Clean-Room verifier 超时上限（ms）。整合阶段父会话阻塞在本调用内，
+   * verifier 继承整回合超时（可达 240s+）会让收尾预算结构性破产；
+   * 缺省 90s，显式配置优先于 `timeoutMs`。
+   */
+  verifierTimeoutMs?: number
   timeoutMs?: number
+  /** 候选并行盲验并发上限，默认 2（本地单卡显存已实测三路重叠无 OOM）。 */
+  verifyConcurrency?: number
   summaryWaitMs?: number
   verifyFn?: typeof runCleanRoomVerification
 }
 
 const VERIFIABLE_EXTS = new Set(['.xlsx', '.docx', '.md', '.markdown', '.json', '.csv', '.png', '.pdf'])
 const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', '.prts-cache'])
+/** 单候选盲验缺省超时：整合阶段父会话阻塞在 adjudicate 内，必须远离整回合超时的量级。 */
+export const DEFAULT_VERIFIER_TIMEOUT_MS = 90_000
+/** 候选并行盲验缺省并发上限（本地单卡已实测三路会话重叠无 OOM）。 */
+export const DEFAULT_VERIFY_CONCURRENCY = 2
 
 function pathKey(p: string): string {
   const real = realpathBestEffort(p)
@@ -258,8 +270,23 @@ export async function adjudicateExplorationRun(
   const verify = deps.verifyFn ?? runCleanRoomVerification
   const parentSessionId = input.parentSessionId ?? run.parentSessionId
   const evaluatedAtMs = Date.now()
-  const rows: AdjudicationRow[] = []
+  const verifierTimeoutMs = Math.max(
+    5_000,
+    Math.floor(deps.verifierTimeoutMs ?? deps.timeoutMs ?? DEFAULT_VERIFIER_TIMEOUT_MS),
+  )
+  const verifyConcurrency = Math.max(1, Math.floor(deps.verifyConcurrency ?? DEFAULT_VERIFY_CONCURRENCY))
 
+  // Phase 1：逐候选做输入校验与结构自检（输入错误仍然 throw，不进入盲验阶段）。
+  interface PreparedCandidate {
+    cand: BranchCandidateInput
+    branch: ExplorationBranch
+    artifactAbs: string[]
+    artifactChecks: AdjudicationArtifactCheck[]
+    allArtifactsOk: boolean
+    workerSourcePaths: string[]
+    wallMs: number
+  }
+  const prepared: PreparedCandidate[] = []
   for (const cand of rawCandidates) {
     const branch = branchMap.get(cand.branchId)
     if (branch === undefined || branch.runId !== run.runId) {
@@ -300,74 +327,108 @@ export async function adjudicateExplorationRun(
     }
     const allArtifactsOk = artifactAbs.length > 0 && artifactChecks.every((c) => c.ok)
 
-    let cleanRoomVerdict: CleanRoomVerdict | 'skipped' = 'skipped'
-    let cleanRoomSummary = ''
-    let verifierSessionId: string | undefined
-
-    if (artifactAbs.length > 0) {
-      const workerSourcePaths = collectIsolatedWorkerSourcePaths(
-        branch,
-        allBranches,
-        artifactReal,
-        cand.workerSourcePaths ?? [],
-      )
-      const verifyRes: CleanRoomVerifyResult = await verify(
-        {
-          ctx: deps.ctx,
-          authority: deps.authority,
-          ledger: deps.ledger,
-          workspace: deps.workspace,
-          dataRoot: deps.dataRoot,
-          parentSessionId,
-          provider: deps.provider,
-          model: deps.model,
-          ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-          ...(deps.summaryWaitMs === undefined ? {} : { summaryWaitMs: deps.summaryWaitMs }),
-        },
-        {
-          taskId: run.taskId,
-          problemSpec: input.problemSpec,
-          artifactPaths: artifactAbs,
-          ...(input.benchmarkPaths === undefined ? {} : { benchmarkPaths: input.benchmarkPaths }),
-          workerSourcePaths,
-          ...(input.tolerance === undefined ? {} : { tolerance: input.tolerance }),
-          requireReproCapsule: input.requireReproCapsule === true,
-          verifierJobId: `verify-${run.runId}-${branch.branchId}`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64),
-        },
-      )
-      cleanRoomVerdict = verifyRes.verdict
-      cleanRoomSummary = verifyRes.summary
-      verifierSessionId = verifyRes.sessionId
-
-      if (cleanRoomVerdict === 'fail' && deps.metaAssetInjection?.recordBranchOutcome !== undefined) {
-        deps.metaAssetInjection.recordBranchOutcome(run.taskId, branch.branchId, false, parentSessionId)
-      }
-    } else {
-      cleanRoomSummary = 'no candidate artifacts supplied for clean-room verification'
-    }
-
     const wallMs = branch.startedAtMs !== undefined && branch.finishedAtMs !== undefined
       ? Math.max(0, branch.finishedAtMs - branch.startedAtMs)
       : 0
 
-    rows.push({
-      branchId: branch.branchId,
-      role: branch.role,
-      angle: branch.angle,
-      status: branch.status,
-      workDir: branch.workDir,
-      ...(branch.worktreePath === undefined ? {} : { worktreePath: branch.worktreePath }),
-      wallMs,
-      artifactPaths: artifactAbs,
+    prepared.push({
+      cand,
+      branch,
+      artifactAbs,
       artifactChecks,
       allArtifactsOk,
-      cleanRoomVerdict,
-      cleanRoomSummary,
-      ...(verifierSessionId === undefined ? {} : { verifierSessionId }),
-      ...(cand.metricValue === undefined ? {} : { metricValue: cand.metricValue }),
-      rank: 0,
+      workerSourcePaths: artifactAbs.length > 0
+        ? collectIsolatedWorkerSourcePaths(branch, allBranches, artifactReal, cand.workerSourcePaths ?? [])
+        : [],
+      wallMs,
     })
   }
+
+  // Phase 2：候选并行盲验（有界并发）。verifier 自身异常（如超时未收敛）降级为该候选
+  // inconclusive，绝不连坐整份对比矩阵——父会话在整合阶段阻塞于本调用，毁矩阵等于
+  // 把全部候选的已付成本与收尾预算一起丢弃。
+  interface VerifyOutcome {
+    verdict: CleanRoomVerdict | 'skipped'
+    summary: string
+    verifierSessionId?: string
+  }
+  const outcomes: VerifyOutcome[] = new Array(prepared.length) as VerifyOutcome[]
+  let cursor = 0
+  const verifyWorker = async (): Promise<void> => {
+    while (cursor < prepared.length) {
+      const idx = cursor
+      cursor += 1
+      const p = prepared[idx]!
+      if (p.artifactAbs.length === 0) {
+        outcomes[idx] = { verdict: 'skipped', summary: 'no candidate artifacts supplied for clean-room verification' }
+        continue
+      }
+      try {
+        const verifyRes: CleanRoomVerifyResult = await verify(
+          {
+            ctx: deps.ctx,
+            authority: deps.authority,
+            ledger: deps.ledger,
+            workspace: deps.workspace,
+            dataRoot: deps.dataRoot,
+            parentSessionId,
+            provider: deps.provider,
+            model: deps.model,
+            timeoutMs: verifierTimeoutMs,
+            ...(deps.summaryWaitMs === undefined ? {} : { summaryWaitMs: deps.summaryWaitMs }),
+          },
+          {
+            taskId: run.taskId,
+            problemSpec: input.problemSpec,
+            artifactPaths: p.artifactAbs,
+            ...(input.benchmarkPaths === undefined ? {} : { benchmarkPaths: input.benchmarkPaths }),
+            workerSourcePaths: p.workerSourcePaths,
+            ...(input.tolerance === undefined ? {} : { tolerance: input.tolerance }),
+            requireReproCapsule: input.requireReproCapsule === true,
+            verifierJobId: `verify-${run.runId}-${p.branch.branchId}`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64),
+          },
+        )
+        outcomes[idx] = {
+          verdict: verifyRes.verdict,
+          summary: verifyRes.summary,
+          verifierSessionId: verifyRes.sessionId,
+        }
+        if (verifyRes.verdict === 'fail' && deps.metaAssetInjection?.recordBranchOutcome !== undefined) {
+          deps.metaAssetInjection.recordBranchOutcome(run.taskId, p.branch.branchId, false, parentSessionId)
+        }
+      } catch (error) {
+        outcomes[idx] = {
+          verdict: 'inconclusive',
+          summary: `verifier 异常降级 inconclusive：${error instanceof Error ? error.message : String(error)}`.slice(0, 400),
+        }
+      }
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(verifyConcurrency, prepared.length) }, () => verifyWorker()),
+  )
+
+  // Phase 3：汇总行、排序与推荐。
+  const rows: AdjudicationRow[] = prepared.map((p, idx) => {
+    const outcome = outcomes[idx] ?? { verdict: 'inconclusive' as const, summary: 'verifier outcome missing' }
+    return {
+      branchId: p.branch.branchId,
+      role: p.branch.role,
+      angle: p.branch.angle,
+      status: p.branch.status,
+      workDir: p.branch.workDir,
+      ...(p.branch.worktreePath === undefined ? {} : { worktreePath: p.branch.worktreePath }),
+      wallMs: p.wallMs,
+      artifactPaths: p.artifactAbs,
+      artifactChecks: p.artifactChecks,
+      allArtifactsOk: p.allArtifactsOk,
+      cleanRoomVerdict: outcome.verdict,
+      cleanRoomSummary: outcome.summary,
+      ...(outcome.verifierSessionId === undefined ? {} : { verifierSessionId: outcome.verifierSessionId }),
+      ...(p.cand.metricValue === undefined ? {} : { metricValue: p.cand.metricValue }),
+      rank: 0,
+    }
+  })
 
   const lowerIsBetter = input.lowerIsBetter !== false
   rows.sort((a, b) => compareRows(a, b, lowerIsBetter))

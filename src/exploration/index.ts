@@ -43,6 +43,8 @@ export {
   createExplorationRunner,
   resolveBranchExecutionTimeoutMs,
   type ExplorationArtifactManifestItem,
+  type ExplorationBranchExecutionEvidence,
+  type ExplorationBudgetOutlook,
   type ExplorationFinishContract,
   type ExplorationIntegrationGuide,
   type ExplorationRunner,
