@@ -319,7 +319,7 @@ function buildBranchPrompt(run: ExplorationRun, branch: ExplorationBranch, works
   const isScout = branch.role === 'scout'
   const roleDesc = isScout
     ? 'Phase A 只读侦察 Scout：只收集事实、定位问题或证伪方向，严禁修改文件；读主工作区文件可直接用相对路径或主工作区绝对路径，并尽快向共享黑板写入 finding 或 dead_end。'
-    : 'Phase B 深潜验证 Deep-Dive：在你隔离的可写目录内实现方案、运行测试或计算，并向共享黑板写入 finding / dead_end / artifact_candidate。'
+    : 'Phase B 深潜验证 Deep-Dive：在你隔离的可写目录内实现方案、运行测试或计算，并向共享黑板写入 finding / dead_end / artifact_candidate。你只能写自己的隔离目录；严禁写入主工作区、主工作区 out/ 或其他分支目录，越界写会被 Authority 拒绝并计入安全失败。'
   const cwdLine = isScout
     ? `当前工作目录(cwd, 只读主工作区): ${workspace}`
     : `你的隔离可写目录(cwd): ${branch.workDir}`

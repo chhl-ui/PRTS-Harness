@@ -433,7 +433,7 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
       wait: true,
       waitTimeoutMs: 50,
       branches: [
-        { branchId: 'b-wait', role: 'scout', angle: 'wait-axis', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-wait', role: 'deep', angle: 'wait-axis', falsificationCriterion: 'f', prompt: 'p' },
       ],
       budget: {
         maxBranches: 1,
@@ -461,6 +461,8 @@ test('EC5 wait=true 有界等待：超时返回部分快照，不取消分支；
     assert.match(prompts[0]!, /evidenceRefs/)
     assert.match(prompts[0]!, /不得包装成 finding/)
     assert.match(prompts[0]!, /不得反复读取尚不存在的产物/)
+    assert.match(prompts[0]!, /严禁写入主工作区/)
+    assert.match(prompts[0]!, /主工作区 out\//)
   } finally {
     tools.dispose()
     await runner.dispose()
