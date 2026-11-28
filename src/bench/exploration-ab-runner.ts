@@ -64,6 +64,7 @@ export interface ArmRunTelemetrySummary {
   sharedStateConflicts: number
   explorationUsed: boolean
   failedCheckIds: string[]
+  failedCheckDetails?: Array<{ id: string; detail: string }>
   errorByTool?: Record<string, number>
   errorSamples?: ArmRunErrorSample[]
   explorationBranches?: ExplorationBranchTimingTelemetry[]
@@ -145,9 +146,13 @@ function median(values: readonly number[]): number {
 export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
   const t = evalResult.telemetry ?? {}
   const calls = Array.isArray(t.toolCalls) ? (t.toolCalls as any[]) : []
-  const failedCheckIds = Array.isArray(evalResult.failedChecks)
-    ? (evalResult.failedChecks as any[]).map((c) => String(c.id ?? ''))
+  const failedCheckDetails = Array.isArray(evalResult.failedChecks)
+    ? (evalResult.failedChecks as any[]).map((c) => ({
+      id: String(c.id ?? ''),
+      detail: String(c.detail ?? ''),
+    }))
     : []
+  const failedCheckIds = failedCheckDetails.map((c) => c.id)
 
   const fsStaleVersionErrors = calls.filter(
     (c) => c?.isError === true && String(c?.errorSnippet ?? '').includes('FS_STALE_VERSION'),
@@ -187,6 +192,7 @@ export function summarizeArmOutcome(evalResult: any): ArmRunTelemetrySummary {
     sharedStateConflicts,
     explorationUsed,
     failedCheckIds,
+    ...(failedCheckDetails.length > 0 ? { failedCheckDetails } : {}),
     ...(errorCalls.length > 0 ? { errorByTool, errorSamples } : {}),
     ...(explorationBranches === undefined || explorationBranches.length === 0 ? {} : { explorationBranches }),
     ...(typeof t.gpuMutexEnabled === 'boolean' ? { gpuMutexEnabled: t.gpuMutexEnabled } : {}),

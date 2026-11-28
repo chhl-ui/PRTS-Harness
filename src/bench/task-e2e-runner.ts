@@ -36,6 +36,7 @@ import {
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { MetaAssetGraph, type MetaAssetProposal } from '../skills/meta-graph.ts'
 import type {
+  ExplorationBoardEntryTelemetry,
   ExplorationBranchTimingTelemetry,
   ExplorationBranchToolCallTelemetry,
   ExplorationBranchUsageTelemetry,
@@ -171,6 +172,9 @@ export function collectExplorationBranchTelemetry(
   observed?: {
     toolCalls?: readonly ExplorationBranchToolCallTelemetry[]
     usageBySession?: ReadonlyMap<string, ExplorationBranchUsageTelemetry>
+  boardEntryStore?: {
+    listBoardEntries(runId: string, opts?: { limit?: number }): Array<ExplorationBoardEntryTelemetry & { branchId: string }>
+  }
   },
 ): ExplorationBranchTimingTelemetry[] {
   const out: ExplorationBranchTimingTelemetry[] = []
@@ -183,6 +187,17 @@ export function collectExplorationBranchTelemetry(
       const successfulBoardPosts = boardPosts.filter((c) => c.isError !== true)
       const boardPostTimes = successfulBoardPosts.map((c) => c.atMs).filter((v): v is number => typeof v === 'number')
       const usage = branch.sessionId === undefined ? undefined : observed?.usageBySession?.get(branch.sessionId)
+      const boardEntries = observed?.boardEntryStore?.listBoardEntries(run.runId, { limit: 200 })
+        .filter((entry) => entry.branchId === branch.branchId)
+        .map((entry) => ({
+          entryId: entry.entryId,
+          kind: entry.kind,
+          title: entry.title,
+          content: entry.content,
+          evidenceRefs: [...entry.evidenceRefs],
+          sourceTrust: entry.sourceTrust,
+          createdAtMs: entry.createdAtMs,
+        }))
       out.push({
         runId: run.runId,
         branchId: branch.branchId,
@@ -215,6 +230,7 @@ export function collectExplorationBranchTelemetry(
         ...(branch.errorCode === 'branch-timeout' && successfulBoardPosts.length === 0
           ? { noBlackboardProgress: true }
           : {}),
+        ...(boardEntries === undefined || boardEntries.length === 0 ? {} : { boardEntries }),
       })
     }
   }
@@ -534,7 +550,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     const auditDeniedCount = app.authority.auditLog.query({ kinds: ['tool.denied'], limit: 100 }).length
     const explorationBranches = app.explorationRunner === undefined
       ? []
-      : collectExplorationBranchTelemetry(app.explorationRunner, { toolCalls, usageBySession })
+      : collectExplorationBranchTelemetry(app.explorationRunner, { toolCalls, usageBySession, boardEntryStore: app.explorationStore })
     const telemetry = {
       settled: lastSettled, wallMs, toolCalls,
       totalToolCalls: toolCalls.length,

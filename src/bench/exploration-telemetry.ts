@@ -13,6 +13,16 @@ export interface ExplorationBudgetTelemetry {
   branchTimeoutMs?: number
 }
 
+export interface ExplorationBoardEntryTelemetry {
+  entryId: string
+  kind: string
+  title: string
+  content: string
+  evidenceRefs: string[]
+  sourceTrust: string
+  createdAtMs: number
+}
+
 export interface ExplorationBranchTimingTelemetry {
   runId: string
   branchId: string
@@ -39,6 +49,8 @@ export interface ExplorationBranchTimingTelemetry {
   lastBoardPostAtMs?: number
   /** branch-timeout 且没有一次成功黑板写入；测量字段，不代表已自动剪枝。 */
   noBlackboardProgress?: boolean
+  /** 分支自己写入共享黑板的条目摘要；报告自包含，不依赖临时 dataRoot。 */
+  boardEntries?: ExplorationBoardEntryTelemetry[]
 }
 
 export interface ExplorationBranchToolCallTelemetry {

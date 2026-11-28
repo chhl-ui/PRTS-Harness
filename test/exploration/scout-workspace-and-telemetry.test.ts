@@ -333,7 +333,7 @@ test('T4: summarizeArmOutcome 保留探索分支生效预算、时间戳与 queu
   assert.deepEqual(summary.explorationBranches, explorationBranches)
 })
 
-test('T5: summarizeArmOutcome 保留 GPU 互斥启用状态与后台槽位，支撑 Pool E 报告自包含复盘', () => {
+test('T5: summarizeArmOutcome 保留 GPU 互斥启用状态与后台槽位；T6/T7: 保留失败 detail 与黑板摘要', () => {
   const summary = summarizeArmOutcome({
     passed: true,
     failedChecks: [],
@@ -389,4 +389,55 @@ test('T6: collectExplorationBranchTelemetry 按 branch sessionId 汇总 turn/too
   assert.equal(rows[0].boardPostSuccesses, 0)
   assert.equal(rows[0].lastBoardPostAtMs, undefined)
   assert.equal(rows[0].noBlackboardProgress, true)
+})
+
+
+test('T6: summarizeArmOutcome 保留失败检查 detail，支撑父会话失败归因', () => {
+  const summary = summarizeArmOutcome({
+    passed: false,
+    telemetry: { wallMs: 1, toolCalls: [] },
+    failedChecks: [
+      { id: 'json:out/tmm_selection.json:results.M1', detail: 'results.M1=0.75' },
+      { id: 'json:out/tmm_selection.json:results.M2', detail: 'results.M2=0.94' },
+    ],
+  })
+  assert.deepEqual(summary.failedCheckIds, [
+    'json:out/tmm_selection.json:results.M1',
+    'json:out/tmm_selection.json:results.M2',
+  ])
+  assert.deepEqual(summary.failedCheckDetails, [
+    { id: 'json:out/tmm_selection.json:results.M1', detail: 'results.M1=0.75' },
+    { id: 'json:out/tmm_selection.json:results.M2', detail: 'results.M2=0.94' },
+  ])
+})
+
+
+test('T7: collectExplorationBranchTelemetry 嵌入分支黑板条目摘要，报告可脱离临时 dataRoot 复盘', () => {
+  const runner = {
+    listRuns: () => [{ runId: 'run-bb' }],
+    getRunStatus: () => ({
+      run: { budget: { maxBranches: 1, maxConcurrent: 1, maxRoundsPerBranch: 3, maxTotalCostUsd: 0, maxWallMs: 1000 } },
+      branches: [{ branchId: 'b-bb', sessionId: 's-bb', role: 'scout', status: 'pruned' }],
+    }),
+  }
+  const store = {
+    listBoardEntries: (runId: string) => runId === 'run-bb' ? [
+      {
+        entryId: 'bb-1', runId, branchId: 'b-bb', kind: 'dead_end', title: '分支侦查截止',
+        content: '已核实: M3 最高', evidenceRefs: ['scratch/note.txt'], sourceTrust: 'local', createdAtMs: 123,
+      },
+      {
+        entryId: 'bb-2', runId, branchId: 'other', kind: 'finding', title: '其他',
+        content: 'other', evidenceRefs: [], sourceTrust: 'local', createdAtMs: 124,
+      },
+    ] : [],
+  }
+  const rows = collectExplorationBranchTelemetry(runner as any, { boardEntryStore: store as any })
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rows[0]?.boardEntries, [
+    {
+      entryId: 'bb-1', kind: 'dead_end', title: '分支侦查截止', content: '已核实: M3 最高',
+      evidenceRefs: ['scratch/note.txt'], sourceTrust: 'local', createdAtMs: 123,
+    },
+  ])
 })
