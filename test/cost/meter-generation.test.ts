@@ -66,7 +66,7 @@ test('CG4 巩固单价只读 PRTS_PRICE_CONSOLIDATION_*；模型单价不串账'
 })
 
 test('CG5 运行时的两个生成器点都套了计量（源码守卫）', () => {
-  const source = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
+  const source = readFileSync(fileURLToPath(new URL('../../src/runtime/boot/memory-runtime.ts', import.meta.url)), 'utf8')
   const uses = source.match(/meterGeneration\(/g) ?? []
-  assert.ok(uses.length >= 2, `start.ts 应把摘要与巩固两个生成器都包进 meterGeneration，实际出现 ${uses.length} 次`)
+  assert.ok(uses.length >= 2, `memory-runtime.ts 应把摘要与巩固两个生成器都包进 meterGeneration，实际出现 ${uses.length} 次`)
 })

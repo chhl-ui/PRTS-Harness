@@ -227,8 +227,9 @@ test('MP6b 探活结果晚于回合收敛时不再打印（避免事后炮）', 
 
 test('MP7 运行时启动时探一次并暴露同一个探针（源码守卫）', () => {
   const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
-  assert.match(start, /await modelProbe\(\)/, '启动必须真的探一次')
-  assert.match(start, /if \(probeWarning !== null\) console\.error\(probeWarning\)/)
+  const preflight = readFileSync(fileURLToPath(new URL('../../src/runtime/boot/sandbox-preflight.ts', import.meta.url)), 'utf8')
+  assert.match(preflight, /await modelProbe\(\)/, '启动必须真的探一次')
+  assert.match(preflight, /if \(probeWarning !== null\) console\.error\(probeWarning\)/)
   assert.match(start, /probeModelBackend: modelProbe/, 'chat 的停滞提示要复用同一个探针')
 })
 
@@ -327,10 +328,11 @@ test('MP9 装配窗口取 min(配置窗口, 后端上限)：超了就收紧并�
 
 test('MP10 运行时在 boot 之前按后端上限收紧窗口（源码守卫）', () => {
   const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
-  const clampAt = start.indexOf('clampContextWindow(')
+  const preflight = readFileSync(fileURLToPath(new URL('../../src/runtime/boot/sandbox-preflight.ts', import.meta.url)), 'utf8')
+  assert.ok(preflight.indexOf('clampContextWindow(') !== -1, '启动路径必须调用 clampContextWindow')
+  assert.match(preflight, /process\.env\.DSH_CONTEXT_WINDOW = String\(/, '收紧结果要落回 DSH_CONTEXT_WINDOW，三处预算才同源')
+  const preflightAt = start.indexOf('runBootPreflight(')
   const bootAt = start.indexOf('bootWithDiagnostics(')
-  assert.ok(clampAt !== -1, '启动路径必须调用 clampContextWindow')
-  assert.ok(bootAt !== -1)
-  assert.ok(clampAt < bootAt, 'config/prts.yml 在 boot 时求值 DSH_CONTEXT_WINDOW，收紧必须发生在 boot 之前')
-  assert.match(start, /process\.env\.DSH_CONTEXT_WINDOW = String\(/, '收紧结果要落回 DSH_CONTEXT_WINDOW，三处预算才同源')
+  assert.ok(preflightAt !== -1 && bootAt !== -1)
+  assert.ok(preflightAt < bootAt, 'config/prts.yml 在 boot 时求值 DSH_CONTEXT_WINDOW，收紧必须发生在 boot 之前')
 })

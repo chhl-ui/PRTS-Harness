@@ -27,7 +27,11 @@ import {
 } from '../../src/runtime/env-registry.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
-const START = readFileSync(join(ROOT, 'src', 'runtime', 'start.ts'), 'utf8')
+const START = [
+  readFileSync(join(ROOT, 'src', 'runtime', 'start.ts'), 'utf8'),
+  readFileSync(join(ROOT, 'src', 'runtime', 'boot', 'memory-runtime.ts'), 'utf8'),
+  readFileSync(join(ROOT, 'src', 'runtime', 'boot', 'wake-clock-wiring.ts'), 'utf8'),
+].join('\n')
 
 /** 四条迁移项的单一清单：env 名 / 解析函数 / 解析函数所在文件。 */
 const MIGRATED: readonly { name: string; parse: string; file: string }[] = [

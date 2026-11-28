@@ -293,7 +293,8 @@ test('CG-G5 费用额度用尽时时钟不开这个口（canSpend=false → 不 
 
 test('CG-G6 运行时把额度接到时钟，并把费用句柄交给所有者通道（源码守卫）', () => {
   const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
-  assert.match(start, /canSpend:\s*\(\)\s*=>\s*checkCostGate\(/, '时钟必须走同一个闸门')
+  const wakeClock = readFileSync(fileURLToPath(new URL('../../src/runtime/boot/wake-clock-wiring.ts', import.meta.url)), 'utf8')
+  assert.match(wakeClock, /canSpend:\s*\(\)\s*=>\s*checkCostGate\(/, '时钟必须走同一个闸门')
   assert.match(start, /\breturn \{[\s\S]*?\bcost,/, 'startRuntime 必须把 cost 句柄暴露给 chat')
   const builder = readFileSync(fileURLToPath(new URL('../../src/cli/owner-chat-deps.ts', import.meta.url)), 'utf8')
   assert.match(builder, /cost:\s*app\.cost/, 'ChatDeps 的 cost 必须在单一组装点接')

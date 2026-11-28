@@ -33,12 +33,14 @@ test('DB1 源码守卫：chat/commands/* 不再自开 PersonaStore/EmotionStore/
 
 test('DB2 源码守卫：start.ts 对 core.sqlite 使用单写连接（openCoreDb + fromDb/fromAudit）', () => {
   const src = readFileSync(join(REPO_ROOT, 'src', 'runtime', 'start.ts'), 'utf8')
+    + '\n'
+    + readFileSync(join(REPO_ROOT, 'src', 'runtime', 'boot', 'stores.ts'), 'utf8')
   assert.match(src, /\bopenCoreDb\s*\(/)
   assert.match(src, /\bLedger\.fromDb\s*\(/)
   assert.match(src, /\bAuditLog\.fromDb\s*\(/)
   assert.match(src, /\bAuthority\.fromAudit\s*\(/)
-  assert.doesNotMatch(src, /\bLedger\.open\s*\(/, 'start.ts 不应单独调用 Ledger.open')
-  assert.doesNotMatch(src, /\bAuthority\.open\s*\(/, 'start.ts 不应单独调用 Authority.open')
+  assert.doesNotMatch(src, /\bLedger\.open\s*\(/, 'start.ts / boot/stores.ts 不应单独调用 Ledger.open')
+  assert.doesNotMatch(src, /\bAuthority\.open\s*\(/, 'start.ts / boot/stores.ts 不应单独调用 Authority.open')
 })
 
 test('DB3 功能：Ledger 与 Authority/AuditLog 共享同一 coreDb 交替读写与受控关闭', () => {
