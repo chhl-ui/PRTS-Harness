@@ -625,6 +625,99 @@ test('EC7 分支回合预算：recordBranchRound 超过 maxRoundsPerBranch 即�
   }
 })
 
+test('EC14 已交高置信黑板证据的分支超回合应为 completed 而非 pruned', async () => {
+  const t = makeTmp('prts-ec14-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: {
+            status: 'running',
+            followup: () => {},
+            cancel: () => {},
+          },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: '证据后超回合', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec14',
+      goal: 'evidence delivered before round cutoff',
+      branches: [
+        { branchId: 'b-evidence', role: 'deep', angle: 'a', falsificationCriterion: 'f', prompt: 'p' },
+        { branchId: 'b-silent', role: 'deep', angle: 'a2', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: {
+        maxBranches: 2,
+        maxConcurrent: 2,
+        maxRoundsPerBranch: 2,
+        maxTotalCostUsd: 1,
+        maxWallMs: 60_000,
+        branchTimeoutMs: 30_000,
+      },
+    })
+    const bEvidence = branches[0]!
+    const bSilent = branches[1]!
+    for (let i = 0; i < 30; i += 1) {
+      if (store.getBranch(bEvidence.branchId)?.status === 'running') break
+      await tick(5)
+    }
+
+    runner.recordBranchRound(bEvidence.sessionId)
+    runner.recordBranchRound(bEvidence.sessionId)
+    blackboard.post({
+      runId: run.runId,
+      branchId: bEvidence.branchId,
+      sessionId: bEvidence.sessionId,
+      kind: 'finding',
+      title: '已复核计算结果',
+      content: 'M3 R=0.9942 达标',
+      evidenceRefs: [join(workspace, 'out', 'result.json')],
+    })
+    blackboard.post({
+      runId: run.runId,
+      branchId: bSilent.branchId,
+      sessionId: bSilent.sessionId,
+      kind: 'dead_end',
+      title: '死胡同不算高置信证据',
+      content: '此路不通',
+      evidenceRefs: [join(workspace, 'out', 'dead.txt')],
+    })
+    runner.recordBranchRound(bEvidence.sessionId)
+    runner.recordBranchRound(bSilent.sessionId)
+    runner.recordBranchRound(bSilent.sessionId)
+    runner.recordBranchRound(bSilent.sessionId)
+
+    const settled = await runner.waitForRun(run.runId, { timeoutMs: 500 })
+    const finalEvidence = settled.branches.find((b) => b.branchId === bEvidence.branchId)
+    assert.equal(finalEvidence?.status, 'completed', '已交 finding+evidenceRefs 的分支超回合应视为履约完成')
+    assert.equal(finalEvidence?.errorCode, undefined)
+    const finalSilent = settled.branches.find((b) => b.branchId === bSilent.branchId)
+    assert.equal(finalSilent?.status, 'pruned', '只有 dead_end 的分支仍应剪枝')
+    assert.equal(finalSilent?.errorCode, 'branch-rounds-exceeded(3/2)')
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
 
 test('EC8 assistant-stream start 接线：每轮模型生成开始即计入分支回合预算', async () => {
   const t = makeTmp('prts-ec8-')

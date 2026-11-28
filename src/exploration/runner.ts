@@ -1006,7 +1006,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       live.branch.executionMs = Math.max(0, Date.now() - executionStartedAtMs)
 
       const curSt = live.branch.status as BranchStatus
-      if (curSt === 'blocked' || curSt === 'pruned' || curSt === 'failed') {
+      if (curSt === 'blocked' || isBranchTerminal(curSt)) {
         live.branch.finishedAtMs ??= Date.now()
         live.branch.updatedAtMs = Date.now()
         return
@@ -1530,7 +1530,36 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       branchRoundCount.set(sessionId, nextRound)
       const maxRounds = run.budget.maxRoundsPerBranch
       if (nextRound > maxRounds) {
-        this.pruneBranch(branch.runId, branch.branchId, `branch-rounds-exceeded(${nextRound}/${maxRounds})`)
+        const reason = `branch-rounds-exceeded(${nextRound}/${maxRounds})`
+        const deliveredHighConfidence = deps.store.listBoardEntries(run.runId, { limit: 500 })
+          .some((entry) => entry.branchId === branch.branchId
+            && (entry.kind === 'finding' || entry.kind === 'artifact_candidate')
+            && entry.evidenceRefs.length > 0)
+        if (!deliveredHighConfidence) {
+          this.pruneBranch(branch.runId, branch.branchId, reason)
+          return
+        }
+        const nowMs = Date.now()
+        if (live !== undefined) {
+          live.stoppedEarly = true
+          live.branch.status = 'completed'
+          live.branch.errorCode = undefined
+          live.branch.finishedAtMs = nowMs
+          live.branch.updatedAtMs = nowMs
+          try { live.handle?.agent.cancel?.({ kind: 'system' }) } catch { /* ignore */ }
+          live.abortController.abort(new Error('branch-evidence-delivered-rounds-exhausted'))
+          live.signalStop?.()
+          deps.store.upsertBranch(live.branch)
+          emitProgress(run.runId, true)
+        } else {
+          deps.store.upsertBranch({
+            ...branch,
+            status: 'completed',
+            errorCode: undefined,
+            finishedAtMs: nowMs,
+            updatedAtMs: nowMs,
+          })
+        }
         return
       }
 
