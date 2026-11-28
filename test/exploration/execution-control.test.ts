@@ -3,7 +3,7 @@
  * - EC1: worker 资源租约先等 GPU、后占 CostArbiter；墙钟截止必须中断 GPU 排队；
  * - EC2: ExplorationRunner 等 GPU 时不得占 arbiter lease，且持久化 queue/resource/setup/execution 计时；
  * - EC3: exploration.sqlite 旧版 exploration_branches 表幂等迁移出执行计时列；
- * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线；EC9: 最终回合确定性收敛 steer。
+ * - EC4/EC5: 分支预算份额与有界等待；EC6: 显式 GPU 槽位与分支真并发；EC7/EC8: 分支回合预算执行与 assistant-stream start 接线；EC9: 最终回合确定性收敛 steer；EC10: wait 快照携带黑板条目。
  */
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
@@ -785,6 +785,74 @@ test('EC9 最终回合确定性 steer：倒数第二轮排入黑板收尾指令�
 
     runner.recordBranchRound(needsSteer.sessionId)
     assert.equal(steeredBySession.get(needsSteer.sessionId)?.length, 1)
+  } finally {
+    await runner.dispose()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
+
+test('EC10 wait 快照携带黑板条目：waitTimedOut 部分快照也可直接整合', async () => {
+  const t = makeTmp('prts-ec10-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    summaryWaitMs: 0,
+  })
+
+  try {
+    const draft = ledger.create(OWNER, { title: 'wait board snapshot', objective: 'obj', acceptance: { kind: 'owner-confirm' } })
+    const task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    const { run, branches } = runner.startRun({
+      taskId: task.id,
+      parentSessionId: 'lead-ec10',
+      goal: 'wait snapshot board entries',
+      branches: [
+        { branchId: 'b-board-wait', role: 'scout', angle: 'board-wait-axis', falsificationCriterion: 'f', prompt: 'p' },
+      ],
+      budget: { maxBranches: 1, maxConcurrent: 1, maxRoundsPerBranch: 3, maxTotalCostUsd: 1, maxWallMs: 60_000, branchTimeoutMs: 30_000 },
+    })
+    const branch = branches[0]!
+    for (let i = 0; i < 30; i += 1) {
+      if (store.getBranch(branch.branchId)?.status === 'running') break
+      await tick(5)
+    }
+    for (let i = 1; i <= 13; i += 1) {
+      blackboard.post({
+        runId: run.runId,
+        branchId: branch.branchId,
+        sessionId: branch.sessionId,
+        kind: 'dead_end',
+        title: `部分结论 ${i}`,
+        content: i === 2 ? 'wait snapshot must include me' : `entry ${i}`,
+        evidenceRefs: [`data/input-${i}.json`],
+      })
+    }
+
+    const snap = await runner.waitForRun(run.runId, { timeoutMs: 30 })
+    assert.equal(snap.waitTimedOut, true)
+    assert.equal(snap.boardCount, 13)
+    assert.equal(snap.boardEntries?.length, 12)
+    assert.equal(snap.boardEntries?.[0]?.title, '部分结论 2')
+    assert.equal(snap.boardEntries?.[11]?.title, '部分结论 13')
+    assert.equal(snap.boardEntries?.[0]?.content, 'wait snapshot must include me')
+    assert.deepEqual(snap.boardEntries?.[0]?.evidenceRefs, ['data/input-2.json'])
   } finally {
     await runner.dispose()
     store.close()

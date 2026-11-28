@@ -607,7 +607,7 @@ export class ExplorationStore {
 
   listBoardEntries(
     runId: string,
-    opts?: { afterSeq?: number; kind?: BoardEntryKind; limit?: number },
+    opts?: { afterSeq?: number; kind?: BoardEntryKind; limit?: number; tail?: boolean },
   ): BoardEntry[] {
     const clauses: string[] = ['run_id = ?']
     const params: Array<string | number> = [runId]
@@ -623,10 +623,12 @@ export class ExplorationStore {
       ? Math.min(200, Math.floor(opts.limit))
       : 50
     params.push(limit)
+    const tail = opts?.tail === true
     const rows = this.db.prepare(
-      `SELECT * FROM blackboard_entries WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT ?`,
+      `SELECT * FROM blackboard_entries WHERE ${clauses.join(' AND ')} ORDER BY seq ${tail ? 'DESC' : 'ASC'} LIMIT ?`,
     ).all(...params) as unknown as BoardRow[]
-    return rows.map(toBoardRecord)
+    const entries = rows.map(toBoardRecord)
+    return tail ? entries.reverse() : entries
   }
 
   countBoardEntries(runId: string): number {

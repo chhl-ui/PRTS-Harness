@@ -41,6 +41,7 @@ import {
   DEFAULT_EXPLORATION_BRANCH_TIMEOUT_MS,
   MIN_EXPLORATION_BRANCH_TIMEOUT_MS,
   SCOUT_ALLOWED_TOOLS,
+  type BoardEntry,
   type BranchSpec,
   type BranchStatus,
   type ExplorationBranch,
@@ -64,6 +65,8 @@ export interface RunStatusSnapshot {
   run: ExplorationRun
   branches: ExplorationBranch[]
   boardCount: number
+  /** 最新黑板条目快照（最多 12 条），供 wait=true 调用方直接整合，不必二次读黑板。 */
+  boardEntries: BoardEntry[]
   /** waitForRun 带 timeout 且到时仍有活跃分支时为 true；分支继续后台运行。 */
   waitTimedOut?: boolean
   waitTimeoutMs?: number
@@ -271,6 +274,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
     }
   }
 
+  const snapshotBoardEntries = (runId: string): BoardEntry[] =>
+    deps.store.listBoardEntries(runId, { limit: 12, tail: true })
+
   const resolveDeepAllowedTools = (): readonly string[] => {
     const base = deps.allowedTools === undefined
       ? [...L0_SAFE_SUBTASK_TOOLS]
@@ -358,6 +364,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         run: deps.store.getRun(runId) ?? run,
         branches,
         boardCount: deps.store.countBoardEntries(runId),
+        boardEntries: snapshotBoardEntries(runId),
       }
       for (const resolve of waiters) resolve(snap)
     }
@@ -967,6 +974,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
           run: deps.store.getRun(runId) ?? run,
           branches,
           boardCount: deps.store.countBoardEntries(runId),
+          boardEntries: snapshotBoardEntries(runId),
           activeBranchCount,
         }
       }
@@ -1019,6 +1027,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         run,
         branches: deps.store.listBranches(runId),
         boardCount: deps.store.countBoardEntries(runId),
+        boardEntries: snapshotBoardEntries(runId),
       }
     },
 
