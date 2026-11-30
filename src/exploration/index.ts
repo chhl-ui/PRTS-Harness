@@ -72,6 +72,7 @@ export {
 export {
   adjudicateExplorationRun,
   collectIsolatedWorkerSourcePaths,
+  resolveEffectiveVerifierTimeoutMs,
   type AdjudicateRunDeps,
   type AdjudicateRunInput,
   type AdjudicationArtifactCheck,

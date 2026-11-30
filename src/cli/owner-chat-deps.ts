@@ -65,6 +65,8 @@ export interface OwnerChatApp {
   probeModelBackend?: () => Promise<ModelBackendStatus>
   /** RSI Stage 1：演进资产瞬态注入句柄（验收/驳回时回写归因）。 */
   metaAssetInjection?: { recordTaskOutcome(taskId: string, success: boolean, sessionId?: string): unknown }
+  /** RSI Stage 1：回合黑匣子句柄（验收/驳回时把 verifying 阶段的 partial 单调收敛为 pass/fail）。 */
+  episodeRecorder?: { finalizeTaskOutcome(taskId: string, verdict: 'pass' | 'fail' | 'cancelled'): unknown }
 }
 
 /** builder 需要的终端子集；`createTerminalServer()` 的返回值结构上满足它。 */
@@ -144,9 +146,10 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     backgroundActors: app.backgroundActors,
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
-    ...(app.metaAssetInjection === undefined ? {} : {
+    ...(app.metaAssetInjection === undefined && app.episodeRecorder === undefined ? {} : {
       onTaskOutcome: (taskId: string, success: boolean, sid?: string) => {
-        app.metaAssetInjection!.recordTaskOutcome(taskId, success, sid)
+        try { app.metaAssetInjection?.recordTaskOutcome(taskId, success, sid) } catch { /* 归因失败不影响裁决 */ }
+        try { app.episodeRecorder?.finalizeTaskOutcome(taskId, success ? 'pass' : 'fail') } catch { /* 黑匣子收敛失败不影响裁决 */ }
       },
     }),
     onSessionChange,

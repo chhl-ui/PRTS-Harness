@@ -428,3 +428,101 @@ test('CR3 异常清理（create 抛错 / 超时）不留幽灵屏障，parseClea
     e.cleanup()
   }
 })
+
+test('CR4 Clean-Room Verifier 工具面收窄、超时主动 cancel 与秒级预算简报', async () => {
+  const { VERIFIER_ALLOWED_TOOLS, buildCleanRoomBrief } = await import('../../src/runtime/clean-room-verifier.ts')
+  assert.ok(Array.isArray(VERIFIER_ALLOWED_TOOLS) && VERIFIER_ALLOWED_TOOLS.length > 0)
+  assert.equal((VERIFIER_ALLOWED_TOOLS as readonly string[]).includes('prts_explore_start'), false)
+  assert.equal((VERIFIER_ALLOWED_TOOLS as readonly string[]).includes('prts_task_claim_done'), false)
+  assert.equal((VERIFIER_ALLOWED_TOOLS as readonly string[]).includes('read'), true)
+  assert.equal((VERIFIER_ALLOWED_TOOLS as readonly string[]).includes('prts_artifact_check'), true)
+
+  const brief = buildCleanRoomBrief(
+    {
+      taskId: 'task-budget' as never,
+      problemSpec: 'Verify result.json',
+      artifactPaths: ['/tmp/out/result.json'],
+      workerSourcePaths: [],
+    },
+    [],
+    { timeoutMs: 45_000 },
+  )
+  assert.match(brief, /45\s*s|45\s*秒/, '简报应向验证者注入显式秒级预算')
+
+  const e = setupEnv('prts-cr4-')
+  try {
+    const artifactFile = join(e.ws, 'out', 'val.json')
+    mkdirSync(join(e.ws, 'out'), { recursive: true })
+    writeFileSync(artifactFile, '{"ok": true}\n', 'utf8')
+    e.authority.registerPrimarySession('primary-4')
+    const t0 = e.ledger.create(OWNER, { title: 'cr4', objective: 'cr4', acceptance: { kind: 'owner-confirm' } })
+    const t1 = e.ledger.activate(OWNER, { id: t0.id, revision: t0.revision })
+
+    let restrictedAllow: readonly string[] | undefined
+    let cancelCalled = false
+    let disposed = false
+    e.setAgents({
+      async create(opts: any) {
+        assert.equal(typeof opts.setup, 'function', 'verifier agents.create 必须传 setup 收窄工具面')
+        const fakeTools = {
+          definitions: () => [
+            { name: 'read' },
+            { name: 'write' },
+            { name: 'pwsh' },
+            { name: 'prts_artifact_check' },
+            { name: 'prts_explore_start' },
+            { name: 'prts_task_claim_done' },
+            { name: 'prts_memory_search' },
+          ],
+          restrict: (filter: { allow: readonly string[] }) => {
+            restrictedAllow = filter.allow
+          },
+        }
+        opts.setup({ get: (name: string) => (name === 'tools' ? fakeTools : undefined) })
+        return {
+          agent: {
+            status: 'running',
+            followup() {},
+            cancel() { cancelCalled = true },
+          },
+          dispose: async () => { disposed = true },
+        }
+      },
+    })
+
+    await assert.rejects(
+      () => runCleanRoomVerification(
+        {
+          ctx: e.ctx,
+          authority: e.authority,
+          ledger: e.ledger,
+          workspace: e.ws,
+          dataRoot: e.data,
+          parentSessionId: 'primary-4',
+          provider: 'p',
+          model: 'm',
+          timeoutMs: 30,
+        },
+        {
+          taskId: t1.id,
+          problemSpec: 'Verify ok',
+          artifactPaths: [artifactFile],
+          workerSourcePaths: [],
+          requireReproCapsule: false,
+          verifierJobId: 'verify-cr4-cancel',
+        },
+      ),
+      /未在时限内收敛/,
+    )
+    assert.ok(restrictedAllow !== undefined, 'tools.restrict 应被调用')
+    assert.equal(restrictedAllow!.includes('prts_explore_start'), false)
+    assert.equal(restrictedAllow!.includes('prts_task_claim_done'), false)
+    assert.equal(restrictedAllow!.includes('prts_memory_search'), false)
+    assert.equal(restrictedAllow!.includes('read'), true)
+    assert.equal(restrictedAllow!.includes('prts_artifact_check'), true)
+    assert.equal(cancelCalled, true, '超时时应先调用 agent.cancel 停止后台推理')
+    assert.equal(disposed, true)
+  } finally {
+    e.cleanup()
+  }
+})

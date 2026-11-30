@@ -544,3 +544,184 @@ test('E2-5b: Charter §七配对门禁硬性拦截 usedExplore=0 与低触发率
   assert.equal(mixed.exploredPassCount, 1)
   assert.equal(mixed.exploredPassRate, 0.5)
 })
+
+test('E2-6: adjudicate 墙钟自适应超时压缩 + 结构校验失败零 token 短路判 fail', async () => {
+  const { resolveEffectiveVerifierTimeoutMs } = await import('../../src/exploration/adjudicate.ts')
+  // 剩余墙钟 50s、预留 25s 收尾 → 90s 配置被压至 25s
+  assert.equal(resolveEffectiveVerifierTimeoutMs({ configuredTimeoutMs: 90_000, remainingWallMs: 50_000 }), 25_000)
+  // 剩余墙钟极紧（20s）→ 保底 15s（不超过 configured）
+  assert.equal(resolveEffectiveVerifierTimeoutMs({ configuredTimeoutMs: 90_000, remainingWallMs: 20_000 }), 15_000)
+  // 剩余墙钟充裕（200s）→ 维持 90s 上限
+  assert.equal(resolveEffectiveVerifierTimeoutMs({ configuredTimeoutMs: 90_000, remainingWallMs: 200_000 }), 90_000)
+
+  const t = makeTmp('prts-e2-6-')
+  const { dataRoot, workspace, store, blackboard, ledger, authority } = setupBase(t)
+  try {
+    authority.registerPrimarySession('lead-e26')
+    const draft = ledger.create(OWNER, { title: 't-e26', objective: 'o', acceptance: { kind: 'owner-confirm' } })
+    let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-e26')
+
+    const runner = createExplorationRunner({
+      ctx: makeFakeAgentCtx(() => {}),
+      store, blackboard, authority, ledger, workspace, dataRoot,
+      provider: 'deepseek-official', model: 'deepseek-chat', timeoutMs: 5_000, summaryWaitMs: 0,
+    })
+    try {
+      const { run, branches } = runner.startRun({
+        taskId: task.id,
+        parentSessionId: 'lead-e26',
+        goal: 'short-circuit broken json',
+        budget: { maxWallMs: 60_000 },
+        branches: [
+          { branchId: 'br-broken', role: 'deep', angle: 'broken', falsificationCriterion: 'invalid', prompt: 'p1' },
+          { branchId: 'br-valid', role: 'deep', angle: 'valid', falsificationCriterion: 'invalid', prompt: 'p2' },
+        ],
+      })
+      await runner.waitForRun(run.runId)
+
+      const brokenArt = join(branches[0]!.workDir, 'out', 'bad.json')
+      const validArt = join(branches[1]!.workDir, 'out', 'good.json')
+      mkdirSync(join(branches[0]!.workDir, 'out'), { recursive: true })
+      mkdirSync(join(branches[1]!.workDir, 'out'), { recursive: true })
+      writeFileSync(brokenArt, '{not valid json', 'utf8')
+      writeFileSync(validArt, '{"ok": 1}\n', 'utf8')
+
+      const verifiedBranches: string[] = []
+      const seenTimeouts: number[] = []
+      const negCalls: Array<[string, string, boolean]> = []
+      const matrix = await adjudicateExplorationRun(
+        {
+          ctx: { get: () => undefined },
+          store, blackboard, authority, ledger, workspace, dataRoot,
+          provider: 'deepseek-official', model: 'deepseek-chat',
+          metaAssetInjection: {
+            recordBranchOutcome(tid, bid, ok) { negCalls.push([tid, bid, ok]); return [] },
+          },
+          verifyFn: (async (d: any, spec: any) => {
+            seenTimeouts.push(Number(d.timeoutMs))
+            verifiedBranches.push(String(spec.verifierJobId))
+            return {
+              sessionId: spec.verifierJobId, workDir: workspace, verdict: 'pass',
+              summary: 'VERDICT: PASS', brief: 'b', evidenceCount: 0, reproVerified: false,
+            }
+          }) as any,
+        },
+        {
+          runId: run.runId,
+          problemSpec: 'check json',
+          candidates: [
+            { branchId: 'br-broken', artifactPaths: [brokenArt] },
+            { branchId: 'br-valid', artifactPaths: [validArt] },
+          ],
+        },
+      )
+
+      assert.equal(verifiedBranches.length, 1, '结构校验失败的候选必须跳过 LLM 盲验')
+      assert.ok(verifiedBranches[0]!.includes('br-valid'))
+      assert.ok(seenTimeouts[0]! <= 35_000, `60s maxWallMs 下盲验超时应压缩至 <=35s，实际 ${seenTimeouts[0]}`)
+      const brokenRow = matrix.rows.find((r) => r.branchId === 'br-broken')!
+      assert.equal(brokenRow.allArtifactsOk, false)
+      assert.equal(brokenRow.cleanRoomVerdict, 'fail')
+      assert.match(brokenRow.cleanRoomSummary, /结构校验失败|artifact/i)
+      assert.equal(matrix.recommendedBranchId, 'br-valid')
+      assert.ok(negCalls.some(([, bid, ok]) => bid === 'br-broken' && ok === false), '结构失败分支应记负归因')
+    } finally {
+      await runner.dispose()
+    }
+  } finally {
+    t.cleanup(store, ledger, authority)
+  }
+})
+
+test('E2-7: prts_explore_promote 定胜出后自动止损剪枝仍在跑的兄弟分支并保留负结果', async () => {
+  const { createExplorationTools } = await import('../../src/exploration/tools.ts')
+  const t = makeTmp('prts-e2-7-')
+  const { dataRoot, workspace, store, blackboard, ledger, authority } = setupBase(t)
+  try {
+    authority.registerPrimarySession('lead-e27')
+    const draft = ledger.create(OWNER, { title: 't-e27', objective: 'o', acceptance: { kind: 'owner-confirm' } })
+    let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-e27')
+
+    let releaseSlow: (() => void) | undefined
+    const slowCtx = {
+      get(name: string) {
+        if (name !== 'agents') return undefined
+        return {
+          create: async (opts: { sessionId: string }) => {
+            const isSlow = opts.sessionId.toLowerCase().includes('slow')
+            let status = 'idle'
+            return {
+              agent: {
+                get status() { return status },
+                followup() {
+                  if (isSlow) {
+                    status = 'running'
+                    void new Promise<void>((r) => { releaseSlow = () => { status = 'idle'; r() } })
+                  }
+                },
+                cancel() { status = 'idle'; if (isSlow) releaseSlow?.() },
+              },
+              dispose: async () => { status = 'idle'; if (isSlow) releaseSlow?.() },
+            }
+          },
+        }
+      },
+    }
+
+    const runner = createExplorationRunner({
+      ctx: slowCtx,
+      store, blackboard, authority, ledger, workspace, dataRoot,
+      provider: 'deepseek-official', model: 'deepseek-chat', timeoutMs: 30_000, summaryWaitMs: 0,
+    })
+    const registered = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+    const tools = createExplorationTools(
+      { register: (def: any) => { registered.set(def.name, def); return () => {} } } as any,
+      { runner, blackboard, store, ledger, authority, workspace },
+    )
+    try {
+      const { run, branches } = runner.startRun({
+        taskId: task.id,
+        parentSessionId: 'lead-e27',
+        goal: 'prune sibling on promote',
+        budget: { maxConcurrent: 2, maxWallMs: 60_000 },
+        branches: [
+          { branchId: 'br-fast', role: 'deep', angle: 'fast', falsificationCriterion: 'err', prompt: 'p1' },
+          { branchId: 'br-slow', role: 'deep', angle: 'slow', falsificationCriterion: 'err', prompt: 'p2' },
+        ],
+      })
+      // 等 br-fast 落成且 br-slow 处于 running
+      for (let i = 0; i < 40; i += 1) {
+        const bs = store.listBranches(run.runId)
+        if (bs.find((b) => b.branchId === 'br-fast')?.status === 'completed'
+          && bs.find((b) => b.branchId === 'br-slow')?.status === 'running') break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.equal(store.getBranch('br-fast')?.status, 'completed', '前置条件：br-fast 应已 completed')
+      assert.equal(store.getBranch('br-slow')?.status, 'running', '前置条件：br-slow 应仍在 running')
+      const fastArt = join(branches[0]!.workDir, 'out', 'win.json')
+      mkdirSync(join(branches[0]!.workDir, 'out'), { recursive: true })
+      writeFileSync(fastArt, '{"winner": true}\n', 'utf8')
+
+      const promoteTool = registered.get('prts_explore_promote')!
+      const res = await promoteTool.execute(
+        { runId: run.runId, branchId: 'br-fast', sourcePath: fastArt, destRelPath: 'out/win.json' },
+        { agent: { session: { id: 'lead-e27' } } },
+      ) as any
+
+      assert.deepEqual(res.prunedSiblingBranchIds, ['br-slow'])
+      const slowBranch = store.getBranch('br-slow')!
+      assert.equal(slowBranch.status, 'pruned')
+      assert.equal(slowBranch.errorCode, 'superseded-by-winner')
+      // 红线 #6：兄弟分支记录必须完整留存
+      assert.equal(store.listBranches(run.runId).length, 2)
+    } finally {
+      tools.dispose()
+      releaseSlow?.()
+      await runner.dispose()
+    }
+  } finally {
+    t.cleanup(store, ledger, authority)
+  }
+})

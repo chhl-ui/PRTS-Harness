@@ -24,6 +24,22 @@ import {
   type TaskId,
 } from '../ledger/index.ts'
 import { ensureSubtaskDir, planSubtask } from './subtask.ts'
+import { createWorkerAgent, type WorkerAgentHandle, type WorkerAgentsService } from './worker-agent.ts'
+
+/** Clean-Room Verifier 最小必需工具白名单（剔除账本/探索/记忆/意图/技能等主会话工具，避免每轮背负 43 个 schema）。 */
+export const VERIFIER_ALLOWED_TOOLS = [
+  'read',
+  'write',
+  'edit',
+  'apply_patch',
+  'glob',
+  'grep',
+  'working_directory',
+  'pwsh',
+  'bash',
+  'prts_artifact_check',
+  'prts_doc_inspect',
+] as const
 
 export interface CleanRoomVerifySpec {
   taskId: TaskId
@@ -103,17 +119,25 @@ function formatReproNonSourceMeta(ev: EvidenceRecord): string {
 export function buildCleanRoomBrief(
   spec: CleanRoomVerifySpec,
   evidence: readonly EvidenceRecord[],
+  opts: { timeoutMs?: number } = {},
 ): string {
   const byPath = new Map<string, EvidenceRecord>()
   for (const ev of evidence) {
     byPath.set(pathKey(ev.artifactPath), ev)
   }
 
+  const budgetSec = opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? Math.max(1, Math.round(opts.timeoutMs / 1000))
+    : undefined
+
   const lines: string[] = [
     '# Clean-Room Independent Verification Task',
     '',
     '你是独立的 Clean-Room 对抗式验证者。系统已对原始求解者的代码、命令行与推导草稿实施只读隔离屏障。',
     '请仅依据下方原始问题定义，自行在当前工作目录中编写独立验证脚本（如替代算法、解析解、守恒律、边界退化或基准对照）对给定产物进行客观核验。',
+    ...(budgetSec === undefined
+      ? []
+      : [`时间预算约 ${budgetSec}s：请一步读清待验产物并用单个精炼校验脚本完成核心核验，禁止多轮试探，完成后立即输出结论。`]),
     '禁止揣测未授权文件。回复末尾必须单独给出一行明确结论：`VERDICT: PASS`、`VERDICT: FAIL` 或 `VERDICT: INCONCLUSIVE`。',
     '',
     '## Problem Specification',
@@ -208,7 +232,7 @@ export async function runCleanRoomVerification(
     throw new Error(`clean-room verifier: task ${spec.taskId} failed repro capsule gate (${missingDesc})`)
   }
 
-  const agents = deps.ctx.get('agents') as { create(o: unknown): Promise<AgentHandleLike> } | undefined
+  const agents = deps.ctx.get('agents') as WorkerAgentsService | undefined
   if (agents === undefined) {
     throw new Error('clean-room verifier: agents service unavailable')
   }
@@ -228,31 +252,33 @@ export async function runCleanRoomVerification(
     parentSession: deps.parentSessionId,
   })
 
-  let handle: AgentHandleLike
+  let handle: WorkerAgentHandle
   try {
-    handle = await agents.create({
+    handle = await createWorkerAgent({
+      agents,
       sessionId: plan.sessionId,
-      meta: {
-        cwd: plan.dir,
-        origin: 'subagent',
-        parentSession: deps.parentSessionId,
-        delegationDepth: 1,
-      },
-      agentOptions: { provider: deps.provider, model: deps.model },
+      cwd: plan.dir,
+      parentSessionId: deps.parentSessionId,
+      provider: deps.provider,
+      model: deps.model,
+      allowedTools: VERIFIER_ALLOWED_TOOLS,
+      role: 'verify',
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)
     throw error
   }
 
-  const brief = buildCleanRoomBrief(spec, evidence)
+  const effectiveTimeoutMs = deps.timeoutMs ?? resolveTurnTimeoutMs()
+  const brief = buildCleanRoomBrief(spec, evidence, { timeoutMs: effectiveTimeoutMs })
   try {
     await Promise.resolve(handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: brief }],
       source: { kind: 'user' },
     })))
-    const settled = await waitIdle(handle.agent, deps.timeoutMs ?? resolveTurnTimeoutMs())
+    const settled = await waitIdle(handle.agent, effectiveTimeoutMs)
     if (!settled) {
+      try { handle.agent.cancel?.({ kind: 'system' }) } catch { /* 超时取消失败不掩盖主超时 */ }
       throw new Error('clean-room verifier: 子会话未在时限内收敛')
     }
     const summary = await readVerifierSummary(

@@ -16,6 +16,7 @@ import { existsSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { resolveTurnTimeoutMs } from '../runtime/agent-turn.ts'
 import { realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
+import type { KbStore } from '../kb/index.ts'
 import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'
 import type { MetaAssetInjection } from '../runtime/meta-asset-inject.ts'
@@ -39,6 +40,7 @@ export interface ExplorationToolsDeps {
   ledger: Ledger
   authority: Pick<Authority, 'isSubagentSession' | 'protectedRootPaths'>
   workspace: string
+  kb?: Pick<KbStore, 'getChunk'>
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
   ctx?: { get(name: string): unknown }
   dataRoot?: string
@@ -77,17 +79,27 @@ function requireNonEmptyStr(v: unknown, label: string): string {
   return v.trim()
 }
 
+const KB_CHUNK_REF_RE = /^(?:\[kb:[^\]]+#chunk-\d+\]|kb(?:-dir)?:\/\/[^\s#]+#chunk-\d+)$/i
+
 function validateHighConfidenceEvidenceRefs(
   kind: BoardEntryKind,
   evidenceRefs: readonly string[] | undefined,
   workspace: string,
   protectedRoots: readonly string[],
+  kb?: Pick<KbStore, 'getChunk'>,
 ): void {
   if (kind !== 'finding' && kind !== 'artifact_candidate') return
   if (evidenceRefs === undefined || evidenceRefs.length === 0) {
-    throw new Error('prts: evidenceRefs 至少包含一个工作区内已存在文件的绝对路径；无法提供可复核证据时请改用 hypothesis/dead_end')
+    throw new Error('prts: evidenceRefs 至少包含一个工作区内已存在文件的绝对路径（finding 亦支持已核实的 [kb:kb://...#chunk-N] 引用）；无法提供可复核证据时请改用 hypothesis/dead_end')
   }
   for (const [index, ref] of evidenceRefs.entries()) {
+    if (kind === 'finding' && KB_CHUNK_REF_RE.test(ref)) {
+      const hit = kb?.getChunk(ref) ?? null
+      if (hit === null) {
+        throw new Error(`prts: evidenceRefs[${index}] 引用的 KB 分片不存在或未挂载知识库：${ref}`)
+      }
+      continue
+    }
     if (!isAbsolute(ref)) {
       throw new Error(`prts: evidenceRefs[${index}] 必须是绝对路径：${ref}；相对路径在分支目录/主工作区之间存在解析歧义`)
     }
@@ -363,7 +375,7 @@ export function createExplorationTools(
         overwrite?: unknown
         finalizeRun?: unknown
       }
-      return promoteBranchArtifact(
+      const promoted = promoteBranchArtifact(
         {
           store: deps.store,
           ledger: deps.ledger,
@@ -384,6 +396,21 @@ export function createExplorationTools(
           ...(a.finalizeRun === false ? { finalizeRun: false } : {}),
         },
       )
+      // 定胜出且终结 run 时，立即止损剪枝仍在后台运行或排队的冗余兄弟分支（保留全部历史分支与负结果）。
+      const prunedSiblingBranchIds: string[] = []
+      if (a.finalizeRun !== false) {
+        for (const b of deps.store.listBranches(promoted.runId)) {
+          if (b.branchId === promoted.branchId) continue
+          if (b.status !== 'queued' && b.status !== 'running') continue
+          try {
+            deps.runner.pruneBranch(promoted.runId, b.branchId, 'superseded-by-winner')
+            prunedSiblingBranchIds.push(b.branchId)
+          } catch { /* 剪枝失败不影响已落盘晋升 */ }
+        }
+      }
+      return prunedSiblingBranchIds.length > 0
+        ? { ...promoted, prunedSiblingBranchIds }
+        : promoted
     },
   })
 
@@ -503,7 +530,7 @@ export function createExplorationTools(
     name: 'prts_board_post',
     description:
       '向所属探索的共享黑板写入一条结构化条目（hypothesis / finding / dead_end / artifact_candidate / question_for_owner），'
-      + '正文硬限 500 字符。finding 是未验证分支主张，不是已确认事实；finding/artifact_candidate 的 evidenceRefs 必须是工作区内已存在文件的绝对路径；无法提供时请写 hypothesis/dead_end。探索分支只能写自己所属 runId。',
+      + '正文硬限 500 字符。finding 是未验证分支主张，不是已确认事实；finding 的 evidenceRefs 必须是工作区内已存在文件的绝对路径或已核实的 [kb:kb://...#chunk-N] 引用（artifact_candidate 仅限工作区文件绝对路径）；无法提供时请写 hypothesis/dead_end。探索分支只能写自己所属 runId。',
     parameters: {
       type: 'object',
       properties: {
@@ -551,7 +578,7 @@ export function createExplorationTools(
           .filter((v) => v !== '')
         : undefined
       const kind = requireNonEmptyStr(a.kind, 'kind') as BoardEntryKind
-      validateHighConfidenceEvidenceRefs(kind, evidenceRefs, deps.workspace, deps.authority.protectedRootPaths())
+      validateHighConfidenceEvidenceRefs(kind, evidenceRefs, deps.workspace, deps.authority.protectedRootPaths(), deps.kb)
 
       return deps.blackboard.post({
         runId,

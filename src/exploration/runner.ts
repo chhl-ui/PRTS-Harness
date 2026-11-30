@@ -1076,6 +1076,11 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       }
 
       live.branch.summary = await readSummaryBestEffort(branch.sessionId, abortController.signal)
+      if (live.stoppedEarly || isBranchTerminal(live.branch.status as BranchStatus)) {
+        live.branch.finishedAtMs ??= Date.now()
+        live.branch.updatedAtMs = Date.now()
+        return
+      }
       live.branch.status = 'completed'
       live.branch.finishedAtMs = Date.now()
       live.branch.updatedAtMs = live.branch.finishedAtMs

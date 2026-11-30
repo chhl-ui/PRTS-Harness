@@ -647,6 +647,7 @@ async function wireBootedRuntime(params: {
         ledger,
         authority,
         workspace: o.workspace,
+        ...(kb === undefined ? {} : { kb }),
         ctx: ctx as unknown as { get(name: string): unknown },
         dataRoot: o.dataRoot,
         provider: 'deepseek-official',

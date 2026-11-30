@@ -13,6 +13,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 
 export type EpisodePrivacyTier = 'benchmark' | 'synthetic' | 'private'
 export type EpisodeOutcomeVerdict = 'pass' | 'fail' | 'partial' | 'cancelled'
+export type EpisodeTerminalVerdict = Exclude<EpisodeOutcomeVerdict, 'partial'>
 
 export interface EpisodeToolTrace {
   seq: number
@@ -67,6 +68,7 @@ export interface EpisodeQueryOptions {
 
 const PRIVACY_TIERS: ReadonlySet<string> = new Set(['benchmark', 'synthetic', 'private'])
 const VERDICTS: ReadonlySet<string> = new Set(['pass', 'fail', 'partial', 'cancelled'])
+const TERMINAL_VERDICTS: ReadonlySet<string> = new Set(['pass', 'fail', 'cancelled'])
 
 /** 仅显式 benchmark / synthetic 被采用；其余（含空、拼写错误）一律安全回落 private。 */
 export function resolveEpisodePrivacyTier(raw?: string): EpisodePrivacyTier {
@@ -253,6 +255,26 @@ export class EpisodeStore {
     return row.c
   }
 
+  /**
+   * 单调终态收敛：仅把 `taskId` 最新一条仍处于 `'partial'` 的 episode 更新为终态
+   * (`'pass' | 'fail' | 'cancelled'`)；已是终态的记录不可改写，且不触碰轨迹/token/隐私字段。
+   */
+  finalizeLatestForTask(taskId: string, verdict: EpisodeTerminalVerdict): EpisodeRecord | undefined {
+    const tid = nonEmpty(taskId, 'taskId')
+    if (!TERMINAL_VERDICTS.has(verdict)) {
+      throw new Error(`episode.outcomeVerdict must be a terminal verdict (pass|fail|cancelled), got: ${String(verdict)}`)
+    }
+    const latest = this.db.prepare(
+      'SELECT episode_id, outcome_verdict FROM episodes WHERE task_id = ? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1',
+    ).get(tid) as { episode_id: string; outcome_verdict: string } | undefined
+    if (latest === undefined || latest.outcome_verdict !== 'partial') return undefined
+    const res = this.db.prepare(
+      `UPDATE episodes SET outcome_verdict = ? WHERE episode_id = ? AND outcome_verdict = 'partial'`,
+    ).run(verdict, latest.episode_id)
+    if (Number(res.changes ?? 0) === 0) return undefined
+    return this.get(latest.episode_id)
+  }
+
   private buildWhere(opts: EpisodeQueryOptions): { where: string; params: SQLInputValue[] } {
     const clauses: string[] = []
     const params: SQLInputValue[] = []
@@ -341,6 +363,8 @@ export interface EpisodeRecorder {
   /** 当前回合已采集的切片（诊断/测试用）。 */
   snapshot(sessionId: string): { toolCalls: number; toolErrors: number; reworkCount: number } | undefined
   lastEpisodeId(sessionId: string): string | undefined
+  /** 所有者 `/accept` / `/reject` / `/cancel` 裁决后，把该任务最新 `partial` episode 单调收敛为终态。 */
+  finalizeTaskOutcome(taskId: string, verdict: EpisodeTerminalVerdict): EpisodeRecord | undefined
   dispose(): void
 }
 
@@ -491,6 +515,14 @@ export function attachEpisodeRecorder(deps: EpisodeRecorderDeps): EpisodeRecorde
       }
     },
     lastEpisodeId: (sessionId: string) => lastBySession.get(sessionId),
+    finalizeTaskOutcome(taskId: string, verdict: EpisodeTerminalVerdict): EpisodeRecord | undefined {
+      try {
+        return deps.store.finalizeLatestForTask(taskId, verdict)
+      } catch (error) {
+        console.error(`[prts] episode finalize failed: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+    },
     dispose() {
       offExec()
       offResult?.()

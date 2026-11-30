@@ -91,6 +91,7 @@ const app = await startRuntime({
 const openTasksHint = describeOpenTasks(app.ledger)
 if (openTasksHint !== '') process.stdout.write(openTasksHint + '\n')
 process.stdout.write('prts chat — 输入消息开始对话，/exit 退出，Ctrl-C 中断\nprts> ')
+let exitCode = 0
 try {
   const result = await runChat(buildOwnerChatDeps({
     app,
@@ -123,7 +124,13 @@ try {
     },
   }))
   process.stdout.write(`\n[prts] 共 ${result.turns} 轮\n`)
+} catch (error) {
+  exitCode = 1
+  console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
 } finally {
   rl.close()
   await app.dispose()
 }
+// Windows 下 dsh-subprocess-local(useConptyDll:true) 的 node-pty 在 pwsh 退出后会滞留
+// ConoutConnection Worker 句柄导致事件循环不自然退出；释放完所有资源后显式退出。
+process.exit(exitCode)

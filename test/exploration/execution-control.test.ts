@@ -1201,6 +1201,104 @@ test('EC12 高置信黑板证据必须可复核：finding/artifact_candidate 只
   }
 })
 
+test('EC12b 纯 KB 探索 finding 允许已核实 kb:// 分片引用，禁止伪造分片与 artifact_candidate 混用', async () => {
+  const { KbStore } = await import('../../src/kb/index.ts')
+  const t = makeTmp('prts-ec12b-')
+  const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)
+  const kb = KbStore.open(join(dataRoot, 'kb.sqlite'))
+  kb.ingest({
+    uri: 'kb://optics/spec-2026.md',
+    title: 'Optics Spec',
+    content: 'Design wavelength is 587.6 nm.',
+    tags: ['optics'],
+  })
+  const runner = createExplorationRunner({
+    ctx: {
+      get: (n: string) => n !== 'agents' ? undefined : {
+        create: async () => ({
+          agent: { status: 'running', followup: () => {}, cancel: () => {} },
+          dispose: async () => {},
+        }),
+      },
+    },
+    store,
+    blackboard,
+    authority,
+    ledger,
+    workspace,
+    dataRoot,
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    timeoutMs: 10_000,
+    summaryWaitMs: 0,
+  })
+  const registry = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  const tools = createExplorationTools(
+    {
+      register(def: { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }) {
+        registry.set(def.name, def)
+        return () => { registry.delete(def.name) }
+      },
+    },
+    { runner, blackboard, store, ledger, authority, workspace, kb },
+  )
+  try {
+    authority.registerPrimarySession('lead-ec12b')
+    const draft = ledger.create(OWNER, { title: 'ec12b', objective: 'o', acceptance: { kind: 'owner-confirm' } })
+    let task = ledger.activate(OWNER, { id: draft.id, revision: draft.revision })
+    task = ledger.bindSession(OWNER, { id: task.id, revision: task.revision }, 'lead-ec12b')
+
+    const started = await registry.get('prts_explore_start')!.execute({
+      goal: 'kb scout evidence',
+      phase: 'scout',
+      branches: [{ role: 'scout', angle: 'kb-a', falsificationCriterion: 'missing', prompt: 'p' }],
+      budget: { maxBranches: 1, maxConcurrent: 1, maxRoundsPerBranch: 2, maxTotalCostUsd: 1, maxWallMs: 10_000 },
+    }, { agent: { session: { id: 'lead-ec12b' } } }) as { branches: Array<{ sessionId: string }> }
+    const exec = { agent: { session: { id: started.branches[0]!.sessionId } } }
+    const post = (args: unknown) => registry.get('prts_board_post')!.execute(args, exec)
+
+    // 1) 真实存在的 KB chunk 引用（带括号与裸 URI 均放行）
+    const ok1 = await post({
+      kind: 'finding',
+      title: 'wavelength found',
+      content: '587.6 nm',
+      evidenceRefs: ['[kb:kb://optics/spec-2026.md#chunk-0]'],
+    }) as { kind: string; evidenceRefs: string[] }
+    assert.equal(ok1.kind, 'finding')
+    assert.deepEqual(ok1.evidenceRefs, ['[kb:kb://optics/spec-2026.md#chunk-0]'])
+
+    const ok2 = await post({
+      kind: 'finding',
+      title: 'wavelength bare',
+      content: '587.6 nm',
+      evidenceRefs: ['kb://optics/spec-2026.md#chunk-0'],
+    }) as { kind: string; evidenceRefs: string[] }
+    assert.equal(ok2.kind, 'finding')
+
+    // 2) 不存在的 KB 分片必须被拒（禁伪造引用）
+    await assert.rejects(
+      post({ kind: 'finding', title: 'fake', content: 'fake', evidenceRefs: ['[kb:kb://optics/nonexistent.md#chunk-0]'] }),
+      /KB 分片不存在/,
+    )
+    await assert.rejects(
+      post({ kind: 'finding', title: 'fake-idx', content: 'fake', evidenceRefs: ['kb://optics/spec-2026.md#chunk-99'] }),
+      /KB 分片不存在/,
+    )
+
+    // 3) artifact_candidate 仍只允许工作区文件绝对路径，拒绝 KB 引用
+    await assert.rejects(
+      post({ kind: 'artifact_candidate', title: 'bad-kind', content: 'bad', evidenceRefs: ['[kb:kb://optics/spec-2026.md#chunk-0]'] }),
+      /绝对路径/,
+    )
+  } finally {
+    tools.dispose()
+    await runner.dispose()
+    kb.close()
+    store.close()
+    t.cleanup(ledger, authority)
+  }
+})
+
 test('EC13 wait 快照提供整合清单：产物 manifest、终态禁 prune 与证据/收尾契约', async () => {
   const t = makeTmp('prts-ec13-')
   const { workspace, dataRoot, ledger, authority, store, blackboard } = setupBase(t)

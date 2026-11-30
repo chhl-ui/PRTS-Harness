@@ -23,6 +23,7 @@ import {
   type ExplorationStore,
 } from '../exploration/index.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
+import type { EpisodeRecorder } from './episode-recorder.ts'
 import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
 import {
@@ -78,6 +79,7 @@ export interface OwnerMutateDeps {
   explorationRunner?: Pick<ExplorationRunner, 'steerBranch' | 'pruneBranch' | 'getRunStatus'>
   explorationStore?: ExplorationStore
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome' | 'recordTaskOutcome'>
+  episodeRecorder?: Pick<EpisodeRecorder, 'finalizeTaskOutcome'>
   workspace?: string
   dataRoot?: string
   currentSessionId(): string
@@ -235,6 +237,7 @@ export function createOwnerMutate(
           const ledger = requireLedger()
           const cur = requireTask(ledger, requireStr(args, 'taskId'))
           const task = ledger.cancel(OWNER, { id: cur.id, revision: resolveRevision(args, cur.revision) })
+          try { deps.episodeRecorder?.finalizeTaskOutcome(task.id, 'cancelled') } catch { /* 观测收敛失败不影响取消 */ }
           return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已取消 (cancelled, rev=${task.revision})`)
         }
         case 'task.accept': {
@@ -242,6 +245,7 @@ export function createOwnerMutate(
           const cur = requireTask(ledger, requireStr(args, 'taskId'))
           const task = ledger.ownerAccept({ id: cur.id, revision: resolveRevision(args, cur.revision) })
           try { deps.metaAssetInjection?.recordTaskOutcome(task.id, true, deps.currentSessionId()) } catch { /* 归因失败不影响验收 */ }
+          try { deps.episodeRecorder?.finalizeTaskOutcome(task.id, 'pass') } catch { /* 观测收敛失败不影响验收 */ }
           return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 已验收通过 (done, rev=${task.revision})`)
         }
         case 'task.reject': {
@@ -250,6 +254,7 @@ export function createOwnerMutate(
           const reason = requireStr(args, 'reason')
           const task = ledger.ownerReject({ id: cur.id, revision: resolveRevision(args, cur.revision) }, reason)
           try { deps.metaAssetInjection?.recordTaskOutcome(task.id, false, deps.currentSessionId()) } catch { /* 归因失败不影响驳回 */ }
+          try { deps.episodeRecorder?.finalizeTaskOutcome(task.id, 'fail') } catch { /* 观测收敛失败不影响驳回 */ }
           return commit(req, 'tasks', { task }, { task }, `任务「${task.title}」(${task.id}) 被验收驳回，退回 active（原因：${reason}）`)
         }
         case 'task.bind': {

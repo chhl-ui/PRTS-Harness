@@ -12,7 +12,7 @@
  * - 若所有候选均未通过 `cleanRoomVerdict === 'pass' && allArtifactsOk`，`recommendedBranchId` 保持 `undefined`（绝不矮子里拔高）。
  */
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { extname, isAbsolute, join, resolve } from 'node:path'
+import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import { verifyArtifact } from '../artifacts/index.ts'
 import { isWithin, realpathBestEffort, type Authority } from '../authority/index.ts'
 import type { Ledger, TaskId } from '../ledger/index.ts'
@@ -112,6 +112,31 @@ const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', '.prts-cache'])
 export const DEFAULT_VERIFIER_TIMEOUT_MS = 90_000
 /** 候选并行盲验缺省并发上限（本地单卡已实测三路会话重叠无 OOM）。 */
 export const DEFAULT_VERIFY_CONCURRENCY = 2
+/** 整合阶段为父会话保留的收尾窗（promote + claim_done）。 */
+export const DEFAULT_ADJUDICATE_CLOSING_RESERVE_MS = 25_000
+/** 墙钟极紧时给单个 verifier 的保底执行时间。 */
+export const MIN_ADJUDICATE_VERIFIER_TIMEOUT_MS = 15_000
+
+/**
+ * 墙钟自适应压缩单候选 Clean-Room Verifier 超时：
+ * 在剩余墙钟充裕时保持配置上限；临近截止时主动扣出收尾预留窗（默认 25s），
+ * 防止父会话死锁在 `adjudicate` 内来不及 `promote` + `claim_done`。
+ */
+export function resolveEffectiveVerifierTimeoutMs(opts: {
+  configuredTimeoutMs: number
+  remainingWallMs?: number
+  closingReserveMs?: number
+  minTimeoutMs?: number
+}): number {
+  const configured = Math.max(5_000, Math.floor(opts.configuredTimeoutMs))
+  if (opts.remainingWallMs === undefined || !Number.isFinite(opts.remainingWallMs)) {
+    return configured
+  }
+  const reserve = Math.max(0, Math.floor(opts.closingReserveMs ?? DEFAULT_ADJUDICATE_CLOSING_RESERVE_MS))
+  const minFloor = Math.min(configured, Math.max(5_000, Math.floor(opts.minTimeoutMs ?? MIN_ADJUDICATE_VERIFIER_TIMEOUT_MS)))
+  const available = Math.floor(opts.remainingWallMs) - reserve
+  return Math.min(configured, Math.max(minFloor, available))
+}
 
 function pathKey(p: string): string {
   const real = realpathBestEffort(p)
@@ -270,10 +295,13 @@ export async function adjudicateExplorationRun(
   const verify = deps.verifyFn ?? runCleanRoomVerification
   const parentSessionId = input.parentSessionId ?? run.parentSessionId
   const evaluatedAtMs = Date.now()
-  const verifierTimeoutMs = Math.max(
-    5_000,
-    Math.floor(deps.verifierTimeoutMs ?? deps.timeoutMs ?? DEFAULT_VERIFIER_TIMEOUT_MS),
-  )
+  const remainingWallMs = run.createdAtMs + run.budget.maxWallMs - evaluatedAtMs
+  const verifierTimeoutMs = deps.verifierTimeoutMs !== undefined
+    ? Math.max(5_000, Math.floor(deps.verifierTimeoutMs))
+    : resolveEffectiveVerifierTimeoutMs({
+        configuredTimeoutMs: deps.timeoutMs ?? DEFAULT_VERIFIER_TIMEOUT_MS,
+        remainingWallMs,
+      })
   const verifyConcurrency = Math.max(1, Math.floor(deps.verifyConcurrency ?? DEFAULT_VERIFY_CONCURRENCY))
 
   // Phase 1：逐候选做输入校验与结构自检（输入错误仍然 throw，不进入盲验阶段）。
@@ -361,6 +389,20 @@ export async function adjudicateExplorationRun(
       const p = prepared[idx]!
       if (p.artifactAbs.length === 0) {
         outcomes[idx] = { verdict: 'skipped', summary: 'no candidate artifacts supplied for clean-room verification' }
+        continue
+      }
+      if (!p.allArtifactsOk) {
+        const failedDetails = p.artifactChecks
+          .filter((c) => !c.ok)
+          .map((c) => `${basename(c.path)}: ${c.problems.join('; ')}`)
+          .join(' | ')
+        outcomes[idx] = {
+          verdict: 'fail',
+          summary: `结构校验失败，已跳过 Clean-Room 盲验：${failedDetails || 'artifact check failed'}`.slice(0, 400),
+        }
+        if (deps.metaAssetInjection?.recordBranchOutcome !== undefined) {
+          deps.metaAssetInjection.recordBranchOutcome(run.taskId, p.branch.branchId, false, parentSessionId)
+        }
         continue
       }
       try {

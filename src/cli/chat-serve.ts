@@ -196,6 +196,7 @@ handleMutate = createOwnerMutate({
   ...(app.explorationRunner === undefined ? {} : { explorationRunner: app.explorationRunner }),
   ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
   ...(app.metaAssetInjection === undefined ? {} : { metaAssetInjection: app.metaAssetInjection }),
+  ...(app.episodeRecorder === undefined ? {} : { episodeRecorder: app.episodeRecorder }),
   workspace,
   dataRoot,
   currentSessionId: () => currentSessionId,
@@ -217,6 +218,7 @@ handleVoiceBargeIn = (req) => {
 process.on('SIGINT', () => term.close())
 process.on('SIGTERM', () => term.close())
 
+let exitCode = 0
 try {
   const hint = describeOpenTasks(app.ledger)
   if (hint !== '') term.pushHostOutput(hint + '\n')
@@ -245,6 +247,9 @@ try {
     // `/exit` 或客户端断开都只结束本代：断开当前连接（幂等），回到 accept。
     term.endSession()
   }
+} catch (error) {
+  exitCode = 1
+  console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
 } finally {
   // 3) 退出顺序与启动相反：先撤端点，再关管道。
   try { rmSync(endpointPath, { force: true }) } catch { /* 已被删 */ }
@@ -269,3 +274,6 @@ try {
   control?.close()
   serveLogger.dispose()
 }
+// Windows 下 dsh-subprocess-local(useConptyDll:true) 的 node-pty 在 pwsh 退出后会滞留
+// ConoutConnection Worker 句柄导致事件循环不自然退出；释放完所有资源后显式退出。
+process.exit(exitCode)
