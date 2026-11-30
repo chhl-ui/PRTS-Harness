@@ -42,8 +42,8 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # 分层测试运行器（scripts/run-tests.mjs）：325 个测试文件（1690 用例）
-npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（315 个文件，1636 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：325 个测试文件（1697 用例）
+npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（316 个文件，1646 用例）
 npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
@@ -191,7 +191,7 @@ test\           325 个测试文件；test\support\ 是驱动、脚本化模型�
 
 ## 状态
 
-- **测试**：分层基线 **325 个测试文件 / 1690 用例**（2026-11-28：全量通过——`npm run test:unit` Tier 1 316 文件 1639 passed / 0 failed；原生 PowerShell 实测 `npm run test:os` Tier 2 9 文件 51 passed 与 `npm run verify:e10` 退出码 0；`npm run typecheck` 零错误）。
+- **测试**：分层基线 **325 个测试文件 / 1697 用例**（2026-11-30：`npm run test:unit` Tier 1 316 文件 1646 passed / 0 failed，含 `ER4–ER6` / `CR4` / `E2-6` / `E2-7` / `EC12b`；原生 PowerShell 实测 `npm run test:os` Tier 2 9 文件 51 passed 与 `npm run verify:e10` 退出码 0；`npm run typecheck` 零错误）。
 - **实现 vs 验收**：初版 17 项全部有实现；验收全过 9 项（含 V1-08 上下文）、机制级 1 项（V1-05）、部分 2 项、未验 5 项。V1-03/04/05 的盲评与打分经博士 2026-11-14 决定**暂不做**，按当前版本暂行冻结，**不记为通过**。逐项判据与证据见 `docs\TODO.md` §A。
 - **本机部署事实（2026-11-06 实测）**：K5 从未在 `C:\prts-data` 锚定——没有 manifest 文件、`core.sqlite` 无 `integrity.*` 事件、`prts chat` 不经过 Supervisor。要启用得先用 `prts upgrade --init` 做首次锚定（还要带 `--install-root` / `--manifest` / `--db` / `--spec` 四个参数），此后每次改 `src\` 都要重跑，且要有消费方给 `Supervisor.start` 传 `config.integrity` 才真的校验。在那之前「改 src 就要跑 upgrade」在本机不成立。
 - **沙箱默认**：代码默认 `PRTS_SANDBOX_BACKEND=local`；部署脚本 `prts-chat.cmd` 已设 `appcontainer`（部署层已切，代码默认未改）。
