@@ -126,11 +126,24 @@ export interface MetaAssetSnapshot {
   updatedAtMs: number
 }
 
+/** 从 `sourceRefs` 中提取合法的 `refines:<assetId>` 演进谱系引用（去重）。 */
+export function extractRefinedAssetIds(sourceRefs: readonly string[]): string[] {
+  const out = new Set<string>()
+  for (const raw of sourceRefs) {
+    if (typeof raw !== 'string' || !raw.startsWith('refines:')) continue
+    const id = raw.slice('refines:'.length).trim()
+    if (id !== '') out.add(id)
+  }
+  return [...out]
+}
+
 export interface StructuralSearchOptions {
   excludeDomains?: readonly string[]
   phases?: readonly AssetPhase[]
   kinds?: readonly AssetKind[]
   limit?: number
+  /** 可选原始查询文本：启用轻量结构标签 + 词法（ASCII 词元 + CJK 2-gram）混合召回。 */
+  queryText?: string
 }
 
 export interface StructuralSearchHit {
@@ -696,11 +709,15 @@ export class MetaAssetGraph {
   }
 
   /**
-   * 按去领域化问题结构标签检索（支持排除来源域验证跨领域迁移）。
+   * 按去领域化问题结构标签检索（支持排除来源域验证跨领域迁移）；
+   * 传入 `opts.queryText` 时自动启用轻量词法桥接（ASCII 词元 + CJK 2-gram），
+   * 不传时 100% 沿用精确结构标签 Jaccard。
    */
   searchByStructure(queryTags: readonly string[], opts: StructuralSearchOptions = {}): StructuralSearchHit[] {
     const qSet = new Set(queryTags.map((t) => t.trim().toLowerCase()).filter((t) => t !== ''))
-    if (qSet.size === 0) return []
+    const rawQueryText = opts.queryText?.trim() ?? ''
+    const qLex = rawQueryText === '' ? undefined : extractLexicalTerms(rawQueryText)
+    if (qSet.size === 0 && (qLex === undefined || qLex.size < 2)) return []
     const excluded = new Set((opts.excludeDomains ?? []).map((d) => d.trim().toLowerCase()).filter((d) => d !== ''))
     const allowedPhases = new Set<AssetPhase>(opts.phases ?? ['active', 'canary', 'observing'])
     const allowedKinds = opts.kinds === undefined ? undefined : new Set<AssetKind>(opts.kinds)
@@ -717,9 +734,28 @@ export class MetaAssetGraph {
       for (const t of qSet) {
         if (aSet.has(t)) inter += 1
       }
-      if (inter === 0) continue
       const union = qSet.size + aSet.size - inter
-      const similarity = union === 0 ? 0 : inter / union
+      const tagJaccard = inter === 0 || union === 0 ? 0 : inter / union
+
+      let similarity = tagJaccard
+      if (qLex !== undefined && qLex.size >= 2) {
+        const aLex = extractLexicalTerms(`${asset.title} ${asset.summary} ${asset.structuralTags.join(' ')}`)
+        let lexInter = 0
+        for (const term of qLex) {
+          if (aLex.has(term)) lexInter += 1
+        }
+        const lexSim = lexInter === 0 || aLex.size === 0 ? 0 : (2 * lexInter) / (qLex.size + aLex.size)
+        if (inter > 0) {
+          similarity = Math.min(1, Math.max(tagJaccard, 0.65 * tagJaccard + 0.35 * lexSim))
+        } else if (lexInter >= 2 && lexSim >= 0.08) {
+          similarity = 0.65 * lexSim
+        } else {
+          continue
+        }
+      } else if (inter === 0) {
+        continue
+      }
+
       const total = asset.successUses + asset.failureUses
       const successRate = total === 0 ? 0.5 : asset.successUses / total
       const score = similarity * (0.7 + 0.3 * successRate)
@@ -727,7 +763,25 @@ export class MetaAssetGraph {
     }
 
     hits.sort((a, b) => b.score - a.score || b.asset.updatedAtMs - a.asset.updatedAtMs)
-    return hits.slice(0, limit)
+
+    // 演进谱系抑制：若结果中已包含 active 的新版 v2（或得分不低于旧版的 canary v2），
+    // 则自动抑制其 `refines:<v1>` 指向的旧版，避免新旧版本同框冲突。
+    const scoreById = new Map(hits.map((h) => [h.asset.id, h.score]))
+    const suppressed = new Set<string>()
+    for (const h of hits) {
+      if (h.asset.phase !== 'active' && h.asset.phase !== 'canary') continue
+      for (const oldId of extractRefinedAssetIds(h.asset.sourceRefs)) {
+        if (oldId === h.asset.id) continue
+        if (h.asset.phase === 'active') {
+          suppressed.add(oldId)
+        } else {
+          const oldScore = scoreById.get(oldId)
+          if (oldScore !== undefined && h.score >= oldScore) suppressed.add(oldId)
+        }
+      }
+    }
+    const filtered = suppressed.size === 0 ? hits : hits.filter((h) => !suppressed.has(h.asset.id))
+    return filtered.slice(0, limit)
   }
 
   verifyChain(): ChainVerifyResult {
@@ -844,4 +898,30 @@ export class MetaAssetGraph {
       throw error
     }
   }
+}
+
+const LEX_EN_STOPWORDS: ReadonlySet<string> = new Set([
+  'the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'are', 'was', 'were',
+  'not', 'but', 'all', 'can', 'has', 'have', 'had', 'will', 'would', 'should', 'need',
+  'use', 'using', 'when', 'then', 'than', 'before', 'after', 'only', 'also', 'more',
+])
+
+const LEX_CJK_STOP_CHARS = /[的了是在和与及或把将被让给用对以从到按请帮我你他它这那个些什么怎么如何是否可以能够需要]/g
+
+/** 提取混合召回用的轻量词元集合（小写 ASCII 词元 + CJK 2-gram）。 */
+function extractLexicalTerms(text: string): Set<string> {
+  const out = new Set<string>()
+  const lower = text.toLowerCase()
+  for (const m of lower.matchAll(/[a-z0-9]{3,}/g)) {
+    const w = m[0]
+    if (!LEX_EN_STOPWORDS.has(w)) out.add(w)
+  }
+  const cjkCleaned = lower.replace(LEX_CJK_STOP_CHARS, ' ')
+  for (const m of cjkCleaned.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const run = m[0]
+    for (let i = 0; i < run.length - 1; i += 1) {
+      out.add(run.slice(i, i + 2))
+    }
+  }
+  return out
 }

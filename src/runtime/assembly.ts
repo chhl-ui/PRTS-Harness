@@ -80,6 +80,12 @@ export interface AssemblyDeps {
    * 抛错不得影响本轮装配。
    */
   onDelivered?: (chains: readonly string[], sessionId: string) => void
+  /**
+   * `skill` 与 `meta-asset` 两条流程建议链同时命中时的合并 token 上限。
+   * 仅当同一 step 两者并发存在且合计超限时触发，优先裁掉未经双门禁的旧 `skill` 链，
+   * 保留 `meta-asset` 链；单链存在时不触发。
+   */
+  advisoryMaxTokens?: number
   /** 裁剪顺序，低 → 高。默认 proactive 最先、memory 最后。 */
   dropOrder?: readonly string[]
   /** 走易失尾块通道（不写 session.v4.jsonl）的 Tier 3 链标识，默认 `DEFAULT_EPHEMERAL_CHAINS`。 */
@@ -286,6 +292,23 @@ export function attachAssembly(hookCtx: HookContext, deps: AssemblyDeps = {}): A
 
       let kept = entries
       const dropped: string[] = []
+      if (
+        deps.advisoryMaxTokens !== undefined
+        && Number.isFinite(deps.advisoryMaxTokens)
+        && deps.advisoryMaxTokens > 0
+      ) {
+        const hasSkill = kept.some((e) => e.chain === 'skill')
+        const hasMeta = kept.some((e) => e.chain === 'meta-asset')
+        if (hasSkill && hasMeta) {
+          const combined = kept
+            .filter((e) => e.chain === 'skill' || e.chain === 'meta-asset')
+            .reduce((n, e) => n + estimate(textOf(e.message)), 0)
+          if (combined > deps.advisoryMaxTokens) {
+            kept = kept.filter((e) => e.chain !== 'skill')
+            dropped.push('skill')
+          }
+        }
+      }
       const tier3CostOf = (list: typeof entries): number => list
         .filter((e) => e.chain !== undefined && e.chain !== 'tier1')
         .reduce((n, e) => n + estimate(textOf(e.message)), 0)

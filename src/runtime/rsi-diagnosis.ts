@@ -343,3 +343,129 @@ export function sweepMetaAssetMetabolism(
   }
   return { entries }
 }
+
+// ───────────────────────── 读时资产影响审计（with vs without） ─────────────────────────
+
+export interface AssetImpactBucket {
+  samples: number
+  passRate: number
+  avgWallMs: number
+  avgToolErrors: number
+  avgCostUsd: number
+}
+
+export type AssetImpactVerdict = 'helpful' | 'neutral' | 'suspect' | 'insufficient-data'
+
+export interface AssetImpactEntry {
+  assetId: string
+  title: string
+  kind: string
+  tier: string
+  phase: string
+  withAsset: AssetImpactBucket
+  withoutAsset: AssetImpactBucket
+  passRateDelta: number
+  avgWallMsDelta: number
+  avgWallMsDeltaPct: number
+  avgToolErrorsDelta: number
+  avgCostUsdDelta: number
+  verdict: AssetImpactVerdict
+  reason: string
+}
+
+export interface AssetImpactAuditReport {
+  analyzedEpisodes: number
+  skippedPrivate: number
+  skippedSealed: number
+  minSamples: number
+  assets: AssetImpactEntry[]
+}
+
+function summarizeBucket(eps: readonly EpisodeRecord[]): AssetImpactBucket {
+  const n = eps.length
+  if (n === 0) return { samples: 0, passRate: 0, avgWallMs: 0, avgToolErrors: 0, avgCostUsd: 0 }
+  const pass = eps.filter((e) => e.outcomeVerdict === 'pass').length
+  const wall = eps.reduce((s, e) => s + e.wallMs, 0) / n
+  const errs = eps.reduce((s, e) => s + e.toolErrors, 0) / n
+  const cost = eps.reduce((s, e) => s + e.costUsd, 0) / n
+  return {
+    samples: n,
+    passRate: Number((pass / n).toFixed(4)),
+    avgWallMs: Math.round(wall),
+    avgToolErrors: Number(errs.toFixed(3)),
+    avgCostUsd: Number(cost.toFixed(6)),
+  }
+}
+
+/**
+ * 读时资产影响审计（纯函数、零写入）：
+ * 强制排除 `privacyTier === 'private'` 与 Pool C 封印样本，
+ * 按「注入该资产」vs「未注入该资产」统计通过率、耗时、工具错误与费用差值。
+ */
+export function auditMetaAssetImpact(
+  assets: readonly MetaAssetSnapshot[],
+  episodes: readonly EpisodeRecord[],
+  opts: { minSamples?: number } = {},
+): AssetImpactAuditReport {
+  const minSamples = Math.max(1, Math.floor(opts.minSamples ?? 2))
+  const nonPrivate = episodes.filter((e) => e.privacyTier !== 'private')
+  const skippedPrivate = episodes.length - nonPrivate.length
+  const eps = nonPrivate.filter((e) => !isSealedPoolCRef(e.domain) && !isSealedPoolCRef(e.transcriptRef))
+  const skippedSealed = nonPrivate.length - eps.length
+
+  const out: AssetImpactEntry[] = []
+  for (const a of assets) {
+    const withEps = eps.filter((e) => e.injectedAssetIds.includes(a.id))
+    const withoutEps = eps.filter((e) => !e.injectedAssetIds.includes(a.id))
+    const w = summarizeBucket(withEps)
+    const wo = summarizeBucket(withoutEps)
+    const passRateDelta = Number((w.passRate - wo.passRate).toFixed(4))
+    const avgWallMsDelta = Math.round(w.avgWallMs - wo.avgWallMs)
+    const avgWallMsDeltaPct = wo.avgWallMs > 0
+      ? Number(((w.avgWallMs - wo.avgWallMs) / wo.avgWallMs).toFixed(4))
+      : 0
+    const avgToolErrorsDelta = Number((w.avgToolErrors - wo.avgToolErrors).toFixed(3))
+    const avgCostUsdDelta = Number((w.avgCostUsd - wo.avgCostUsd).toFixed(6))
+
+    let verdict: AssetImpactVerdict = 'neutral'
+    let reason = '观测指标与未注入对照基本持平'
+    if (w.samples < minSamples || wo.samples === 0) {
+      verdict = 'insufficient-data'
+      reason = `对照样本不足（with=${w.samples}, without=${wo.samples}, 需 >= ${minSamples}）`
+    } else if (passRateDelta <= -0.1 || avgWallMsDeltaPct >= 0.25 || avgToolErrorsDelta >= 0.5) {
+      verdict = 'suspect'
+      reason = `注入后表现疑似退化（pass ${(passRateDelta * 100).toFixed(1)}pp, wall ${(avgWallMsDeltaPct * 100).toFixed(1)}%, err ${avgToolErrorsDelta >= 0 ? '+' : ''}${avgToolErrorsDelta}）`
+    } else if (
+      passRateDelta >= 0.05
+      || (passRateDelta >= -0.02 && (avgWallMsDeltaPct <= -0.1 || avgToolErrorsDelta <= -0.25))
+    ) {
+      verdict = 'helpful'
+      reason = `注入后观测正向（pass ${passRateDelta >= 0 ? '+' : ''}${(passRateDelta * 100).toFixed(1)}pp, wall ${(avgWallMsDeltaPct * 100).toFixed(1)}%, err ${avgToolErrorsDelta}）`
+    }
+
+    out.push({
+      assetId: a.id,
+      title: a.title,
+      kind: a.kind,
+      tier: a.tier,
+      phase: a.phase,
+      withAsset: w,
+      withoutAsset: wo,
+      passRateDelta,
+      avgWallMsDelta,
+      avgWallMsDeltaPct,
+      avgToolErrorsDelta,
+      avgCostUsdDelta,
+      verdict,
+      reason,
+    })
+  }
+
+  return {
+    analyzedEpisodes: eps.length,
+    skippedPrivate,
+    skippedSealed,
+    minSamples,
+    assets: out,
+  }
+}

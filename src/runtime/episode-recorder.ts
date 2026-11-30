@@ -10,6 +10,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { extractStructuralQueryTags } from './meta-asset-inject.ts'
 
 export type EpisodePrivacyTier = 'benchmark' | 'synthetic' | 'private'
 export type EpisodeOutcomeVerdict = 'pass' | 'fail' | 'partial' | 'cancelled'
@@ -182,6 +183,13 @@ export class EpisodeStore {
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec(SCHEMA)
+    return new EpisodeStore(db)
+  }
+
+  /** 纯只读打开（绝不创建库、不切 WAL、不执行建表 DDL），适用于只读检查受保护目录。 */
+  static openReadOnly(dbPath: string): EpisodeStore {
+    if (typeof dbPath !== 'string' || dbPath === '') throw new Error('episodes dbPath must be non-empty string')
+    const db = new DatabaseSync(dbPath, { readOnly: true })
     return new EpisodeStore(db)
   }
 
@@ -479,7 +487,7 @@ export function attachEpisodeRecorder(deps: EpisodeRecorderDeps): EpisodeRecorde
         sessionId: sid,
         ...(task === undefined ? {} : { taskId: task.id }),
         domain: task === undefined ? 'unbound' : 'task',
-        structuralTags: [],
+        structuralTags: extractStructuralQueryTags('', task, [...st.errorCodes]),
         privacyTier: tier,
         ...(prev === undefined ? {} : { supersedesEpisodeId: prev }),
         modelProfileId: deps.modelProfileId,

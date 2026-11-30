@@ -45,11 +45,16 @@ import {
 } from '../bench/task-e2e-runner.ts'
 
 export {
+  auditMetaAssetImpact,
   diagnoseEpisodes,
   importBenchmarkReportAsEpisodes,
   isSealedPoolCRef,
   proposeDiagnosisAssets,
   sweepMetaAssetMetabolism,
+  type AssetImpactAuditReport,
+  type AssetImpactBucket,
+  type AssetImpactEntry,
+  type AssetImpactVerdict,
   type DiagnoseOptions,
   type DiagnosisItem,
   type DiagnosisLayer,
@@ -60,6 +65,12 @@ export {
   type SweepResult,
 } from '../runtime/rsi-diagnosis.ts'
 export { assertNotProtectedPath, loadFrozenDataset }
+export {
+  reflectEpisodesWithLlm,
+  type LlmReflectOptions,
+  type LlmReflectResult,
+  type ReflectGenerator,
+} from './llm-reflector.ts'
 
 const OWNER: AssetActor = { kind: 'owner' }
 

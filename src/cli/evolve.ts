@@ -2,7 +2,11 @@
  * `prts evolve`：Soft-RSI 离线闭环命令（owner 通道，设计稿 §3.4）。
  *
  *   prts evolve diagnose --data-root <d> [--import-report a.json[,b.json] --domain-prefix pilot[,batch2]]
- *                        [--propose] [--facts] [--json]
+ *                        [--deep] [--llm [--backend local|deepseek] [--allow-paid] [--max-budget-usd 0.05]
+ *                        [--max-proposals 3] [--base-url u] [--model m]] [--propose] [--facts] [--json]
+ *   prts evolve capture-private --data-root <src> [--out-data-root <dst>]
+ *                        [--only-repair-chains|--all-terminal] [--episode-ids a,b]
+ *                        [--domain owner-captured] [--dry-run] [--in-place] [--allow-protected] [--json]
  *   prts evolve run      --data-root <d> --asset <id> --frozen-dev <p> --frozen-holdout <p>
  *                        [--dev-prefix pilot] [--holdout-prefix batch2]
  *                        [--only-target ids] [--only-holdout ids] [--only-regression ids]
@@ -21,6 +25,7 @@
  *                        [--reject-on-fail] [--allow-paid] [--out receipt.json] [--json]
  *   prts evolve sweep    --data-root <d> [--dry-run] [--allow-protected] [--json]
  *   prts evolve status   --data-root <d> [--allow-protected] [--json]
+ *   prts evolve audit-assets --data-root <d> [--min-samples 2] [--allow-protected] [--json]
  *   prts evolve import-asset --data-root <d> --from-db <src.sqlite> --asset <id> [--as-canary] [--allow-protected] [--json]
  *   prts evolve propose-policy --data-root <d> --title <t> --policy-json <json-or-path> --domains <csv> [--summary <s>] [--json]
  *
@@ -34,11 +39,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { AuditLog } from '../audit/index.ts'
 import { verifyChainRows } from '../chain/index.ts'
 import { initCoreDb } from '../core/init.ts'
-import { createCostArbiter } from '../cost/index.ts'
+import { createCostArbiter, resolveActiveModelPrice } from '../cost/index.ts'
 import { ExplorationStore } from '../exploration/index.ts'
-import { MemoryStore } from '../memory/index.ts'
+import { MemoryStore, OpenAIGenerator } from '../memory/index.ts'
 import { EpisodeStore } from '../runtime/episode-recorder.ts'
+import { captureSanitizedPrivateEpisodes, DEFAULT_CAPTURED_DOMAIN } from '../runtime/episode-sanitize.ts'
 import { createLocalGpuMutex, resolveLocalGpuBackgroundSlots } from '../runtime/gpu-mutex.ts'
+import { loadApiKey } from './secret.ts'
 import {
   MetaAssetGraph,
   type AssetKind,
@@ -46,11 +53,13 @@ import {
   type CapabilityManifest,
   type EvolutionGateReceipt,
   type MetaAssetProposal,
+  type MetaAssetSnapshot,
 } from '../skills/meta-graph.ts'
 import { buildPolicyBundleProposal } from '../skills/policy-bundle.ts'
 import type { ReplaySample } from '../skills/evolution-gate.ts'
 import {
   assertNotProtectedPath,
+  auditMetaAssetImpact,
   createE2ESampleEvaluator,
   diagnoseEpisodes,
   diagnoseExplorationDeep,
@@ -60,10 +69,12 @@ import {
   loadFrozenDataset,
   loadBaselineFromReport,
   proposeDiagnosisAssets,
+  reflectEpisodesWithLlm,
   runDualPoolPolicyEvolutionCycle,
   runRsiEvolutionCycle,
   sweepMetaAssetMetabolism,
   type DeepDiagnosisReport,
+  type LlmReflectResult,
 } from '../evolve/rsi-cycle.ts'
 
 function opt(args: string[], name: string): string | undefined {
@@ -78,7 +89,7 @@ function emit(args: string[], data: unknown, human: string): void {
 }
 
 function usage(): number {
-  console.error('usage: prts evolve <diagnose|run|run-dual|sweep|status|import-asset|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
+  console.error('usage: prts evolve <diagnose|capture-private|audit-assets|run|run-dual|sweep|status|import-asset|propose-policy> --data-root <dir> ...（见 src/cli/evolve.ts 头注释）')
   return 2
 }
 
@@ -135,6 +146,76 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
           })
         : undefined
       const report = deepReport ?? diagnoseEpisodes(all)
+      let llmResult: LlmReflectResult | undefined
+      if (flag(args, '--llm')) {
+        const backend = (opt(args, '--backend') ?? 'local') as 'local' | 'deepseek'
+        if (backend !== 'local' && backend !== 'deepseek') {
+          console.error(`diagnose --llm: 不支持的 --backend=${backend}（仅支持 local|deepseek）`)
+          return 2
+        }
+        if (backend === 'deepseek' && !flag(args, '--allow-paid')) {
+          console.error('diagnose --llm: --backend deepseek 需要显式传入 --allow-paid')
+          return 2
+        }
+        const maxBudgetRaw = opt(args, '--max-budget-usd')
+        const maxBudgetUsd = maxBudgetRaw === undefined ? 0.05 : Number(maxBudgetRaw)
+        const maxProposalsRaw = opt(args, '--max-proposals')
+        const maxProposals = maxProposalsRaw === undefined ? 3 : Number(maxProposalsRaw)
+
+        let apiKey: string | undefined
+        if (backend === 'deepseek') {
+          const loaded = loadApiKey({
+            target: 'PRTS/DeepSeek',
+            keyFile: 'C:/prts-data/secrets/deepseek.key',
+            envName: 'DEEPSEEK_API_KEY',
+          })
+          if (loaded.key === undefined) {
+            console.error('diagnose --llm: 缺少 DeepSeek API Key（凭据管理器 PRTS/DeepSeek、DEEPSEEK_API_KEY 或 C:/prts-data/secrets/deepseek.key）')
+            return 1
+          }
+          apiKey = loaded.key
+        }
+
+        const baseUrl = opt(args, '--base-url')
+          ?? (backend === 'deepseek'
+            ? 'https://api.deepseek.com/v1'
+            : (process.env.PRTS_SUMMARY_BASE ?? 'http://127.0.0.1:18080/v1'))
+        const model = opt(args, '--model')
+          ?? (backend === 'deepseek'
+            ? 'deepseek-chat'
+            : (process.env.PRTS_SUMMARY_MODEL ?? 'sage-a1.5-q4'))
+        const generator = new OpenAIGenerator({
+          baseUrl,
+          model,
+          ...(apiKey === undefined ? {} : { apiKey }),
+          timeoutMs: 90_000,
+          maxTokens: 1200,
+          disableThinking: backend === 'local',
+        })
+
+        let existingAssets: MetaAssetSnapshot[] = []
+        if (existsSync(join(dataRoot, 'meta-assets.sqlite'))) {
+          const { graph, audit } = openGraph(dataRoot)
+          try { existingAssets = graph.list() } finally { graph.close(); audit.close() }
+        }
+
+        const arbiter = createCostArbiter({ lanes: { 'shadow-replay': { capUsd: maxBudgetUsd } } })
+        llmResult = await reflectEpisodesWithLlm({
+          episodes: all,
+          generator,
+          existingAssets,
+          excludeTitles: report.proposals.map((p) => p.title),
+          arbiter,
+          price: resolveActiveModelPrice(backend === 'local'),
+          maxBudgetUsd,
+          maxProposals,
+        })
+        if (llmResult.proposals.length > 0) {
+          report.items = [...report.items, ...llmResult.items]
+          report.proposals = [...report.proposals, ...llmResult.proposals]
+        }
+      }
+
       let proposed: string[] = []
       if (flag(args, '--propose')) {
         const { graph, audit } = openGraph(dataRoot)
@@ -148,8 +229,18 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
       const deepMeta = deepReport !== undefined
         ? ` | deep: runs=${deepReport.deepRunCount} skippedPrivate=${deepReport.skippedPrivateRuns} contrast=${deepReport.contrastPairs} deadEnds=${deepReport.deadEndCount}`
         : ''
-      emit(args, { imported, factsWritten: facts, deep, report, proposedAssetIds: proposed },
-        `episodes 导入 ${imported} 条，经验事实 ${facts} 条；诊断 ${report.episodeCount} 条（通过 ${report.passed} / 失败 ${report.failed}，跳过私有 ${report.skippedPrivate}${deepMeta}）\n`
+      const llmMeta = llmResult !== undefined
+        ? ` | llm(${llmResult.model}): called=${llmResult.llmCalled} pairs=${llmResult.contrastPairsAnalyzed} clusters=${llmResult.clustersAnalyzed} proposals=${llmResult.proposals.length} rejected=${llmResult.rejectedCount} tokens=${llmResult.inputTokens}/${llmResult.outputTokens} cost=$${llmResult.spentUsd.toFixed(4)}`
+        : ''
+      emit(args, {
+        imported,
+        factsWritten: facts,
+        deep,
+        ...(llmResult === undefined ? {} : { llm: llmResult }),
+        report,
+        proposedAssetIds: proposed,
+      },
+        `episodes 导入 ${imported} 条，经验事实 ${facts} 条；诊断 ${report.episodeCount} 条（通过 ${report.passed} / 失败 ${report.failed}，跳过私有 ${report.skippedPrivate}${deepMeta}${llmMeta}）\n`
         + `失败签名：${JSON.stringify(report.failureHistogram)}\n`
         + report.items.map((it) => `  [${it.layer}] ${it.title}（证据 ${it.evidence.length}）`).join('\n')
         + (proposed.length > 0 ? `\n已提交候选资产：${proposed.join(', ')}` : ''))
@@ -726,12 +817,156 @@ async function runDual(args: string[], dataRoot: string): Promise<number> {
   }
 }
 
+async function capturePrivate(args: string[], dataRoot: string): Promise<number> {
+  const srcDbPath = join(dataRoot, 'episodes.sqlite')
+  if (!existsSync(srcDbPath)) {
+    emit(args, {
+      domain: opt(args, '--domain') ?? DEFAULT_CAPTURED_DOMAIN,
+      scannedPrivate: 0,
+      selectedCount: 0,
+      repairChainCount: 0,
+      writtenCount: 0,
+      skippedExisting: 0,
+      dryRun: flag(args, '--dry-run'),
+      captured: [],
+    }, `未找到 episodes.sqlite（${srcDbPath}），无可采收记录`)
+    return 0
+  }
+
+  const dryRun = flag(args, '--dry-run')
+  const outRootArg = opt(args, '--out-data-root')
+  if (outRootArg !== undefined) {
+    assertNotProtectedPath(outRootArg)
+  }
+  const allowProtected = flag(args, '--allow-protected')
+  const inPlace = flag(args, '--in-place')
+  if (!dryRun && outRootArg === undefined && allowProtected && !inPlace) {
+    console.error('capture-private: 从受保护数据根采收时请指定隔离的 --out-data-root <dir>（或显式加 --dry-run / --in-place）')
+    return 2
+  }
+
+  const domain = opt(args, '--domain') ?? DEFAULT_CAPTURED_DOMAIN
+  const allTerminal = flag(args, '--all-terminal')
+  const episodeIds = csv(opt(args, '--episode-ids'))
+  const onlyRepairChains = flag(args, '--only-repair-chains')
+    ? true
+    : (allTerminal || episodeIds.length > 0 ? false : true)
+
+  const src = EpisodeStore.openReadOnly(srcDbPath)
+  let dst: EpisodeStore | undefined
+  try {
+    if (!dryRun) {
+      const targetDir = outRootArg ?? dataRoot
+      mkdirSync(targetDir, { recursive: true })
+      dst = EpisodeStore.open(join(targetDir, 'episodes.sqlite'))
+    }
+    const res = captureSanitizedPrivateEpisodes({
+      source: src,
+      ...(dst === undefined ? {} : { target: dst }),
+      domain,
+      onlyRepairChains,
+      allTerminal,
+      ...(episodeIds.length === 0 ? {} : { episodeIds }),
+      dryRun,
+    })
+    emit(
+      args,
+      res,
+      `私有脱敏采收（domain=${res.domain}, dryRun=${res.dryRun}）：扫描私有 ${res.scannedPrivate} 条，`
+      + `选中 ${res.selectedCount} 条（修复链 ${res.repairChainCount} 条），写入 ${res.writtenCount} 条，跳过已存在 ${res.skippedExisting} 条`,
+    )
+    return 0
+  } finally {
+    dst?.close()
+    src.close()
+  }
+}
+
+async function auditAssets(args: string[], dataRoot: string): Promise<number> {
+  // 纯只读审计：绝不在目标目录创建或修改 sqlite / WAL。
+  const assetsDbPath = join(dataRoot, 'meta-assets.sqlite')
+  const episodesDbPath = join(dataRoot, 'episodes.sqlite')
+  const minSamplesRaw = opt(args, '--min-samples')
+  const minSamples = minSamplesRaw === undefined ? 2 : Number(minSamplesRaw)
+
+  const assets: MetaAssetSnapshot[] = []
+  if (existsSync(assetsDbPath)) {
+    const db = new DatabaseSync(assetsDbPath, { readOnly: true })
+    try {
+      const hasTable = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='meta_assets'").get()
+      if (hasTable !== undefined) {
+        const rows = db.prepare('SELECT * FROM meta_assets ORDER BY created_at_ms ASC, asset_id ASC').all() as Array<Record<string, any>>
+        for (const r of rows) {
+          assets.push({
+            id: String(r.asset_id),
+            revision: Number(r.revision),
+            kind: r.kind as AssetKind,
+            tier: r.tier as AssetTier,
+            phase: r.phase,
+            title: String(r.title),
+            summary: String(r.summary),
+            structuralTags: JSON.parse(String(r.structural_tags_json ?? '[]')),
+            sourceDomains: JSON.parse(String(r.source_domains_json ?? '[]')),
+            steps: JSON.parse(String(r.steps_json ?? '[]')),
+            antipatterns: JSON.parse(String(r.antipatterns_json ?? '[]')),
+            canaryWindowRuns: Number(r.canary_window_runs ?? 3),
+            sourceRefs: JSON.parse(String(r.source_refs_json ?? '[]')),
+            proposedBy: JSON.parse(String(r.proposed_by_json ?? '{"kind":"owner"}')),
+            effectiveUses: Number(r.effective_uses ?? 0),
+            successUses: Number(r.success_uses ?? 0),
+            failureUses: Number(r.failure_uses ?? 0),
+            lastUsedAtMs: r.last_used_at_ms === null ? null : Number(r.last_used_at_ms),
+            createdAtMs: Number(r.created_at_ms ?? 0),
+            updatedAtMs: Number(r.updated_at_ms ?? 0),
+          })
+        }
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  let eps: ReturnType<EpisodeStore['list']> = []
+  if (existsSync(episodesDbPath)) {
+    const db = new DatabaseSync(episodesDbPath, { readOnly: true })
+    let hasTable = false
+    try {
+      hasTable = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='episodes'").get() !== undefined
+    } finally {
+      db.close()
+    }
+    if (hasTable) {
+      const store = EpisodeStore.openReadOnly(episodesDbPath)
+      try {
+        eps = store.list({ limit: 5000 })
+      } finally {
+        store.close()
+      }
+    }
+  }
+
+  const report = auditMetaAssetImpact(assets, eps, {
+    ...(Number.isFinite(minSamples) && minSamples >= 1 ? { minSamples } : {}),
+  })
+  emit(
+    args,
+    report,
+    `资产影响审计（非私有样本 ${report.analyzedEpisodes}，跳过私有 ${report.skippedPrivate}，跳过封印 ${report.skippedSealed}）：\n`
+    + (report.assets.length === 0
+      ? '  （无资产）'
+      : report.assets.map((a) =>
+        `  ${a.assetId} [${a.phase}/${a.verdict}] ${a.title} | with=${a.withAsset.samples} without=${a.withoutAsset.samples} | ${a.reason}`,
+      ).join('\n')),
+  )
+  return 0
+}
+
 export async function evolveCommand(args: string[]): Promise<number> {
   const sub = args[0]
   const dataRoot = opt(args, '--data-root')
   if (sub === undefined || dataRoot === undefined) return usage()
   const allowProtected = flag(args, '--allow-protected')
-  const ownerSafeSub = sub === 'status' || sub === 'sweep' || sub === 'import-asset'
+  const ownerSafeSub = sub === 'status' || sub === 'audit-assets' || sub === 'sweep' || sub === 'import-asset' || sub === 'capture-private'
   if (!(allowProtected && ownerSafeSub)) {
     assertNotProtectedPath(dataRoot)
   } else if (!existsSync(dataRoot)) {
@@ -739,6 +974,8 @@ export async function evolveCommand(args: string[]): Promise<number> {
     return 1
   }
   if (sub === 'status') return status(args, dataRoot)
+  if (sub === 'audit-assets') return auditAssets(args, dataRoot)
+  if (sub === 'capture-private') return capturePrivate(args, dataRoot)
   if (!allowProtected) {
     mkdirSync(dataRoot, { recursive: true })
   }

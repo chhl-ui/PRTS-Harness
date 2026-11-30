@@ -70,6 +70,11 @@ const KEYWORD_TAGS: ReadonlyArray<readonly [RegExp, string]> = [
   [/文献|综述|synthesis|literature/i, 'literature-synthesis'],
 ]
 
+/** 规范去领域化结构标签词表（供 LLM 反思器与运行时注入对齐使用）。 */
+export const CANONICAL_STRUCTURAL_TAGS: readonly string[] = [
+  ...new Set(KEYWORD_TAGS.map(([, tag]) => tag)),
+]
+
 /** 从用户消息、任务标题/目标、近期错误签名提取去领域化结构标签（小写、去重、稳定顺序）。 */
 export function extractStructuralQueryTags(
   text: string,
@@ -153,13 +158,18 @@ export function attachMetaAssetInjection(
         try { return deps.recentErrorTags?.(sessionId) ?? [] } catch { return [] }
       })()
       const tags = extractStructuralQueryTags(userText, task, errors)
-      if (tags.length === 0) return decision
+      const queryText = [userText, task?.title ?? '', task?.objective ?? '']
+        .map((s) => s.trim())
+        .filter((s) => s !== '')
+        .join('\n')
+      if (tags.length === 0 && queryText.length < 6) return decision
       if (task === undefined && userText.length < 4) return decision
 
       const hits = deps.graph.searchByStructure(tags, {
         phases: ['active', 'canary'],
         kinds: ['methodology', 'antipattern', 'skill'],
         limit,
+        ...(queryText === '' ? {} : { queryText }),
       }).filter((h) => h.similarity >= minSimilarity)
       if (hits.length === 0) return decision
 

@@ -11,7 +11,12 @@
  * 4. **自动新陈代谢**：根据观察窗表现、失败率与闲置时长建议 `promote` / `rollback` / `observe` / `retire`。
  */
 import type { CostArbiter } from '../cost/arbiter.ts'
-import type { EvolutionGateReceipt, MetaAssetSnapshot, ParetoMetricsSummary } from './meta-graph.ts'
+import {
+  extractRefinedAssetIds,
+  type EvolutionGateReceipt,
+  type MetaAssetSnapshot,
+  type ParetoMetricsSummary,
+} from './meta-graph.ts'
 
 export type ReplaySampleKind = 'target' | 'regression' | 'holdout'
 
@@ -530,5 +535,35 @@ export function evaluateAssetMetabolism(
       }
     }
   }
+
+  // 演进谱系自动退役：当软资产 v2 已处于 active 或本轮被建议 promote 为 active 时，
+  // 自动对其 `refines:<v1>` 指向的软资产旧版（active/observing/canary）发出 retire 建议；
+  // 绝不自动退役硬资产。
+  const byId = new Map(assets.map((a) => [a.id, a]))
+  const promotedIds = new Set(out.filter((r) => r.action === 'promote').map((r) => r.assetId))
+  const recIndexById = new Map(out.map((r, i) => [r.assetId, i]))
+  for (const succ of assets) {
+    if (succ.tier !== 'soft') continue
+    if (succ.phase !== 'active' && !promotedIds.has(succ.id)) continue
+    for (const oldId of extractRefinedAssetIds(succ.sourceRefs)) {
+      if (oldId === succ.id) continue
+      const old = byId.get(oldId)
+      if (old === undefined || old.tier !== 'soft') continue
+      if (old.phase !== 'active' && old.phase !== 'observing' && old.phase !== 'canary') continue
+      const rec: MetabolismRecommendation = {
+        assetId: oldId,
+        action: 'retire',
+        reason: `已被演进版本 ${succ.id} 取代，自动退役`,
+      }
+      const existingIdx = recIndexById.get(oldId)
+      if (existingIdx === undefined) {
+        recIndexById.set(oldId, out.length)
+        out.push(rec)
+      } else if (out[existingIdx]!.action !== 'retire') {
+        out[existingIdx] = rec
+      }
+    }
+  }
+
   return out
 }

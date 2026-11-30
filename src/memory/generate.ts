@@ -9,6 +9,7 @@
 export interface GeneratorUsage {
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
 }
 
 export interface TextGenerator {
@@ -133,6 +134,11 @@ export interface OpenAIGeneratorOptions {
    * 仍未停（2026-11-24 会话卡蒸馏），把整批任务拖死。结构化输出场景应显式给上限。
    */
   maxTokens?: number
+  /**
+   * 是否在请求体附带 `chat_template_kwargs: { enable_thinking: false }`。
+   * 默认 `true`（兼容本地 llama.cpp / Strata）；调用云端 DeepSeek / OpenAI API 时应传 `false`。
+   */
+  disableThinking?: boolean
 }
 
 /**
@@ -152,6 +158,7 @@ export class OpenAIGenerator implements TextGenerator {
   private readonly fetchImpl: typeof fetch
   private readonly apiKey: string | undefined
   private readonly maxTokens: number | undefined
+  private readonly disableThinking: boolean
 
   constructor(opts: OpenAIGeneratorOptions = {}) {
     // 不用参数属性：项目只允许可擦除语法（AGENTS.md「语法约束」）。
@@ -161,6 +168,7 @@ export class OpenAIGenerator implements TextGenerator {
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.apiKey = opts.apiKey
     this.maxTokens = opts.maxTokens
+    this.disableThinking = opts.disableThinking ?? true
   }
 
   async generate(prompt: string): Promise<string> {
@@ -189,7 +197,7 @@ export class OpenAIGenerator implements TextGenerator {
             // 与 OllamaGenerator 的 think:false 同一原因（2026-11-12 现场：
             // 事实抽取 prompt 烧了 8006 token 全在 reasoning_content，
             // 服务端 predict 上限截断后 content:null，抽取整条作废）。
-            chat_template_kwargs: { enable_thinking: false },
+            ...(this.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
           }),
           signal: ctrl.signal,
         })
@@ -205,7 +213,12 @@ export class OpenAIGenerator implements TextGenerator {
       if (!res.ok) throw new Error(`memory: openai generate HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
       const j = await res.json() as {
         choices?: Array<{ message?: { content?: unknown } }>
-        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }
+        usage?: {
+          prompt_tokens?: unknown
+          completion_tokens?: unknown
+          prompt_cache_hit_tokens?: unknown
+          prompt_tokens_details?: { cached_tokens?: unknown }
+        }
       }
       const content = j.choices?.[0]?.message?.content
       if (typeof content !== 'string') throw new Error('memory: openai generate 返回缺 choices[0].message.content')
@@ -217,16 +230,27 @@ export class OpenAIGenerator implements TextGenerator {
   }
 }
 
-/** OpenAI 兼容响应的 usage：`prompt_tokens` / `completion_tokens`，缺任一按无。 */
+/** OpenAI / DeepSeek 兼容响应的 usage：`prompt_tokens` / `completion_tokens` / 可选缓存命中。 */
 function openAiUsage(
-  u: { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined,
+  u: {
+    prompt_tokens?: unknown
+    completion_tokens?: unknown
+    prompt_cache_hit_tokens?: unknown
+    prompt_tokens_details?: { cached_tokens?: unknown }
+  } | undefined,
 ): GeneratorUsage | undefined {
   if (u === undefined) return undefined
   const i = u.prompt_tokens
   const o = u.completion_tokens
   if (typeof i !== 'number' || typeof o !== 'number') return undefined
   if (!Number.isFinite(i) || !Number.isFinite(o) || i < 0 || o < 0) return undefined
-  return { inputTokens: i, outputTokens: o }
+  const rawCache = u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens
+  const cacheReadTokens = typeof rawCache === 'number' && Number.isFinite(rawCache) && rawCache >= 0
+    ? rawCache
+    : undefined
+  return cacheReadTokens === undefined
+    ? { inputTokens: i, outputTokens: o }
+    : { inputTokens: i, outputTokens: o, cacheReadTokens }
 }
 
 /**

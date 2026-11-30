@@ -12,7 +12,7 @@
  */
 import type { CostArbiter } from '../cost/arbiter.ts'
 import type { CostStore } from '../cost/types.ts'
-import type { MetaAssetGraph } from '../skills/meta-graph.ts'
+import type { MetaAssetGraph, MetaAssetProposal, MetaAssetSnapshot } from '../skills/meta-graph.ts'
 import {
   diagnoseEpisodes,
   proposeDiagnosisAssets,
@@ -20,13 +20,19 @@ import {
   type DiagnosisReport,
   type SweepResult,
 } from './rsi-diagnosis.ts'
-import type { EpisodeStore } from './episode-recorder.ts'
+import type { EpisodeRecord, EpisodeStore } from './episode-recorder.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
 import { startOfLocalMonth } from './hybrid-router.ts'
 
 export const DEFAULT_EVOLUTION_MONTHLY_CAP_USD = 5
 export const DEFAULT_EVOLUTION_IDLE_MS = 15_000
+export const DEFAULT_LLM_REFLECT_INTERVAL_MS = 6 * 3_600_000
 export const EVOLUTION_DISPOSE_WAIT_MS = 5_000
+
+export interface IdleLlmReflectResult {
+  proposals: readonly MetaAssetProposal[]
+  spentUsd?: number
+}
 
 export interface EvolutionSchedulerDeps {
   metaAssets: MetaAssetGraph
@@ -39,6 +45,14 @@ export interface EvolutionSchedulerDeps {
   monthlyCapUsd?: number
   idleMs?: number
   proposeOnIdle?: boolean
+  /** 可选空闲 LLM 反事实反思回调（依赖注入以保持 `src/runtime/` 零反向环依赖）。 */
+  llmReflect?: (
+    episodes: readonly EpisodeRecord[],
+    existingAssets: readonly MetaAssetSnapshot[],
+    signal: AbortSignal,
+  ) => Promise<IdleLlmReflectResult>
+  /** 空闲 LLM 反思最小冷却间隔（毫秒，默认 6 小时）。 */
+  minLlmIntervalMs?: number
   onCandidateReady?: (report: DiagnosisReport, signal: AbortSignal) => Promise<void> | void
   now?: () => number
   log?: (msg: string) => void
@@ -48,10 +62,13 @@ export interface EvolutionSchedulerStats {
   runs: number
   sweepsApplied: number
   proposalsCreated: number
+  llmReflectRuns: number
+  llmReflectProposals: number
   gpuDeferred: number
   workDeferred: number
   budgetSkipped: number
   lastRunAtMs: number | null
+  lastLlmReflectAtMs: number | null
   lastError: string | null
   running: boolean
 }
@@ -66,11 +83,13 @@ export function attachEvolutionScheduler(deps: EvolutionSchedulerDeps): Evolutio
   const now = deps.now ?? Date.now
   const monthlyCapUsd = deps.monthlyCapUsd ?? DEFAULT_EVOLUTION_MONTHLY_CAP_USD
   const idleMs = deps.idleMs ?? DEFAULT_EVOLUTION_IDLE_MS
+  const minLlmIntervalMs = Math.max(0, deps.minLlmIntervalMs ?? DEFAULT_LLM_REFLECT_INTERVAL_MS)
   const log = deps.log ?? ((m: string) => console.error(m))
 
   const stats: EvolutionSchedulerStats = {
-    runs: 0, sweepsApplied: 0, proposalsCreated: 0, gpuDeferred: 0, workDeferred: 0, budgetSkipped: 0,
-    lastRunAtMs: null, lastError: null, running: false,
+    runs: 0, sweepsApplied: 0, proposalsCreated: 0, llmReflectRuns: 0, llmReflectProposals: 0,
+    gpuDeferred: 0, workDeferred: 0, budgetSkipped: 0,
+    lastRunAtMs: null, lastLlmReflectAtMs: null, lastError: null, running: false,
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -143,6 +162,27 @@ export function attachEvolutionScheduler(deps: EvolutionSchedulerDeps): Evolutio
         const created = proposeDiagnosisAssets(deps.metaAssets, diag.proposals)
         stats.proposalsCreated += created.length
       }
+
+      if (
+        deps.llmReflect !== undefined
+        && eps.length > 0
+        && !activeAbort.signal.aborted
+        && (stats.lastLlmReflectAtMs === null || nowMs - stats.lastLlmReflectAtMs >= minLlmIntervalMs)
+      ) {
+        stats.lastLlmReflectAtMs = nowMs
+        stats.llmReflectRuns += 1
+        const reflected = await deps.llmReflect(eps, deps.metaAssets.list(), activeAbort.signal)
+        if (typeof reflected.spentUsd === 'number' && Number.isFinite(reflected.spentUsd) && reflected.spentUsd > 0) {
+          lease?.recordUsd(reflected.spentUsd)
+        }
+        const softOnly = reflected.proposals.filter((p) => p.tier === undefined || p.tier === 'soft')
+        if (deps.proposeOnIdle === true && softOnly.length > 0) {
+          const created = proposeDiagnosisAssets(deps.metaAssets, softOnly)
+          stats.proposalsCreated += created.length
+          stats.llmReflectProposals += created.length
+        }
+      }
+
       if (deps.onCandidateReady !== undefined && !activeAbort.signal.aborted) {
         await deps.onCandidateReady(diag, activeAbort.signal)
       }

@@ -505,6 +505,7 @@ async function wireBootedRuntime(params: {
           usedTokens: stepCtx.usedTokens,
         }),
       }),
+      advisoryMaxTokens: 800,
       estimateTier0Tokens: () => {
         const personaChars = (() => {
           try { return persona?.renderPrefix()?.length ?? 0 } catch { return 0 }
