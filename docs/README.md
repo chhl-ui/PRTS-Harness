@@ -13,6 +13,7 @@
 
 - [`guides/sandbox-and-owner-channel.md`](guides/sandbox-and-owner-channel.md) — AppContainer 沙箱（U3 / K2b）、`.git` 只读保护、`pwsh.exe` 迁移、所有者命名管道与 E10 验收边界
 - [`guides/wiring-and-runtime.md`](guides/wiring-and-runtime.md) — 工具面、K1/K2a 接线、费用/探活/压缩预算、本地模型、模块耦合、K6 集成与探索引擎（Stage E0–E3）约束
+- [`guides/architecture-weight-profile.md`](guides/architecture-weight-profile.md) — 整体架构“重量”分布基线（双仓 LOC、SQLite 体积、Tier 0/3 上下文税、本机单卡并发上限与可复现重采样命令）
 
 ## 3. 账本、挂账与归档
 
