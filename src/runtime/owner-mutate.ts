@@ -25,6 +25,7 @@ import {
 import type { BackgroundActorPool } from './background-actors.ts'
 import type { EpisodeRecorder } from './episode-recorder.ts'
 import type { MetaAssetInjection } from './meta-asset-inject.ts'
+import type { RouteController, RouteMode } from './route-controller.ts'
 import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
 import {
   ownerMutateErrorPush,
@@ -80,6 +81,7 @@ export interface OwnerMutateDeps {
   explorationStore?: ExplorationStore
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome' | 'recordTaskOutcome'>
   episodeRecorder?: Pick<EpisodeRecorder, 'finalizeTaskOutcome'>
+  routeController?: Pick<RouteController, 'setMode' | 'snapshot' | 'maybeFallback'>
   workspace?: string
   dataRoot?: string
   currentSessionId(): string
@@ -477,6 +479,35 @@ export function createOwnerMutate(
             ? `已切换模型预设为「${nextProfile.label}」(需重启服务生效)`
             : `已切换模型路由为 ${targetModel} / 思考「${EFFORT_LABEL[targetEffort] ?? targetEffort}」(下一轮生效)`
           return commit(req, 'model', payload, payload, receipt)
+        }
+        case 'model.route': {
+          if (deps.routeController === undefined) {
+            throw mutateError('unavailable', '路由控制器未配置')
+          }
+          const modeRaw = requireStr(args, 'mode').toLowerCase()
+          if (modeRaw !== 'auto' && modeRaw !== 'local' && modeRaw !== 'cloud') {
+            throw mutateError('bad-request', `未知路由模式：${modeRaw}（可选 auto / local / cloud）`)
+          }
+          const sid = deps.currentSessionId()
+          const agent = deps.agents?.get?.(sid)
+          const res = deps.routeController.setMode(sid, modeRaw as RouteMode, agent)
+          if (!res.ok) {
+            throw mutateError('bad-request', res.message)
+          }
+          const activeProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
+            ? readProfile(deps.dataRoot)
+            : resolveProfile('deepseek')
+          const cur = agent?.model?.current?.()
+          const payload = {
+            profile: activeProfile.id,
+            profileLabel: activeProfile.label,
+            contextWindow: activeProfile.contextWindow,
+            model: res.snapshot.model,
+            reasoningEffort: cur?.reasoningEffort ?? 'high',
+            needsRestart: false,
+            routing: res.snapshot,
+          }
+          return commit(req, 'model', payload, payload, res.message)
         }
         case 'bg.cancel': {
           if (deps.backgroundActors === undefined) throw mutateError('unavailable', '后台 Actor 池未配置')

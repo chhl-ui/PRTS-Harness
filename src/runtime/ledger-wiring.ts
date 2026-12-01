@@ -27,6 +27,8 @@ export interface LedgerHooksDeps {
   authority: Pick<Authority, 'auditLog'>
   cost?: CostStore
   costPrice: PriceTable
+  /** 可选：按会话实时路由返回单价（本地 `$0` / 云端官方价），缺省回落 `costPrice`。 */
+  priceForSession?: (sessionId: string) => PriceTable
   /** 连续报错软提示阈值（L2 PolicyBundle 可调，L0 硬边界 2..6；默认 3）。 */
   loopHintErrorThreshold?: number
   /** 用量旁路观测（P1-b：同步 cacheReadTokens 给 Context Manifest），抛错自吞。 */
@@ -202,9 +204,14 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
         ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
         ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
       }
-      const usd = priceOf(usage, costPrice)
-      cost?.record({ kind: 'model', ...usage, usd })
       const sessionId = sessionOf(payload)
+      const activePrice = sessionId !== undefined && deps.priceForSession !== undefined
+        ? (() => {
+            try { return deps.priceForSession!(sessionId) } catch { return costPrice }
+          })()
+        : costPrice
+      const usd = priceOf(usage, activePrice)
+      cost?.record({ kind: 'model', ...usage, usd })
       if (sessionId !== undefined) {
         try {
           deps.onUsage?.({ sessionId, ...usage })

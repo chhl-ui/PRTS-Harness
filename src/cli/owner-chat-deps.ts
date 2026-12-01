@@ -41,6 +41,7 @@ import type { WakeClock } from '../runtime/wake-clock.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { CostCapConfig } from '../cost/gate.ts'
 import type { ModelBackendStatus } from '../runtime/model-probe.ts'
+import type { RouteController } from '../runtime/route-controller.ts'
 
 /** builder 需要的运行时句柄子集；`startRuntime()` 的返回值结构上满足它。 */
 export interface OwnerChatApp {
@@ -55,6 +56,7 @@ export interface OwnerChatApp {
   authority?: Authority
   approvalBridge?: ApprovalBridge
   backgroundActors?: BackgroundActorPool
+  routeController?: RouteController
   draftTaskForSession?: (sessionId: string) => unknown
   /** V1-16：`/cost` 的观察位与额度闸门（运行时打不开费用库时为 undefined）。 */
   cost?: CostStore
@@ -144,12 +146,16 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     authority: app.authority,
     approvalBridge: app.approvalBridge,
     backgroundActors: app.backgroundActors,
+    ...(app.routeController === undefined ? {} : { routeController: app.routeController }),
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
-    ...(app.metaAssetInjection === undefined && app.episodeRecorder === undefined ? {} : {
+    ...(app.metaAssetInjection === undefined && app.episodeRecorder === undefined && app.routeController === undefined ? {} : {
       onTaskOutcome: (taskId: string, success: boolean, sid?: string) => {
         try { app.metaAssetInjection?.recordTaskOutcome(taskId, success, sid) } catch { /* 归因失败不影响裁决 */ }
         try { app.episodeRecorder?.finalizeTaskOutcome(taskId, success ? 'pass' : 'fail') } catch { /* 黑匣子收敛失败不影响裁决 */ }
+        if (sid !== undefined) {
+          try { app.routeController?.maybeFallback(sid) } catch { /* 路由回落失败不影响裁决 */ }
+        }
       },
     }),
     onSessionChange,

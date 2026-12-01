@@ -123,6 +123,12 @@ import {
 } from './episode-recorder.ts'
 import { attachEvolutionScheduler, type EvolutionScheduler } from './evolution-scheduler.ts'
 import { createHybridRouter, resolveHybridRouteConfig, type HybridRouter } from './hybrid-router.ts'
+import { attachRouteController, type RouteController } from './route-controller.ts'
+import {
+  registerComplementaryRouteProviders,
+  resolveCloudApiKey,
+  resolveRouteEndpoints,
+} from './route-providers.ts'
 import {
   attachMetaAssetInjection,
   enforceSentinelCanaryRollback,
@@ -188,6 +194,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   draftTaskForSession(sessionId: string): TaskId | undefined
   memoryScheduler?: MemoryScheduler
   hybridRouter: HybridRouter
+  routeController: RouteController
   evolutionScheduler?: EvolutionScheduler
   clock?: WakeClock
   cost?: CostStore
@@ -216,7 +223,10 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
 }> {
   const preflight = await runBootPreflight(o)
   let activeThinkingPolicy: LocalThinkingPolicy | undefined
-  const disposeSseCompat = installAnthropicSseCompat(process.env.DEEPSEEK_BASE_URL, {
+  const localSseBaseUrl = isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL)
+    ? process.env.DEEPSEEK_BASE_URL
+    : (process.env.PRTS_LOCAL_BASE_URL ?? 'http://127.0.0.1:18080')
+  const disposeSseCompat = installAnthropicSseCompat(localSseBaseUrl, {
     getThinkingPolicy: () => activeThinkingPolicy,
   })
   try {
@@ -312,6 +322,16 @@ async function wireBootedRuntime(params: {
   const activeProfile = readProfileIfPresent(o.dataRoot)
   const costPrice = resolveActiveModelPrice(Boolean(activeProfile && activeProfile.placeholderKey !== ''))
   const isLocalModel = isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL)
+  const routeEndpoints = resolveRouteEndpoints({ primaryIsLocal: isLocalModel })
+  const getCloudApiKey = (): string | undefined => resolveCloudApiKey({
+    dataRoot: o.dataRoot,
+    ...(o.credentials === undefined ? {} : { credentials: o.credentials }),
+  })
+  registerComplementaryRouteProviders(ctx, {
+    endpoints: routeEndpoints,
+    getCloudApiKey,
+  })
+  let routeControllerRef: RouteController | undefined
   let episodeRecorder: EpisodeRecorder | undefined
 
   const explorationBlackboard = explorationStore === undefined
@@ -392,11 +412,12 @@ async function wireBootedRuntime(params: {
     authority,
     cost,
     costPrice,
+    priceForSession: (sid) => routeControllerRef?.priceForSession(sid) ?? costPrice,
     loopHintErrorThreshold: policyBundle.loopHintErrorThreshold,
     onUsage: (u) => {
       if (u.cacheReadTokens !== undefined) lastCacheReadBySession.set(u.sessionId, u.cacheReadTokens)
       if (explorationRunner !== undefined && explorationRunner.isExplorationSession(u.sessionId)) {
-        const usd = priceOf(u, costPrice)
+        const usd = priceOf(u, routeControllerRef?.priceForSession(u.sessionId) ?? costPrice)
         if (usd > 0) explorationRunner.recordBranchUsage(u.sessionId, usd)
       }
     },
@@ -1064,20 +1085,40 @@ async function wireBootedRuntime(params: {
   if (loopHint !== undefined) disposables.add('hooks', () => loopHint.dispose(), 'loopHint')
 
   const hybridRouter = createHybridRouter({
-    config: resolveHybridRouteConfig({
-      ...(policyBundle.hybridEscalation === undefined ? {} : { policy: policyBundle.hybridEscalation }),
-    }),
+    config: {
+      ...resolveHybridRouteConfig({
+        ...(policyBundle.hybridEscalation === undefined ? {} : { policy: policyBundle.hybridEscalation }),
+        defaultEnabled: isLocalModel,
+      }),
+      localModel: routeEndpoints.localModel,
+      cloudModel: routeEndpoints.cloudModel,
+    },
     ...(cost === undefined ? {} : { cost }),
     arbiter,
-    hasCloudKey: () => typeof o.credentials?.DEEPSEEK_API_KEY === 'string'
-      && o.credentials.DEEPSEEK_API_KEY.trim() !== ''
-      && !isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL),
+    hasCloudKey: () => getCloudApiKey() !== undefined,
   })
-  const detachHybridToolListener = events?.on('tools/result', ((execution: unknown, result: unknown) => {
-    const sid = (execution as { agent?: { session?: { id?: string } } } | undefined)?.agent?.session?.id ?? ''
-    if (sid !== '') hybridRouter.recordToolOutcome(sid, (result as { isError?: boolean } | undefined)?.isError !== true)
-  }) as never)
-  disposables.add('hooks', detachHybridToolListener, 'detachHybridToolListener')
+  const routeController = attachRouteController({
+    endpoints: routeEndpoints,
+    hybridRouter,
+    hasCloudKey: () => getCloudApiKey() !== undefined,
+    taskForSession: (sid) => ledger.taskForSession(sid),
+    getAgent: (sid) => {
+      try {
+        const agents = ctx.get('agents') as { get?(id: string): unknown } | undefined
+        return agents?.get?.(sid) as Parameters<RouteController['setMode']>[2]
+      } catch {
+        return undefined
+      }
+    },
+    onRouteNotice: (sid, notice) => {
+      console.error(`[prts] ${notice}`)
+      ownerUiReceipts.enqueue(sid, notice)
+    },
+    ...(events === undefined ? {} : { events }),
+    ctx: ctx as unknown as { on(name: string, fn: (...args: unknown[]) => void): () => void },
+  })
+  routeControllerRef = routeController
+  disposables.add('hooks', () => routeController.dispose(), 'routeController')
 
   const evolutionScheduler = (
     metaAssets !== undefined
@@ -1214,6 +1255,7 @@ async function wireBootedRuntime(params: {
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
     memoryScheduler,
     hybridRouter,
+    routeController,
     evolutionScheduler,
     clock,
     cost,

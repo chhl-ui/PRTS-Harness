@@ -179,6 +179,7 @@ handleQuery = createOwnerQuery({
   backgroundActors: app.backgroundActors,
   ...(app.explorationRunner === undefined ? {} : { explorationRunner: app.explorationRunner }),
   ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
+  routeController: app.routeController,
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
@@ -197,6 +198,7 @@ handleMutate = createOwnerMutate({
   ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
   ...(app.metaAssetInjection === undefined ? {} : { metaAssetInjection: app.metaAssetInjection }),
   ...(app.episodeRecorder === undefined ? {} : { episodeRecorder: app.episodeRecorder }),
+  routeController: app.routeController,
   workspace,
   dataRoot,
   currentSessionId: () => currentSessionId,

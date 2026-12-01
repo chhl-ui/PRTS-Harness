@@ -130,6 +130,7 @@ export type OwnerMutateOp =
   | 'device.safe-reset'
   | 'model.select'
   | 'model.effort'
+  | 'model.route'
   | 'bg.cancel'
   | 'bg.resume'
   | 'run.steer'

@@ -39,12 +39,13 @@ import type { WakeClock } from '../runtime/wake-clock.ts'
 import { checkCostGate, type CostCapConfig } from '../cost/gate.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { ModelBackendStatus } from '../runtime/model-probe.ts'
+import type { RouteController } from '../runtime/route-controller.ts'
 import { stallProbeMessage } from '../runtime/model-probe.ts'
 import {
   runCorrect, runForget, runForgetSession, runIntent, runMemoryFind, runSessionsPrune,
 } from './commands/memory-commands.ts'
 import {
-  runClock, runCost, runEffort, runModel, runPersona, runSandbox,
+  runClock, runCost, runEffort, runModel, runPersona, runRoute, runSandbox,
 } from './commands/system-commands.ts'
 import { runSkill } from './commands/skill-command.ts'
 import {
@@ -157,6 +158,8 @@ export interface ChatDeps {
   approvalBridge?: ApprovalBridge
   /** ADR-04 后台 Actor 池：`/dispatch --bg` 与 `/bg` 使用。 */
   backgroundActors?: BackgroundActorPool
+  /** 云端/本地双端点热切与混合路由控制器（`/route` 使用）。 */
+  routeController?: RouteController
   /**
    * `/dispatch` 的分派参数（Router 侧一次性分派，worker 只回摘要）。
    * 未提供时该命令明确报不可用——不静默忽略，也不猜 provider/model。
@@ -622,6 +625,16 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       // ---- 思考强度热切（off/low/high/max；下一轮生效）----
       if (line === '/effort' || line.startsWith('/effort ')) {
         await runEffort(deps, agent as Parameters<typeof runEffort>[1], line.slice('/effort'.length).trim())
+        continue
+      }
+      // ---- 云端/本地双端点路由热切（auto/local/cloud/status；免重启）----
+      if (line === '/route' || line.startsWith('/route ')) {
+        await runRoute(
+          deps,
+          agent as Parameters<typeof runRoute>[1],
+          sessionId,
+          line.slice('/route'.length).trim(),
+        )
         continue
       }
       // ---- 沙箱三档切换（仅可查看 / 工作区内修改 / 完全权限）----

@@ -40,6 +40,7 @@ import type { CostStore } from '../cost/types.ts'
 import type { KbStore } from '../kb/index.ts'
 import { buildTrialReport } from './trial-report.ts'
 import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
+import type { RouteController } from './route-controller.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
@@ -86,6 +87,8 @@ export interface OwnerQueryDeps {
   /** Stage E1/E3 多分支探索编排器与状态库（只读列表与黑板详情）。 */
   explorationRunner?: Pick<ExplorationRunner, 'listRuns' | 'getRunStatus' | 'hasActiveRun'>
   explorationStore?: Pick<ExplorationStore, 'listBoardEntries'>
+  /** S2 云端 / 本地混合路由控制器（只读快照）。 */
+  routeController?: Pick<RouteController, 'snapshot'>
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -186,10 +189,12 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
         const activeProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
           ? readProfile(deps.dataRoot)
           : resolveProfile('deepseek')
-        const agent = deps.agents?.get?.(deps.currentSessionId())
+        const sid = deps.currentSessionId()
+        const agent = deps.agents?.get?.(sid)
         const currentSel = agent?.model?.current?.()
         const model = currentSel?.model
           ?? (activeProfile.model !== '' ? activeProfile.model : (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'))
+        const routing = deps.routeController?.snapshot(sid)
         return Promise.resolve(queryResultPush(id, req.what, {
           profile: activeProfile.id,
           profileLabel: activeProfile.label,
@@ -198,6 +203,7 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           model,
           reasoningEffort: currentSel?.reasoningEffort ?? 'high',
           efforts: ['off', 'low', 'high', 'max'],
+          ...(routing === undefined ? {} : { routing }),
         }))
       }
       case 'kb': {

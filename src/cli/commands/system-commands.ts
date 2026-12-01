@@ -7,6 +7,7 @@ import { renderCostReport, startOfLocalDay } from '../../cost/gate.ts'
 import { consolidationPriceFromEnv, priceFromEnv } from '../../cost/pricing.ts'
 import { resolveFactMinImportance } from '../../memory/index.ts'
 import { listSelectableProfiles, readProfile, writeProfile } from '../../runtime/model-profile.ts'
+import type { RouteMode } from '../../runtime/route-controller.ts'
 import type { WakeClock } from '../../runtime/wake-clock.ts'
 import type { ChatDeps } from '../chat.ts'
 
@@ -163,6 +164,50 @@ export async function runEffort(
     reasoningEffort: target,
   })
   deps.out(`[prts] 已切换思考强度：${target}（下一轮生效）\n`)
+  deps.onIdle?.()
+}
+
+/** `/route [auto|local|cloud|status]`：云端/本地双端点热切与混合路由观测（免重启）。 */
+export async function runRoute(
+  deps: ChatDeps,
+  agent: {
+    session?: { id?: string }
+    model?: {
+      current?(): { provider: string; model: string; reasoningEffort?: string } | undefined
+      select?(sel: { provider: string; model: string; reasoningEffort?: string }): void
+    }
+  },
+  sessionId: string,
+  arg: string,
+): Promise<void> {
+  const ctrl = deps.routeController
+  if (ctrl === undefined) {
+    deps.out('[prts] 当前运行未启用双端点路由控制器\n')
+    deps.onIdle?.()
+    return
+  }
+  const cmd = arg.trim().toLowerCase()
+  if (cmd === '' || cmd === 'status') {
+    const snap = ctrl.snapshot(sessionId)
+    const targetText = snap.activeTarget === 'cloud'
+      ? `云端 (${snap.provider}/${snap.model})${snap.escalated ? ' [自动升云]' : ''}`
+      : `本地 (${snap.provider}/${snap.model})`
+    deps.out(`[prts] 路由模式：${snap.mode} | 当前生效：${targetText}\n`)
+    deps.out(
+      `[prts] 云端 Key：${snap.cloudAvailable ? '已配置' : '未配置'} | 连续工具报错：${snap.consecutiveErrors}`
+      + ` | 本月云端花费：$${snap.monthlySpentUsd.toFixed(4)} / $${snap.monthlyCapUsd.toFixed(2)}（余 $${snap.remainingUsd.toFixed(2)}）\n`,
+    )
+    deps.out('[prts] 用法：/route <auto|local|cloud|status>（热切，免重启）\n')
+    deps.onIdle?.()
+    return
+  }
+  if (cmd !== 'auto' && cmd !== 'local' && cmd !== 'cloud') {
+    deps.out(`[prts] 未知路由模式：${arg}；可选 auto / local / cloud / status\n`)
+    deps.onIdle?.()
+    return
+  }
+  const res = ctrl.setMode(sessionId, cmd as RouteMode, agent)
+  deps.out(`[prts] ${res.message}\n`)
   deps.onIdle?.()
 }
 

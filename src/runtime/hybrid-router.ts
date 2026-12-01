@@ -75,12 +75,14 @@ function parseCapUsd(raw: string | undefined, fallback: number): number {
 export function resolveHybridRouteConfig(opts: {
   policy?: PolicyBundle['hybridEscalation']
   env?: Record<string, string | undefined>
+  /** 启动期未显式设环境变量或策略时的默认开关（默认 false 保持单测兼容；本地主力运行时传 true）。 */
+  defaultEnabled?: boolean
 } = {}): HybridRouteConfig {
   const env = opts.env ?? process.env
   const flag = env.PRTS_HYBRID_ROUTE?.trim().toLowerCase()
   const enabled = flag === 'on' || flag === '1' || flag === 'true'
     ? true
-    : (flag === 'off' || flag === '0' || flag === 'false' ? false : (opts.policy?.enabled ?? false))
+    : (flag === 'off' || flag === '0' || flag === 'false' ? false : (opts.policy?.enabled ?? opts.defaultEnabled ?? false))
   const rawAfter = opts.policy?.escalateAfterErrors ?? DEFAULT_ESCALATE_AFTER_ERRORS
   const escalateAfterErrors = Math.max(1, Math.min(10, Math.round(rawAfter)))
   const monthlyCapUsd = parseCapUsd(env.PRTS_HYBRID_MONTHLY_CAP_USD, DEFAULT_HYBRID_MONTHLY_CAP_USD)
