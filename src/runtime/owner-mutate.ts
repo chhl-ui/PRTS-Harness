@@ -414,12 +414,14 @@ export function createOwnerMutate(
           const activeProfile = deps.dataRoot !== undefined && deps.dataRoot !== ''
             ? readProfile(deps.dataRoot)
             : resolveProfile('deepseek')
-          const agent = deps.agents?.get?.(deps.currentSessionId())
+          const sid = deps.currentSessionId()
+          const agent = deps.agents?.get?.(sid)
           const cur = agent?.model?.current?.()
           const provider = cur?.provider ?? 'deepseek-official'
           const model = cur?.model
             ?? (activeProfile.model !== '' ? activeProfile.model : (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'))
           agent?.model?.select?.({ provider, model, reasoningEffort: effort })
+          const routing = deps.routeController?.snapshot(sid)
           const payload = {
             profile: activeProfile.id,
             profileLabel: activeProfile.label,
@@ -427,6 +429,7 @@ export function createOwnerMutate(
             model,
             reasoningEffort: effort,
             needsRestart: false,
+            ...(routing === undefined ? {} : { routing }),
           }
           const receipt = `思考强度已切换为「${EFFORT_LABEL[effort]}」(${effort})，下一轮立即生效`
           return commit(req, 'model', payload, payload, receipt)
@@ -453,7 +456,8 @@ export function createOwnerMutate(
               : resolveProfile(profileArg))
             : prevProfile
           const needsRestart = profileArg !== undefined && nextProfile.id !== prevProfile.id
-          const agent = deps.agents?.get?.(deps.currentSessionId())
+          const sid = deps.currentSessionId()
+          const agent = deps.agents?.get?.(sid)
           const cur = agent?.model?.current?.()
           const targetModel = modelArg
             ?? (nextProfile.model !== ''
@@ -467,6 +471,7 @@ export function createOwnerMutate(
               reasoningEffort: targetEffort,
             })
           }
+          const routing = deps.routeController?.snapshot(sid)
           const payload = {
             profile: nextProfile.id,
             profileLabel: nextProfile.label,
@@ -474,6 +479,7 @@ export function createOwnerMutate(
             model: targetModel,
             reasoningEffort: targetEffort,
             needsRestart,
+            ...(routing === undefined ? {} : { routing }),
           }
           const receipt = needsRestart
             ? `已切换模型预设为「${nextProfile.label}」(需重启服务生效)`
@@ -490,7 +496,7 @@ export function createOwnerMutate(
           }
           const sid = deps.currentSessionId()
           const agent = deps.agents?.get?.(sid)
-          const res = deps.routeController.setMode(sid, modeRaw as RouteMode, agent)
+          const res = deps.routeController.setMode(sid, modeRaw as RouteMode, agent, { source: 'owner-mutate' })
           if (!res.ok) {
             throw mutateError('bad-request', res.message)
           }

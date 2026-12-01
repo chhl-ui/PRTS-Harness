@@ -307,3 +307,87 @@ test('RC6 真实 startRuntime 注册互补 prts-cloud / prts-local provider 且�
     t.cleanup()
   }
 })
+
+test('RC7 热切云端后经 model.select 切换子模型时 routing.model 实时同步且附带在 patch 中', async () => {
+  const endpoints = resolveRouteEndpoints({ primaryIsLocal: true, env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' } })
+  const hybridRouter = createHybridRouter({
+    config: { enabled: true, escalateAfterErrors: 3, monthlyCapUsd: 5, localModel: endpoints.localModel, cloudModel: endpoints.cloudModel },
+    hasCloudKey: () => true,
+  })
+  const fake = makeFakeAgent('s-rc7', { provider: endpoints.localProvider, model: endpoints.localModel, reasoningEffort: 'high' })
+  const ctrl = attachRouteController({
+    endpoints,
+    hybridRouter,
+    hasCloudKey: () => true,
+    getAgent: (id) => (id === 's-rc7' ? fake.agent : undefined),
+  })
+  try {
+    const rCloud = ctrl.setMode('s-rc7', 'cloud', fake.agent)
+    assert.equal(rCloud.ok, true)
+    assert.equal(ctrl.snapshot('s-rc7').model, 'deepseek-chat')
+
+    const patches: Array<{ domain?: string; patch?: Record<string, unknown> }> = []
+    const mutate = createOwnerMutate({
+      currentSessionId: () => 's-rc7',
+      agents: { get: (id) => (id === 's-rc7' ? fake.agent : undefined) },
+      routeController: ctrl,
+      onPatch: (p) => patches.push(p as { domain?: string; patch?: Record<string, unknown> }),
+    })
+    const mRes = await mutate({ type: 'owner/mutate', id: 'm-sub', op: 'model.select', args: { model: 'deepseek-v4-pro' } })
+    assert.equal(mRes.ok, true)
+    assert.equal(fake.current().provider, PRTS_CLOUD_PROVIDER)
+    assert.equal(fake.current().model, 'deepseek-v4-pro')
+    assert.equal(ctrl.snapshot('s-rc7').model, 'deepseek-v4-pro')
+    const patchRouting = (patches[0]?.patch as { routing?: { model?: string } } | undefined)?.routing
+    assert.equal(patchRouting?.model, 'deepseek-v4-pro')
+  } finally {
+    ctrl.dispose()
+  }
+})
+
+test('RC8 onChange 订阅在自动升云、自动回落与手动切换时触发并正确区分 source', () => {
+  const events = makeBus()
+  const ctx = makeBus()
+  const endpoints = resolveRouteEndpoints({ primaryIsLocal: true, env: { DEEPSEEK_BASE_URL: 'http://127.0.0.1:18080' } })
+  const hybridRouter = createHybridRouter({
+    config: { enabled: true, escalateAfterErrors: 3, monthlyCapUsd: 5, localModel: endpoints.localModel, cloudModel: endpoints.cloudModel },
+    hasCloudKey: () => true,
+  })
+  const fake = makeFakeAgent('s-rc8', { provider: endpoints.localProvider, model: endpoints.localModel })
+  let boundPhase: 'active' | 'done' = 'active'
+  const ctrl = attachRouteController({
+    endpoints,
+    hybridRouter,
+    hasCloudKey: () => true,
+    taskForSession: () => ({ id: 't-rc8' as TaskId, phase: boundPhase }) as Pick<TaskSnapshot, 'id' | 'phase'>,
+    getAgent: (id) => (id === 's-rc8' ? fake.agent : undefined),
+    events,
+    ctx,
+  })
+  const changes: Array<{ source: string; target: string; escalated: boolean }> = []
+  const off = ctrl.onChange((ev) => {
+    changes.push({ source: ev.source, target: ev.snapshot.activeTarget, escalated: ev.snapshot.escalated })
+  })
+  try {
+    // 1) 连错 3 次自动升云
+    events.emit('tools/result', { agent: fake.agent }, { isError: true })
+    events.emit('tools/result', { agent: fake.agent }, { isError: true })
+    events.emit('tools/result', { agent: fake.agent }, { isError: true })
+    assert.equal(changes.length, 1)
+    assert.deepEqual(changes[0], { source: 'auto-escalate', target: 'cloud', escalated: true })
+
+    // 2) 任务完成回合末自动回落
+    boundPhase = 'done'
+    ctx.emit('session/event', { id: 's-rc8' }, { type: 'turn/end' })
+    assert.equal(changes.length, 2)
+    assert.deepEqual(changes[1], { source: 'auto-fallback', target: 'local', escalated: false })
+
+    // 3) owner-mutate 来源透传，供 chat-serve 防重复广播
+    ctrl.setMode('s-rc8', 'cloud', fake.agent, { source: 'owner-mutate' })
+    assert.equal(changes.length, 3)
+    assert.equal(changes[2]?.source, 'owner-mutate')
+  } finally {
+    off()
+    ctrl.dispose()
+  }
+})

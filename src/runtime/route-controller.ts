@@ -55,6 +55,15 @@ export interface RouteSwitchResult {
   message: string
 }
 
+export type RouteChangeSource = 'auto-escalate' | 'auto-fallback' | 'manual' | 'owner-mutate'
+
+export interface RouteChangeEvent {
+  sessionId: string
+  source: RouteChangeSource
+  snapshot: RouteSessionSnapshot
+  notice: string
+}
+
 export interface RouteControllerDeps {
   endpoints: RouteEndpoints
   hybridRouter: HybridRouter
@@ -74,7 +83,14 @@ export interface RouteController {
   /** 获取指定会话（或默认全局）的实时路由快照。 */
   snapshot(sessionId?: string): RouteSessionSnapshot
   /** 手动热切路由模式（`auto` / `local` / `cloud`），传入 live agent 时立即生效。 */
-  setMode(sessionId: string, mode: RouteMode, agent?: RouteAgentLike): RouteSwitchResult
+  setMode(
+    sessionId: string,
+    mode: RouteMode,
+    agent?: RouteAgentLike,
+    opts?: { source?: 'manual' | 'owner-mutate' },
+  ): RouteSwitchResult
+  /** 订阅路由变更事件（自动升云 / 自动回落 / 手动热切），返回取消函数。 */
+  onChange(listener: (ev: RouteChangeEvent) => void): () => void
   /** 返回当前会话当前路由对应的精确计费单价（本地 `$0` / 云端官方价）。 */
   priceForSession(sessionId: string): PriceTable
   /** 返回当前会话当前路由是否指向本地后端（供 GPU 锁与观测使用）。 */
@@ -101,6 +117,20 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
   const defaultTarget: RouteTarget = endpoints.primaryIsLocal ? 'local' : 'cloud'
   const states = new Map<string, SessionRouteState>()
   const knownAgents = new Map<string, RouteAgentLike>()
+  const listeners = new Set<(ev: RouteChangeEvent) => void>()
+
+  const notifyChange = (sessionId: string, source: RouteChangeSource, notice: string): void => {
+    if (listeners.size === 0) return
+    const ev: RouteChangeEvent = {
+      sessionId,
+      source,
+      snapshot: buildSnapshot(sessionId),
+      notice,
+    }
+    for (const fn of listeners) {
+      try { fn(ev) } catch { /* 订阅者异常不阻断路由切换 */ }
+    }
+  }
 
   const defaultState = (): SessionRouteState => ({
     mode: defaultMode,
@@ -153,11 +183,17 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
   const buildSnapshot = (sessionId = ''): RouteSessionSnapshot => {
     const st = sessionId === '' ? defaultState() : stateOf(sessionId)
     const hrStatus: HybridRouterStatus = hybridRouter.status()
+    const live = sessionId === '' ? undefined : resolveAgent(sessionId)?.model?.current?.()
+    const liveModel = (
+      live?.model !== undefined
+      && live.model !== ''
+      && (live.provider === undefined || live.provider === st.provider)
+    ) ? live.model : st.model
     return {
       mode: st.mode,
       activeTarget: st.target,
       provider: st.provider,
-      model: st.model,
+      model: liveModel,
       escalated: st.escalated,
       escalatedForTaskId: st.escalatedForTaskId,
       consecutiveErrors: sessionId === '' ? 0 : hybridRouter.consecutiveErrors(sessionId),
@@ -197,9 +233,11 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
     st.escalatedForTaskId = null
     st.lastReason = 'auto-fallback-local'
     hybridRouter.resetSession(sessionId)
+    const notice = `路由已自动回落本地（${sel.model}，\$0 计费）`
     try {
-      deps.onRouteNotice?.(sessionId, `路由已自动回落本地（${sel.model}，\$0 计费）`)
+      deps.onRouteNotice?.(sessionId, notice)
     } catch { /* 通知失败不阻断回落 */ }
+    notifyChange(sessionId, 'auto-fallback', notice)
     return true
   }
 
@@ -236,12 +274,11 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
       st.escalated = true
       st.escalatedForTaskId = boundTaskId
       st.lastReason = decision.reason
+      const notice = `本地连续工具报错 ${decision.consecutiveErrors} 次，已自动升云（${sel.provider}/${sel.model}，本月剩余 \$${decision.remainingUsd.toFixed(2)}/\$${decision.monthlyCapUsd.toFixed(2)}）`
       try {
-        deps.onRouteNotice?.(
-          sid,
-          `本地连续工具报错 ${decision.consecutiveErrors} 次，已自动升云（${sel.provider}/${sel.model}，本月剩余 \$${decision.remainingUsd.toFixed(2)}/\$${decision.monthlyCapUsd.toFixed(2)}）`,
-        )
+        deps.onRouteNotice?.(sid, notice)
       } catch { /* 通知失败不阻断升云 */ }
+      notifyChange(sid, 'auto-escalate', notice)
     } catch { /* 路由观测异常不阻断工具返回 */ }
   }) as never)
 
@@ -266,7 +303,7 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
   return {
     snapshot: buildSnapshot,
 
-    setMode(sessionId, mode, agent) {
+    setMode(sessionId, mode, agent, opts) {
       const st = stateOf(sessionId)
       if (mode === 'cloud' && !deps.hasCloudKey()) {
         st.lastReason = 'cloud-key-missing'
@@ -297,6 +334,7 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
           : `路由已热切至本地（${sel.provider}/${sel.model}，\$0 计费，下一轮生效）`
       if (changed && sessionId !== '') {
         try { deps.onRouteNotice?.(sessionId, desc) } catch { /* ignore */ }
+        notifyChange(sessionId, opts?.source ?? 'manual', desc)
       }
       return {
         ok: true,
@@ -304,6 +342,11 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
         snapshot: buildSnapshot(sessionId),
         message: desc,
       }
+    },
+
+    onChange(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
     },
 
     priceForSession(sessionId) {
@@ -333,6 +376,7 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
       offDisposed?.()
       states.clear()
       knownAgents.clear()
+      listeners.clear()
     },
   }
 }

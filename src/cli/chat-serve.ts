@@ -205,6 +205,19 @@ handleMutate = createOwnerMutate({
   onPatch: (p) => term.pushStatePatch(p),
   onReceipt: (sid, r) => app.ownerUiReceipts.enqueue(sid, r),
 })
+// 自动升云/回落或 CLI `/route` 变更当前会话路由时，实时向桌面端广播 model state/patch
+// （`owner-mutate` 来源已由上方 `onPatch` 广播，这里跳过防重复）。
+const offRouteChange = app.routeController.onChange((ev) => {
+  if (ev.source === 'owner-mutate') return
+  if (ev.sessionId !== currentSessionId) return
+  term.pushStatePatch({
+    domain: 'model',
+    op: 'model.route',
+    patch: { model: ev.snapshot.model, routing: ev.snapshot },
+    receipt: ev.notice,
+    ts: Date.now(),
+  })
+})
 handleVoiceBargeIn = (req) => {
   const sid = req.sessionId ?? currentSessionId
   if (sid === '') return
@@ -256,6 +269,7 @@ try {
   // 3) 退出顺序与启动相反：先撤端点，再关管道。
   try { rmSync(endpointPath, { force: true }) } catch { /* 已被删 */ }
   detachToolFeed()
+  offRouteChange()
   offActionCards()
   offExploreActionCards?.()
   offExploreProgress?.()
