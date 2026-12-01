@@ -11,7 +11,7 @@
 - **V1-11 语音移出初版**（2026-11-05 博士决定）：`src/` 零音频代码，改为后续作为独立插件实施，作为 V1-01「可选功能插件化」的首个真实用例。
 - **本地推理底座定案（`llama-sage-q4` 取代 `strata`）**：
   - 原 Strata 6 次触发 `0x116` VIDEO_TDR_FAILURE（2026-11-25 确认物理链路为 PCIe 5.0 Riser + ASPM，BIOS 锁 `PCIe Gen4 ×16` + `ASPM=0` 后 `Replays 0→0`，50 题 `A02` 本机 `50/50 PASS`；详录见 [`strata-crash-rootcause-2026-11-14.md`](strata-crash-rootcause-2026-11-14.md)）。
-  - `strata` 已从 `listSelectableProfiles()` 移除（仅保留兼容解析），本地主力切至 `llama-sage-q4`（`127.0.0.1:18080`，128K 工作窗口）与 `llama-sage-q8`（64K）；巩固/摘要统一走 `resolveConsolidateOpenAiTarget()` / `resolveSummaryOpenAiTarget()` 跟随 `:18080`。
+  - `strata` 已从 `listSelectableProfiles()` 移除（仅保留兼容解析），本地主力切至 `llama-sage-q4`（`127.0.0.1:18080`，128K 工作窗口）与 `llama-sage-q8`（128K）；巩固/摘要统一走 `resolveConsolidateOpenAiTarget()` / `resolveSummaryOpenAiTarget()` 跟随 `:18080`。
   - **纪律**：本机保持「单一生成模型（`llama-sage-q4`）+ CPU `bge-m3` 嵌入」共存；启动 `llama-server` 保持默认参数（勿裸传 `-np 1`，避免禁用 `kv_unified` 触发 CUDA 非法访存）。
 
 ---
