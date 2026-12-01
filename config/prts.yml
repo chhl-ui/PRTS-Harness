@@ -199,14 +199,10 @@
     # 仍在 128K 窗口内。数据与取舍见 docs/design-tool-output-spill.md §7之二。
     maxOutputChars: 200000
     description: |-
-      Run commands in a PowerShell shell
-      * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
-      * Outbound network works by DIRECT connection. The .NET default proxy is cleared when this shell starts, so Invoke-WebRequest / Invoke-RestMethod / HttpClient work as-is -- do not pass -Proxy and do not set HTTP(S)_PROXY. The system proxy points at 127.0.0.1 and this sandbox cannot reach loopback; anything that still tries it will hang until timeout. curl.exe / node / git / npm are unaffected.
-      * State is persistent across command calls and discussions with the user.
-      * Use native Windows paths (C:\...) and $env:NAME variables; this is PowerShell, not bash.
-      * To write UTF-8 files (especially JSON/CSV/scripts) without a BOM, prefer the 'write' tool or python with encoding='utf-8'; avoid PowerShell 'Out-File -Encoding UTF8' / 'Set-Content -Encoding UTF8' which prepends a UTF-8 BOM on Windows PowerShell.
-      * Please avoid commands that may produce a very large amount of output.
-      * Please run long lived commands in the background, e.g. 'Start-Job' or start a server in the background.
+      Run commands in a persistent PowerShell shell (Windows paths C:\... and $env:NAME).
+      * Do not XML-escape "command". Outbound HTTP works direct (.NET proxy cleared); never set -Proxy or HTTP(S)_PROXY.
+      * Write UTF-8 without BOM via 'write' or python encoding='utf-8' (avoid Out-File/Set-Content -Encoding UTF8).
+      * Avoid huge stdout; run long-lived jobs in background.
 
 - id: sessions
   name: '@deepseek-ai/dsh-session-persistence-jsonl'

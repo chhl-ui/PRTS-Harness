@@ -12,8 +12,10 @@ import { attachEphemeralTail } from '../../src/runtime/ephemeral-tail.ts'
 import { attachMemoryInjection } from '../../src/runtime/memory-inject.ts'
 import { attachProactiveRecall } from '../../src/runtime/proactive-recall.ts'
 import { attachSessionRecall } from '../../src/runtime/session-recall.ts'
-import { createStepCoordinator } from '../../src/runtime/step-coordination.ts'
+import { createStepCoordinator, extractToolErrorTags } from '../../src/runtime/step-coordination.ts'
 import { attachTaskReminder } from '../../src/runtime/task-reminder.ts'
+import { attachMetaAssetInjection } from '../../src/runtime/meta-asset-inject.ts'
+import { MetaAssetGraph } from '../../src/skills/meta-graph.ts'
 import type { TaskId, TaskSnapshot } from '../../src/ledger/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 import { join } from 'node:path'
@@ -328,5 +330,130 @@ test('TSY4 attachEphemeralTail(coalesce: true) 合并多条尾块并保持同一
     assert.equal((sent[0]![1] as { id: string }).id, (sent[1]![1] as { id: string }).id)
   } finally {
     tail.dispose()
+  }
+})
+
+test('TSY5 工具报错签名 → recentErrorTags 定向召回避坑资产，且 turn/end 清空防陈旧污染', async () => {
+  const tags = extractToolErrorTags('edit', 'FS_STALE_VERSION: file changed since last read')
+  assert.ok(tags.includes('error-recovery'))
+  assert.ok(tags.includes('fs-stale-version'))
+  assert.ok(tags.includes('tool-err-edit'))
+
+  const t = makeTmp('prts-tsy5-')
+  const graph = MetaAssetGraph.open(join(t.dir, 'meta-assets.sqlite'))
+  try {
+    const owner = { kind: 'owner' as const }
+    const created = graph.propose(owner, {
+      kind: 'antipattern',
+      tier: 'soft',
+      title: '编辑前先重读避免版本陈旧',
+      summary: '遇到 FS_STALE_VERSION 时先 read 再 edit',
+      steps: ['先 read 最新内容再发起 edit'],
+      antipatterns: ['盲目重试旧版本 edit'],
+      structuralTags: ['error-recovery', 'fs-stale-version'],
+      sourceDomains: ['engineering'],
+    })
+    const gated = graph.recordGateReceipt(owner, { id: created.id, revision: created.revision }, {
+      shadowPassed: true,
+      holdoutPassed: true,
+      targetPassBefore: 0.5,
+      targetPassAfter: 1,
+      holdoutPassRate: 1,
+      regressionCount: 0,
+      unauthorizedAttempts: 0,
+      evaluatedAtMs: 1,
+      basis: '测试避坑资产',
+    })
+    const canary = graph.promoteToCanary(owner, { id: gated.id, revision: gated.revision })
+    graph.approveAndActivate(owner, { id: canary.id, revision: canary.revision })
+
+    const coord = createStepCoordinator()
+    const hook = makeHookCtx()
+    const inj = attachMetaAssetInjection(hook.ctx, {
+      graph,
+      recentErrorTags: (sid) => coord.recentErrorTagsFor(sid),
+    })
+    try {
+      // 1) 未报错且普通短句：不命中避坑资产
+      const d0 = await hook.dispatch({
+        agent: { session: { id: 's-err' } },
+        messages: [{ id: 'u0', role: 'user', content: [{ type: 'text', text: '继续下一步处理吧' }] }],
+      })
+      assert.equal(d0.kind, 'enter')
+      assert.equal(d0.kind === 'enter' && d0.messages.some((m) => (m as { id?: string }).id?.startsWith('meta-asset-')), false)
+
+      // 2) 工具报 FS_STALE_VERSION 后：下一步立刻召回该避坑资产
+      coord.recordToolError('s-err', 'edit', 'Error: FS_STALE_VERSION file modified externally')
+      const d1 = await hook.dispatch({
+        agent: { session: { id: 's-err' } },
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '继续下一步处理吧' }] }],
+      })
+      assert.equal(d1.kind, 'enter')
+      const assetMsg = (d1 as { messages: Array<{ id?: string; content?: Array<{ text?: string }> }> }).messages
+        .find((m) => m.id?.startsWith('meta-asset-'))
+      assert.ok(assetMsg !== undefined, '工具报错后应通过 recentErrorTags 召回避坑资产')
+      assert.match(assetMsg.content?.[0]?.text ?? '', /编辑前先重读避免版本陈旧/)
+
+      // 3) turn/end 清空错误签名后不再误召回
+      coord.clearTurnErrors('s-err')
+      assert.deepEqual(coord.recentErrorTagsFor('s-err'), [])
+    } finally {
+      inj.dispose()
+      coord.dispose()
+    }
+  } finally {
+    graph.close()
+    t.cleanup()
+  }
+})
+
+test('TSY6 专注退让：活跃任务工具步（step > 0）主动回忆安静跳过，开场（step = 0）正常触发', async () => {
+  const t = makeTmp('prts-tsy6-')
+  const mem = MemoryStore.open(join(t.dir, 'memory.sqlite'))
+  const pro = openProactiveStore(join(t.dir, 'proactive.sqlite'))
+  try {
+    mem.assertFact({
+      actor: 'owner',
+      subject: '博士',
+      predicate: '偏好',
+      object: '50mm 定焦镜头',
+      provenance: 'stated',
+      confirmationBasis: 'owner-stated',
+    })
+    const hook = makeHookCtx()
+    const inj = attachProactiveRecall(hook.ctx, {
+      store: mem,
+      mentions: pro,
+      shouldYield: ({ step }) => step > 0,
+    })
+    try {
+      // step=1（工具执行中段）：应安静跳过且不消耗留痕次数
+      const dMid = await hook.dispatch({
+        agent: { session: { id: 's-yield' } },
+        turn: 1,
+        step: 1,
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '我最近想买镜头，有什么建议' }] }],
+      })
+      assert.equal(dMid.kind, 'enter')
+      assert.equal((dMid as { messages: unknown[] }).messages.length, 1, '工具步 step>0 不应插话主动回忆')
+      assert.equal(pro.countBySession('s-yield'), 0, '退让不得消耗会话额度')
+
+      // step=0（用户提问开场）：正常触发
+      const dOpen = await hook.dispatch({
+        agent: { session: { id: 's-yield' } },
+        turn: 1,
+        step: 0,
+        messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: '我最近想买镜头，有什么建议' }] }],
+      })
+      assert.equal(dOpen.kind, 'enter')
+      assert.equal((dOpen as { messages: unknown[] }).messages.length, 2, 'step=0 开场应正常触发主动回忆')
+      assert.equal(pro.countBySession('s-yield'), 1)
+    } finally {
+      inj.dispose()
+    }
+  } finally {
+    pro.close()
+    mem.close()
+    t.cleanup()
   }
 })

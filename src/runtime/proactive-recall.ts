@@ -74,6 +74,8 @@ export interface ProactiveRecallDeps {
   excludeMemoryIds?: (sessionId: string) => ReadonlySet<string> | undefined
   /** 跨链去重（WP2）：回传本步选中的 factId，供同轮主记忆避免重复注入同一事实。 */
   onPickedMemoryId?: (sessionId: string, memoryId: string) => void
+  /** 专注退让：返回 true 时本步安静跳过主动回忆（如活跃任务的工具执行中段 `step > 0`），避免打断干活。 */
+  shouldYield?: (ctx: { sessionId: string; turn: number; step: number }) => boolean
 }
 
 export interface ProactiveRecall {
@@ -248,6 +250,12 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       if (query.length < minQueryChars) return decision
 
       const turn = typeof p.turn === 'number' && Number.isFinite(p.turn) ? p.turn : 0
+      const step = typeof p.step === 'number' && Number.isFinite(p.step) ? p.step : 0
+      if (deps.shouldYield !== undefined) {
+        let yieldNow = false
+        try { yieldNow = deps.shouldYield({ sessionId, turn, step }) === true } catch { yieldNow = false }
+        if (yieldNow) return decision
+      }
       // 同轮重放的键。`turn` 缺失时所有轮会塌成同一个键——失败方向是「每会话最多提一次」，
       // 即变哑而不是变吵，可以接受（DSH 的 pre-step 一直带 turn，实测见 memory-inject）。
       const turnKey = `${sessionId}\u0000${turn}`

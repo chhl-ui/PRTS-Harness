@@ -521,6 +521,29 @@ async function wireBootedRuntime(params: {
     if (typeof sid === 'string' && sid !== '') stepCoord.clearSession(sid)
   })
   disposables.add('hooks', detachStepCoordDispose, 'detachStepCoordDispose')
+  const detachStepCoordTurnEnd = (ctx as unknown as {
+    on?: (name: string, fn: (session: unknown, event: unknown) => void) => () => void
+  }).on?.('session/event', (session: unknown, event: unknown) => {
+    if ((event as { type?: unknown } | undefined)?.type !== 'turn/end') return
+    const sid = (session as { id?: unknown } | undefined)?.id
+    if (typeof sid === 'string' && sid !== '') stepCoord.clearTurnErrors(sid)
+  })
+  disposables.add('hooks', detachStepCoordTurnEnd, 'detachStepCoordTurnEnd')
+  const detachStepCoordToolErr = events?.on('tools/result', ((execution: unknown, result: unknown) => {
+    try {
+      const res = result as { isError?: boolean; content?: unknown } | undefined
+      if (res?.isError !== true) return
+      const exec = execution as { name?: unknown; agent?: { session?: { id?: string } } } | undefined
+      const sid = exec?.agent?.session?.id
+      if (typeof sid !== 'string' || sid === '') return
+      const toolName = typeof exec?.name === 'string' ? exec.name : ''
+      const text = Array.isArray(res.content)
+        ? (res.content as Array<{ text?: unknown }>).map((b) => String(b?.text ?? '')).join(' ')
+        : String(res.content ?? '')
+      stepCoord.recordToolError(sid, toolName, text)
+    } catch { /* 错误标签收集失败不阻断工具回调 */ }
+  }) as never)
+  disposables.add('hooks', detachStepCoordToolErr, 'detachStepCoordToolErr')
 
   const ephemeralTailEnabled = (process.env.PRTS_EPHEMERAL_TAIL ?? '').toLowerCase() !== 'off'
   const ephemeralCoalesceEnabled = (process.env.PRTS_EPHEMERAL_COALESCE ?? '').toLowerCase() !== 'off'
@@ -670,6 +693,7 @@ async function wireBootedRuntime(params: {
       {
         graph: metaAssets,
         ...(loadedPolicy.sourceAssetId === undefined ? {} : { activePolicyAssetId: loadedPolicy.sourceAssetId }),
+        recentErrorTags: (sid) => stepCoord.recentErrorTagsFor(sid),
         taskForSession: (sid) => {
           const direct = ledger.taskForSession(sid)
           if (direct !== undefined) return direct
@@ -972,7 +996,8 @@ async function wireBootedRuntime(params: {
       enabled: process.env.PRTS_PROACTIVE !== 'off',
       silenceBudget,
       ...(persona === undefined ? {} : { activePersona: () => persona.activePreset() }),
-      ...(process.env.PRTS_PROACTIVE_PERSONA_PACE === 'on' ? { usePersonaPace: true } : {}),
+      usePersonaPace: (process.env.PRTS_PROACTIVE_PERSONA_PACE ?? '').toLowerCase() !== 'off',
+      shouldYield: ({ sessionId, step }) => step > 0 && ledger.taskForSession(sessionId)?.phase === 'active',
       excludeMemoryIds: (sid) => stepCoord.memoryIdsFor(sid),
       onPickedMemoryId: (sid, id) => { stepCoord.markProactiveId(sid, id) },
     },
