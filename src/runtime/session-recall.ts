@@ -58,6 +58,8 @@ export interface SessionRecallDeps {
   recentWindowMs?: number
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
   now?: () => number
+  /** 跨链去重（WP2）：排除当前会话已绑定且交由 `task-workbench` 权威呈现的 taskId。 */
+  excludeTaskId?: (sessionId: string) => string | undefined
 }
 
 export interface SessionRecall {
@@ -141,12 +143,16 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
   /** 已开过场的会话。进程内状态；重启后每个会话会再开一次场，可接受。 */
   const opened = new Set<string>()
 
-  /** 段一：未结任务（最近更新的在前）。 */
-  const taskSection = (): string => {
+  /** 段一：未结任务（最近更新的在前；自动排除当前会话工作台正在呈现的绑定任务）。 */
+  const taskSection = (sessionId: string): string => {
     const ledger = deps.ledger
     if (ledger === undefined) return ''
+    let excludedTaskId: string | undefined
+    if (deps.excludeTaskId !== undefined && sessionId !== '') {
+      try { excludedTaskId = deps.excludeTaskId(sessionId) } catch { excludedTaskId = undefined }
+    }
     const open = ledger.list()
-      .filter((t) => OPEN_PHASES.has(t.phase))
+      .filter((t) => OPEN_PHASES.has(t.phase) && (excludedTaskId === undefined || t.id !== excludedTaskId))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, maxTasks)
     const lines = open.map((t) => {
@@ -202,7 +208,7 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
   const collect = (sessionId: string, at: number): string => {
     const sections: string[] = []
     try {
-      sections.push(taskSection())
+      sections.push(taskSection(sessionId))
     } catch (error) {
       console.error(`[prts] session recall: 任务段不可用（已跳过）: ${error instanceof Error ? error.message : String(error)}`)
     }

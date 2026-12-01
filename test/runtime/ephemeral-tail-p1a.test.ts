@@ -474,30 +474,31 @@ test('ET3 真实 startRuntime 多轮端到端：易失尾块在 U_t 后不入历
 
     for (let i = 0; i < 3; i++) {
       const msgs = onRun.captured[i]!
-      const moodIndices = msgs
-        .map((m, idx) => (m.id?.startsWith('mood-') ? idx : -1))
+      const tailIndices = msgs
+        .map((m, idx) => (m.id?.startsWith('ephemeral-tail-') ? idx : -1))
         .filter((idx) => idx >= 0)
-      assert.equal(moodIndices.length, 1, `第 ${i + 1} 轮请求应恰好只有 1 条当轮 mood-（不随历史堆叠），实得 ${moodIndices.length}`)
+      assert.equal(tailIndices.length, 1, `第 ${i + 1} 轮请求应恰好只有 1 条当轮合包 ephemeral-tail-（不随历史堆叠），实得 ${tailIndices.length}`)
 
       const userPromptMarker = i === 0 ? '光学望远镜的镜头校准' : (i === 1 ? '第二轮继续' : '第三轮收尾')
       const userIdx = msgs.findIndex((m) => m.text.includes(userPromptMarker))
       assert.ok(userIdx >= 0, `第 ${i + 1} 轮应含当轮 user 提问`)
-      assert.ok(moodIndices[0]! > userIdx, `第 ${i + 1} 轮 mood- 必须位于干净 U_t 之后（ephemeral tail）`)
+      assert.ok(tailIndices[0]! > userIdx, `第 ${i + 1} 轮 ephemeral-tail- 必须位于干净 U_t 之后`)
+      assert.equal(msgs[tailIndices[0]!]!.text.includes('[表达基调]'), true, `第 ${i + 1} 轮尾块应含 [表达基调]`)
     }
 
-    // 第 1 轮含 skill- / proactive-，第 2/3 轮历史不再残留前轮 skill- / proactive-
-    assert.equal(onRun.captured[0]!.some((m) => m.id?.startsWith('skill-')), true, '第 1 轮应送出 skill-')
-    assert.equal(onRun.captured[0]!.some((m) => m.id?.startsWith('proactive-')), true, '第 1 轮应送出 proactive-')
-    assert.equal(onRun.captured[1]!.some((m) => m.id?.startsWith('skill-')), false, '第 2 轮不得残留第 1 轮 skill-')
-    assert.equal(onRun.captured[1]!.some((m) => m.id?.startsWith('proactive-')), false, '第 2 轮不得残留第 1 轮 proactive-')
-    assert.equal(onRun.captured[2]!.some((m) => m.id?.startsWith('skill-')), false, '第 3 轮不得残留第 1 轮 skill-')
+    // 第 1 轮合包尾块含 [技能] 与 [可以提起的旧事]，第 2/3 轮历史不再残留前轮 skill / proactive
+    assert.equal(onRun.captured[0]!.some((m) => m.id?.startsWith('ephemeral-tail-') && m.text.includes('[技能]')), true, '第 1 轮尾块应含 [技能]')
+    assert.equal(onRun.captured[0]!.some((m) => m.id?.startsWith('ephemeral-tail-') && m.text.includes('[可以提起的旧事]')), true, '第 1 轮尾块应含 [可以提起的旧事]')
+    assert.equal(onRun.captured[1]!.some((m) => m.text.includes('[技能]')), false, '第 2 轮不得残留第 1 轮 [技能]')
+    assert.equal(onRun.captured[1]!.some((m) => m.text.includes('[可以提起的旧事]')), false, '第 2 轮不得残留第 1 轮 [可以提起的旧事]')
+    assert.equal(onRun.captured[2]!.some((m) => m.text.includes('[技能]')), false, '第 3 轮不得残留第 1 轮 [技能]')
 
     // 持久记忆 mem- 仍按原有去重逻辑进历史回放
     assert.equal(onRun.captured[0]!.some((m) => m.id?.startsWith('mem-')), true, '第 1 轮 mem- 应进上下文')
     assert.equal(onRun.captured[2]!.some((m) => m.id?.startsWith('mem-')), true, 'mem- 作为持久化证据在后续轮仍留在历史里')
 
     // 磁盘 session.v4.jsonl 零瞬态信号残留
-    for (const prefix of ['"mood-', '"proactive-', '"skill-', '"intent-', '"task-reminder-']) {
+    for (const prefix of ['"ephemeral-tail-', '"mood-', '"proactive-', '"skill-', '"intent-', '"task-reminder-']) {
       assert.equal(onRun.jsonl.includes(prefix), false, `session.v4.jsonl 不得残留 ${prefix}`)
     }
     assert.equal(onRun.jsonl.includes('[表达基调]'), false, 'session.v4.jsonl 不得写入表达基调正文')

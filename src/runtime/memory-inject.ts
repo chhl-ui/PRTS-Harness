@@ -125,6 +125,10 @@ export interface MemoryInjectionDeps {
   worldStateMinSim?: number
   /** 在注入消息前拼入相关 PolicyMem / WorldModel / Timeline 紧凑摘要，默认 false。 */
   includeCognitiveContext?: boolean
+  /** 跨链去重（WP2）：排除本会话已在主动回忆等其他链呈现过的记忆 id。 */
+  excludeHitIds?: (sessionId: string) => ReadonlySet<string> | undefined
+  /** 跨链去重（WP2）：回传本步实际注入的记忆 id，供主动回忆跳过重复项。 */
+  onInjectedIds?: (sessionId: string, ids: readonly string[]) => void
 }
 
 export interface MemoryInjection {
@@ -351,6 +355,10 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
       // 真机实测见过注入里第 2 条就是本轮原话。（保留作兜底：本会话 turn 过滤已覆盖它。）
       const queryKey = normalizeText(query)
       const seen = injectedHitIds.get(sessionId) ?? new Set<string>()
+      let externalExcluded: ReadonlySet<string> | undefined
+      if (deps.excludeHitIds !== undefined) {
+        try { externalExcluded = deps.excludeHitIds(sessionId) } catch { externalExcluded = undefined }
+      }
       // 压缩后回填开关：默认关（本会话 turn 已在上下文里）。上下文到压缩线时由
       // `start.ts` 打开，让被压掉的早期内容重新可注入。抛错按关闭处理——
       // 它不能成为装配的新失败面。
@@ -384,7 +392,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         })
         .filter((h) => h.kind !== 'turn' || !isSyntheticSessionId(h.sessionId))
         .filter((h) => h.kind !== 'turn' || h.sessionId !== sessionId || includeOwnSession)
-        .filter((h) => !seen.has(h.id))
+        .filter((h) => !seen.has(h.id) && !(externalExcluded?.has(h.id) ?? false))
         .filter((h) => h.kind !== 'turn' || normalizeText(h.text) !== queryKey)
       // 精排（交叉编码器）：只重排 ranked，更正钉住（pinned）永远保持最前。
       // 依据：产品口径 @5 28.8% → 38.1%（+22 题，McNemar p=0.0000），
@@ -403,7 +411,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
       // 已过滤同会话（它在上下文里）与已注入过的 id。
       const pinned = correctionPins <= 0 ? [] : deps.store
         .recentCorrections({ sinceMs: Date.now() - correctionWindowMs, limit: correctionPins, excludeSessionId: sessionId })
-        .filter((h) => !seen.has(h.id))
+        .filter((h) => !seen.has(h.id) && !(externalExcluded?.has(h.id) ?? false))
       const pinnedIds = new Set(pinned.map((h) => h.id))
       const base = [...pinned, ...ordered.filter((h) => !pinnedIds.has(h.id))]
       // 事实独立名额：turn 照旧占 limit，事实另取 factQuota 条。
@@ -485,8 +493,9 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         limit,
         outcome: 'injected',
       })
-      // 旁路观测（想起情绪）：独立 try/catch——回调抛错不能把已算好的注入丢掉。
+      // 旁路观测（想起情绪）与跨链去重同步：独立 try/catch——回调抛错不能把已算好的注入丢掉。
       if (hits.length > 0) {
+        try { deps.onInjectedIds?.(sessionId, hits.map((h) => h.id)) } catch { /* 跨链同步失败不影响注入 */ }
         try { deps.onHits?.(hits, { sessionId, nowMs: (deps.now ?? Date.now)() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
       }
       return { ...decision, messages: [...decision.messages, injected] }

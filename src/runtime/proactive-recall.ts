@@ -70,6 +70,10 @@ export interface ProactiveRecallDeps {
   usePersonaPace?: boolean
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
   now?: () => number
+  /** 跨链去重（WP2）：返回本会话主记忆已注入过的 memoryId 集合，避免主动回忆复读。 */
+  excludeMemoryIds?: (sessionId: string) => ReadonlySet<string> | undefined
+  /** 跨链去重（WP2）：回传本步选中的 factId，供同轮主记忆避免重复注入同一事实。 */
+  onPickedMemoryId?: (sessionId: string, memoryId: string) => void
 }
 
 export interface ProactiveRecall {
@@ -277,10 +281,16 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
         if (!verdict.allow) return decision
       }
 
-      // 同会话去重：同一条旧事在一个会话里只提一次（重复提 = 复读）。
+      // 同会话去重：同一条旧事在一个会话里只提一次（重复提 = 复读）；并排除主记忆已注入过的事实。
       const already = new Set(history.map((row) => row.memoryId))
       const local = injected.get(sessionId)
       if (local !== undefined) for (const id of local) already.add(id)
+      if (deps.excludeMemoryIds !== undefined) {
+        try {
+          const cross = deps.excludeMemoryIds(sessionId)
+          if (cross !== undefined) for (const id of cross) already.add(id)
+        } catch { /* 跨链去重失败不阻断主动回忆 */ }
+      }
 
       const hits = deps.store.search({ text: query, limit: SEARCH_LIMIT, includeOrigin: ['live'] })
       if (!Array.isArray(hits)) return decision
@@ -297,6 +307,7 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
       const seen = local ?? new Set<string>()
       seen.add(hit.id)
       injected.set(sessionId, seen)
+      try { deps.onPickedMemoryId?.(sessionId, hit.id) } catch { /* 跨链同步失败不撤注入 */ }
       // 留痕失败不撤注入：文档要的是「每次提起都留痕」，而撤注入并不能让它留上痕，
       // 只会让博士少听到一句本来算好了的旧事。失败打日志、内存副本兜后续轮次。
       try {

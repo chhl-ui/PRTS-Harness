@@ -159,24 +159,19 @@ export function createExplorationTools(
   reg({
     name: 'prts_explore_start',
     description:
-      '对当前已激活（active）任务启动或追加多分支探索（Phase A Scout 只读侦察 / Phase B Deep-Dive 深潜）。'
-      + '推荐低摩擦起手式：传 phase="scout"、wait=true，并设 2 个互斥 angle 的只读 scout 分支（明确 falsificationCriterion）。'
-      + '预算必须自洽：maxWallMs 是整次探索硬墙钟，branchTimeoutMs 是单分支执行上限，串行波次会按剩余墙钟公平切分；'
-      + 'wait=true 只按 waitTimeoutMs 做有界等待，超时返回部分快照且分支继续后台运行，不是失败。'
-      + 'wait/status 快照先看 integration：artifactManifest 是当前存在的可复核文件清单，terminalBranchIds 不得重复 prune；'
-      + '若已有足以回答主任务的最终结果，先写入主工作区 out/ 再交叉复核/修订，严禁 Start-Sleep、循环轮询或反复 status 空等分支；'
-      + '最终交付物写入主工作区并独立复核后，必须连续调用 prts_task_add_evidence→prts_task_claim_done。'
-      + 'Deep-Dive 在 git 仓库中可用 isolation="worktree"。不传 wait（默认 false）时非阻塞返回 runId。',
+      '对 active 任务启动或追加多分支探索（scout 只读侦察 / deep 深潜，git 仓可用 isolation="worktree"）。'
+      + '推荐：phase="scout", wait=true, 2 个互斥 angle 分支；maxWallMs/branchTimeoutMs 需自洽。'
+      + 'wait=true 有界等待返回快照（超时分支继续后台运行）；整合期先看 integration.artifactManifest，禁 Start-Sleep 或空等轮询，落盘复核后调 prts_task_add_evidence→prts_task_claim_done。',
     parameters: {
       type: 'object',
       properties: {
-        goal: { type: 'string', description: '本次探索目标概述（新建 runId 时必填）' },
-        taskId: { type: 'string', description: '可选：显式指定 active 任务 ID（缺省取当前会话绑定任务）' },
-        runId: { type: 'string', description: '可选：向已有未终结 runId 追加分支（如从 Scout 晋级 Deep-Dive）' },
-        phase: { type: 'string', enum: ['scout', 'deep'], description: '可选：当前探索阶段' },
+        goal: { type: 'string', description: '探索目标（新建 runId 时必填）' },
+        taskId: { type: 'string', description: '可选：active 任务 ID（缺省取绑定任务）' },
+        runId: { type: 'string', description: '可选：向已有 runId 追加分支' },
+        phase: { type: 'string', enum: ['scout', 'deep'], description: '可选：探索阶段' },
         branches: {
           type: 'array',
-          description: '分支列表（每条须含 role/angle/falsificationCriterion/prompt）',
+          description: '分支列表（含 role/angle/falsificationCriterion/prompt）',
           items: {
             type: 'object',
             properties: {
@@ -189,7 +184,7 @@ export function createExplorationTools(
               isolation: {
                 type: 'string',
                 enum: ['subtask-dir', 'worktree'],
-                description: '可选：仅 role=deep 且在 git 仓库中可用 worktree 写隔离',
+                description: '仅 role=deep 在 git 仓可用 worktree',
               },
             },
             required: ['role', 'angle', 'falsificationCriterion', 'prompt'],
@@ -202,12 +197,12 @@ export function createExplorationTools(
             maxConcurrent: { type: 'number' },
             maxRoundsPerBranch: { type: 'number' },
             maxTotalCostUsd: { type: 'number' },
-            maxWallMs: { type: 'number', description: '整次探索硬墙钟；串行多分支必须给足多个执行波次' },
-            branchTimeoutMs: { type: 'number', description: '单分支执行上限，默认 90000；过低会让 scout 只能写阻塞/死胡同' },
+            maxWallMs: { type: 'number', description: '整次探索硬墙钟（须覆盖串行波次）' },
+            branchTimeoutMs: { type: 'number', description: '单分支上限 ms（默认 90000）' },
           },
         },
-        wait: { type: 'boolean', description: '可选：设为 true 时按 waitTimeoutMs 有界等待本批分支并返回当前快照；默认 false 非阻塞返回 runId' },
-        waitTimeoutMs: { type: 'number', description: '可选：wait=true 的最长等待毫秒数；缺省为 min(120000, max(5000, 当前回合超时的一半))，超时分支继续后台运行' },
+        wait: { type: 'boolean', description: 'true 时有界等待并返回快照；默认 false' },
+        waitTimeoutMs: { type: 'number', description: 'wait=true 最长等待 ms（超时分支继续后台运行）' },
       },
       required: ['branches'],
       additionalProperties: false,
@@ -345,7 +340,7 @@ export function createExplorationTools(
 
   reg({
     name: 'prts_explore_promote',
-    description: '经 Promotion Gate 对 adjudicate 胜出（或已轻量核对通过）且与最终 schema 一致的分支产物执行边界校验与结构核验后，原子晋升至主工作区并自动登记 K1 证据（登记后不要重复调 prts_task_add_evidence）；产物仍需转换/合并时不要用它，改写主工作区交付物后走 prts_task_add_evidence。',
+    description: '对核验通过且与最终 schema 一致的分支产物执行边界/结构校验，原子晋升至主工作区并自动登记 K1 证据（勿重复调 prts_task_add_evidence）；需合并/改写时改写主工作区后走 prts_task_add_evidence。',
     parameters: {
       type: 'object',
       properties: {
@@ -417,7 +412,7 @@ export function createExplorationTools(
   reg({
     name: 'prts_explore_adjudicate',
     description:
-      '独立复核的指定路径：对探索分支候选产物执行结构校验与同基准 Clean-Room 盲验（验证者读不到分支求解源码，复核结论与你不同源，满足任务的独立复核要求），生成对比矩阵并给出推荐分支（或全部拒批）。多候选并行验证、单候选成本有界（超时降级 inconclusive 不毁矩阵）；采信任一分支产物（含单一候选）前优先走此路径，严禁在整合阶段亲自全量重算重数值工作——自我重算既非同源独立、成本又无界。',
+      '独立复核指定路径：对候选产物做结构校验与同基准 Clean-Room 盲验（验证者不可见分支源码），输出对比矩阵与推荐分支。采信分支产物（含单候选）优先走此路径，严禁整合期亲自全量重算。',
     parameters: {
       type: 'object',
       properties: {

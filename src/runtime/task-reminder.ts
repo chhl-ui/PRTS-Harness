@@ -52,6 +52,8 @@ export interface TaskReminderDeps {
   maxVisible?: number
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
   now?: () => number
+  /** 跨链去重（WP2）：排除当前会话正绑定处理的 taskId（由 `task-workbench` 直接呈现，不弹重复停滞提醒）。 */
+  excludeTaskId?: (sessionId: string) => string | undefined
 }
 
 export interface TaskReminder {
@@ -145,10 +147,15 @@ export function attachTaskReminder(
    * 而留痕一旦先写就把「这一次停滞」永久标记成已提醒。顺序必须是
    * 「真的追加进 messages → 再留痕」。
    */
-  const selectStale = (): { tasks: TaskSnapshot[]; body: string } | undefined => {
+  const selectStale = (sessionId = ''): { tasks: TaskSnapshot[]; body: string } | undefined => {
     const at = now()
+    let excludedTaskId: string | undefined
+    if (deps.excludeTaskId !== undefined && sessionId !== '') {
+      try { excludedTaskId = deps.excludeTaskId(sessionId) } catch { excludedTaskId = undefined }
+    }
     // 先按「阶段 + 时长」筛，再查留痕：留痕查询是 IO，能量小的先筛掉。
     const candidates = deps.ledger.list().filter((task) => {
+      if (excludedTaskId !== undefined && task.id === excludedTaskId) return false
       if (!isStalePhase(task)) return false
       if (typeof task.updatedAt !== 'number' || !Number.isFinite(task.updatedAt)) return false
       if (at - task.updatedAt < staleAfterMs) return false
@@ -209,10 +216,10 @@ export function attachTaskReminder(
     try {
       if (decision?.kind !== 'enter') return decision
       if (!Array.isArray(decision.messages)) return decision
-      const picked = selectStale()
-      if (picked === undefined) return decision
       const p = payload as { agent?: { session?: { id?: string } } }
       const sessionId = p.agent?.session?.id ?? ''
+      const picked = selectStale(sessionId)
+      if (picked === undefined) return decision
       const out = {
         ...decision,
         messages: [

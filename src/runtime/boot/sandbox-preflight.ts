@@ -172,8 +172,8 @@ export async function runBootPreflight(o: BootPreflightOptions): Promise<BootPre
     const llmModel = process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'
     const llmBase = process.env.DEEPSEEK_BASE_URL ?? ''
     backendLine = llmBase === ''
-      ? `\n运行时事实：你的推理后端是 DeepSeek 官方 API（模型 ${llmModel}）。`
-      : `\n运行时事实：你的推理后端是本地模型服务 ${llmBase}（模型 ${llmModel}），不是 DeepSeek 官方 API。`
+      ? `\n运行时事实：当前推理后端为 DeepSeek 官方 API（${llmModel}）。`
+      : `\n运行时事实：当前推理后端为本地模型服务 ${llmBase}（${llmModel}），非 DeepSeek 官方 API。`
     bootPatches.push({
       id: 'system-prompt',
       config: { includeHarnessIdentity: false, includeRuntimeContext: false },

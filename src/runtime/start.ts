@@ -128,6 +128,13 @@ import {
   enforceSentinelCanaryRollback,
   type MetaAssetInjection,
 } from './meta-asset-inject.ts'
+import {
+  createProfiledToolRegistry,
+  isToolVisibleInProfile,
+  resolveToolProfileMode,
+  type SessionToolProfileState,
+} from './tool-profile.ts'
+import { createStepCoordinator } from './step-coordination.ts'
 import { DisposeRegistry } from './boot/disposables.ts'
 import {
   bootWithDiagnostics,
@@ -440,7 +447,27 @@ async function wireBootedRuntime(params: {
     disposables,
   })
 
-  const taskTools = createTaskTools(tools, {
+  const toolProfileMode = resolveToolProfileMode(process.env.PRTS_TOOL_PROFILE)
+  const toolProfileStateFor = (sid: string): SessionToolProfileState => {
+    const bound = ledger.taskForSession(sid)
+    const hasBoundTask = bound !== undefined && bound.phase !== 'done' && bound.phase !== 'cancelled'
+    const isExplorationSession = explorationRunner?.isExplorationSession(sid) ?? false
+    const hasExplorationRun = hasBoundTask
+      && explorationStore !== undefined
+      && explorationStore.listRuns({ taskId: bound.id }).length > 0
+    return {
+      hasBoundTask,
+      hasExplorationRun,
+      isExplorationSession,
+      isSubagent: authority.isSubagentSession(sid),
+    }
+  }
+  const profiledTools = createProfiledToolRegistry(tools as never, {
+    mode: toolProfileMode,
+    stateForSession: toolProfileStateFor,
+  }) as typeof tools
+
+  const taskTools = createTaskTools(profiledTools, {
     ledger,
     allocator: stepAllocator,
     workspace: o.workspace,
@@ -485,10 +512,22 @@ async function wireBootedRuntime(params: {
   })
   let registeredToolCount = 0
   let intentTrigger: ReturnType<typeof attachIntentTrigger> | undefined
+  const stepCoord = createStepCoordinator()
+  disposables.add('hooks', () => stepCoord.dispose(), 'stepCoord')
+  const detachStepCoordDispose = (ctx as unknown as {
+    on?: (name: string, fn: (session: unknown) => void) => () => void
+  }).on?.('session/disposed', (session: unknown) => {
+    const sid = (session as { id?: unknown } | undefined)?.id
+    if (typeof sid === 'string' && sid !== '') stepCoord.clearSession(sid)
+  })
+  disposables.add('hooks', detachStepCoordDispose, 'detachStepCoordDispose')
+
   const ephemeralTailEnabled = (process.env.PRTS_EPHEMERAL_TAIL ?? '').toLowerCase() !== 'off'
+  const ephemeralCoalesceEnabled = (process.env.PRTS_EPHEMERAL_COALESCE ?? '').toLowerCase() !== 'off'
   const ephemeralTail = ephemeralTailEnabled
     ? attachEphemeralTail(ctx as unknown as EphemeralTailContext, {
         getLlm: () => (ctx as unknown as { get(n: string): unknown }).get('llm') as EphemeralTailLlmLike | undefined,
+        coalesce: ephemeralCoalesceEnabled,
       })
     : undefined
   if (ephemeralTail !== undefined) disposables.add('hooks', () => ephemeralTail.dispose(), 'ephemeralTail')
@@ -506,20 +545,38 @@ async function wireBootedRuntime(params: {
         }),
       }),
       advisoryMaxTokens: 800,
-      estimateTier0Tokens: () => {
+      estimateTier0Tokens: (payload) => {
         const personaChars = (() => {
           try { return persona?.renderPrefix()?.length ?? 0 } catch { return 0 }
         })()
-        const listedTools = (() => {
+        const sid = (payload as { agent?: { session?: { id?: string } } } | undefined)?.agent?.session?.id ?? ''
+        const schemaTokens = (() => {
+          try {
+            const schemasFn = (tools as { schemas?: () => Array<{ name?: unknown }> }).schemas
+            if (typeof schemasFn === 'function') {
+              const all = schemasFn.call(tools)
+              if (Array.isArray(all) && all.length > 0) {
+                const state = toolProfileMode === 'adaptive' && sid !== '' ? toolProfileStateFor(sid) : undefined
+                let chars = 0
+                for (const s of all) {
+                  const name = typeof s?.name === 'string' ? s.name : ''
+                  if (state !== undefined && name !== '' && !isToolVisibleInProfile(name, state)) continue
+                  chars += JSON.stringify(s).length
+                }
+                return Math.ceil(chars / 2)
+              }
+            }
+          } catch { /* 降级按工具数估算 */ }
           try {
             const listFn = (tools as { list?: () => unknown[] }).list
             const items = typeof listFn === 'function' ? listFn.call(tools) : undefined
-            return Array.isArray(items) && items.length > 0 ? items.length : registeredToolCount
+            const count = Array.isArray(items) && items.length > 0 ? items.length : registeredToolCount
+            return count * 120
           } catch {
-            return registeredToolCount
+            return registeredToolCount * 120
           }
         })()
-        return Math.ceil((personaChars + backendLine.length) / 2) + listedTools * 120
+        return Math.ceil((personaChars + backendLine.length) / 2) + schemaTokens
       },
       ...(memory === undefined
         ? {}
@@ -641,7 +698,7 @@ async function wireBootedRuntime(params: {
     || explorationRunner === undefined
   )
     ? undefined
-    : createExplorationTools(tools, {
+    : createExplorationTools(profiledTools, {
         runner: explorationRunner,
         blackboard: explorationBlackboard,
         store: explorationStore,
@@ -781,6 +838,8 @@ async function wireBootedRuntime(params: {
       ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
       ...(reranker === undefined ? {} : { reranker }),
       ...(emotion === undefined ? {} : { onHits: createMemoryRecallSignal({ emotion }) }),
+      excludeHitIds: (sid) => stepCoord.proactiveIdsFor(sid),
+      onInjectedIds: (sid, ids) => { stepCoord.markMemoryIds(sid, ids) },
     },
   )
   if (memoryInjection !== undefined) disposables.add('hooks', () => memoryInjection.dispose(), 'memoryInjection')
@@ -789,7 +848,14 @@ async function wireBootedRuntime(params: {
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
     },
-    { store: memory, ledger },
+    {
+      store: memory,
+      ledger,
+      excludeTaskId: (sid) => {
+        const bound = ledger.taskForSession(sid)
+        return bound !== undefined && bound.phase !== 'done' && bound.phase !== 'cancelled' ? bound.id : undefined
+      },
+    },
   )
   if (sessionRecall !== undefined) disposables.add('hooks', () => sessionRecall.dispose(), 'sessionRecall')
 
@@ -907,6 +973,8 @@ async function wireBootedRuntime(params: {
       silenceBudget,
       ...(persona === undefined ? {} : { activePersona: () => persona.activePreset() }),
       ...(process.env.PRTS_PROACTIVE_PERSONA_PACE === 'on' ? { usePersonaPace: true } : {}),
+      excludeMemoryIds: (sid) => stepCoord.memoryIdsFor(sid),
+      onPickedMemoryId: (sid, id) => { stepCoord.markProactiveId(sid, id) },
     },
   )
   if (proactiveRecall !== undefined) disposables.add('hooks', () => proactiveRecall.dispose(), 'proactiveRecall')
@@ -921,6 +989,10 @@ async function wireBootedRuntime(params: {
       {
         ledger: { list: () => ledger.list() },
         store: reminders,
+        excludeTaskId: (sid) => {
+          const bound = ledger.taskForSession(sid)
+          return bound !== undefined && bound.phase !== 'done' && bound.phase !== 'cancelled' ? bound.id : undefined
+        },
         ...(Number.isFinite(reminderHoursRaw) && reminderHoursRaw >= 0
           ? { staleAfterMs: reminderHoursRaw * 3_600_000 }
           : {}),

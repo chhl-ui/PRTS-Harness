@@ -190,14 +190,24 @@ export function attachTaskWorkbenchInjection(
           )
         }
         lines.push(
-          '执行纪律: 上述任务状态与工作区已实时提供，无需重复调用 working_directory/prts_task_get；'
-          + '宿主已自动记录执行步骤，切勿手动调用 prts_task_step_begin/prts_task_step_end；'
-          + '思考保持简洁直接行动，优先用脚本一步产出并复核；等待后台分支时禁止 Start-Sleep、循环轮询或反复 status 空等，必须推进主线落盘或复核；写 JSON/CSV 优先用 write 工具或 python encoding=\'utf-8\'（避免 PowerShell BOM 与 Export-Csv 多余引号）；'
-          + '绘图/PNG 优先用已安装的 Pillow (PIL) 或纯 Python/Node，不要浪费时间盲试未安装库或 pip install；'
-          + '写完 .xlsx/.docx/.png/.pdf/.json/.csv/.md 产物可用 prts_artifact_check 自检；'
-          + '产物就绪后请及时调用 prts_task_add_evidence 与 prts_task_claim_done 收尾'
-          + '（遇缺条件/无法完成时调用 prts_task_block）。',
+          '执行纪律: 任务状态与工作区已实时提供，无需重调 working_directory/prts_task_get，'
+          + '切勿手动调用 prts_task_step_begin/prts_task_step_end；'
+          + '优先用脚本一步产出并独立复核，禁止 Start-Sleep/循环轮询/空等；'
+          + '产物就绪后及时调用 prts_task_add_evidence 与 prts_task_claim_done（缺条件调 prts_task_block）。',
         )
+        const taskHay = `${task.title}\n${task.objective}\n${inputs.entries.join(' ')}\n${outputs.join(' ')}`
+        const needsArtifactHint =
+          (task.lastRejection !== undefined && task.lastRejection.trim() !== '')
+          || outputs.length > 0
+          || /\.(?:json|csv|xlsx|docx|pdf|png|jpg|md)\b|表格|报告|文档|交付物|图表/i.test(taskHay)
+        if (needsArtifactHint) {
+          const chartHint = /\.png\b|绘图|图表|plot|chart|figure/i.test(taskHay)
+            ? '绘图优先用已安装的 Pillow(PIL) 或纯 Python/Node，勿盲试 pip install；'
+            : ''
+          lines.push(
+            `产物提示: 写 JSON/CSV 优先用 write 或 python encoding='utf-8'（免 BOM）；${chartHint}交付物可用 prts_artifact_check 自检。`,
+          )
+        }
         if (deps.verifyOutputKeysBeforeEvidence === true) {
           lines.push(
             '字段核对: 若任务指定了 JSON 键名、CSV 表头或数值字段，输出必须逐字照抄顶层键名（勿改名、勿嵌套），写入后先用脚本回读核对全部键名与非空数值，无误再登记证据。',
@@ -236,7 +246,7 @@ export function attachTaskWorkbenchInjection(
       } else if (task.phase === 'verifying') {
         lines.push(
           '收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本；'
-          + '请直接用简洁要点向用户汇报核心结果、产物路径与核验结论并立即结束本轮回复。',
+          + '先给核心结论、关键数值与产物路径，再列核验口径并立即结束，不复述过程流水账或客套总结。',
         )
       }
 

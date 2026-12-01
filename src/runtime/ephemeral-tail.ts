@@ -12,6 +12,7 @@
  *   防止跨步或异常中止后泄漏旧尾块。
  */
 import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import { coalesceEphemeralTail } from './ephemeral-coalesce.ts'
 
 export const DEFAULT_EPHEMERAL_CHAINS = [
   'emotion',
@@ -43,6 +44,8 @@ export interface EphemeralTailOptions {
   getLlm?: () => EphemeralTailLlmLike | undefined
   /** 覆盖 `isAgentLoopRequest` 判定（仅测试用，默认走 `@deepseek-ai/dsh-llm`）。 */
   isAgentRequest?: (options: unknown) => boolean
+  /** 将多条易失尾块合并为 1 条紧凑 `[系统态势]` 尾块并剥离重复免责句，默认 false 保持单测兼容；`start.ts` 默认开启。 */
+  coalesce?: boolean
 }
 
 export interface EphemeralTailController {
@@ -120,6 +123,13 @@ export function attachEphemeralTail(
       if (messages.length === 0) {
         pendingBySession.delete(sessionId)
         return
+      }
+      if (opts.coalesce === true) {
+        try {
+          const merged = coalesceEphemeralTail(messages)
+          pendingBySession.set(sessionId, merged.length > 0 ? merged : [...messages])
+          return
+        } catch { /* 合包失败回落原数组直发，绝不丢尾块 */ }
       }
       pendingBySession.set(sessionId, [...messages])
     },

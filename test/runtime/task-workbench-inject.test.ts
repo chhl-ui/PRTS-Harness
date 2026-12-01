@@ -373,3 +373,34 @@ test('TW10: 收尾候选优先选择最终交付物而非辅助脚本', async ()
     rmSync(ws, { recursive: true, force: true })
   }
 })
+
+test('TW11: 按需纪律瘦身——纯代码任务不注入 Pillow/产物编码墙，含图表/数据文件时才追加产物提示', async () => {
+  const hook = makeHookCtx()
+  let task = makeTask({
+    title: '排查构建报错',
+    objective: '定位 TypeScript 类型检查失败原因并修复源码',
+  })
+  const wb = attachTaskWorkbenchInjection(hook.ctx, {
+    workspace: 'C:\\ws-tw11-nonexistent',
+    ledger: {
+      taskForSession: () => task,
+      steps: () => [makeStep(1)],
+      evidence: () => [],
+    },
+  })
+  try {
+    const dCode = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    const txtCode = ((dCode as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.doesNotMatch(txtCode, /Pillow|产物提示:/, '纯代码任务不应塞入绘图/编码产物墙')
+
+    task = makeTask({
+      title: '绘制频谱图表',
+      objective: '读取 data.csv 并绘制 out/spectrum.png 图表',
+    })
+    const dChart = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u2' }] })
+    const txtChart = ((dChart as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtChart, /产物提示:.*Pillow/)
+  } finally {
+    wb.dispose()
+  }
+})

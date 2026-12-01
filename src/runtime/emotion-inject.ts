@@ -46,10 +46,7 @@ export function attachEmotionInjection(hookCtx: HookContext, deps: EmotionInject
   const render = (): string => {
     const mood = deps.store.renderMood(now())
     if (mood === '') return ''
-    return [
-      `[表达基调] ${mood}`,
-      '这只影响语气与措辞，**不得**改变任何事实性回答：不因为情绪少报证据、不说得更肯定或更含糊。',
-    ].join('\n')
+    return `[表达基调] ${mood}（仅影响语气，不得改变事实与证据）`
   }
 
   const off = hookCtx.on('agent/pre-step', async (payload, next) => {
