@@ -61,8 +61,11 @@
 
 ### 上下文（Token）与本机算力边界
 
-- **Tier 0 固定底座**：系统提示 + 43 个 `prts_*` 工具（由 `test/runtime/tool-surface.test.ts` 守卫）+ DSH 内置工具，首轮前缀约 **10K–11K tokens**，依赖 Prompt Cache 吃掉续轮成本。
-- **Tier 3 瞬态尾块**：11 条注入链均走 `ephemeral-tail`（不写入 `session.v4.jsonl`，不破坏前缀缓存），其中 `meta-asset` 单链上限 600 tokens、`skill + meta-asset` 并发合并硬顶 800 tokens（`advisoryMaxTokens`）。
+- **Tier 0 固定底座（2026-12-01 动态裁剪后实测）**：全部 43 个 `prts_*` 工具（由 `test/runtime/tool-surface.test.ts` 守卫）保持全局注册，通过 DSH 原生 `tools.register(def, { when })`（`src/runtime/tool-profile.ts`，`PRTS_TOOL_PROFILE=full` 可回退）按粗粒度会话态暴露：
+  - **Chat 档**（无绑定任务）：可见 **23** 个 `prts_*`（含 DSH 9 工具共 32 个），`prts_*` Schema 字符 **`20,338 → 9,675`（-52.4%，~4,838 tok）**，总工具 Schema **`26,112 → 15,449`（-40.8%）**；
+  - **Task 档**（已绑定任务、无探索单）：可见 **35** 个 `prts_*`（隐藏 8 个探索中后段工具），`prts_*` Schema 字符 **`20,338 → 15,682`（-22.9%，~7,841 tok）**；
+  - **Exploration 档**（存在探索单/探索分支）：可见全部 **43** 个 `prts_*`，经描述精简后为 **19,709** 字符（-3.1%）。
+- **Tier 3 瞬态尾块（2026-12-01 协同合包后实测）**：11 条注入链经 `ephemeral-tail` + `ephemeral-coalesce.ts`（`PRTS_EPHEMERAL_COALESCE=off` 可回退）在送入 LLM 前合包为 **1 条统一 `[系统态势]` 尾块**并剥离重复免责句（五链并发实测 `5 → 1` 条气泡、`1,037 → 588` 字符，**-43.3%**）；同时经 `step-coordination.ts` 打通主记忆↔主动回忆双向去重与绑定任务三链去重，并保持 `skill + meta-asset` 合并硬顶 800 tokens（`advisoryMaxTokens`）。
 - **本机单卡多路并发物理上限（RTX 5080 16 GB / `llama-sage-q4`）**：
   - 显存硬边界：双后台槽位 + 父会话短时三路重叠已达 `13,788 / 16,303 MiB`，且 `sm_120` 禁用 Q8 KV 量化、Windows 2s TDR 线要求保守批大小 `-b 512 -ub 256`、禁裸传 `-np 1`（保 `kv_unified='true'`）。
   - 软护栏：`LocalGpuMutex` 默认 `PRTS_GPU_BACKGROUND_SLOTS=1`（硬上限 `2`）、`PolicyBundle.exploration.localMaxConcurrent` 默认 `1`（L0 上限 `2`）。
@@ -74,7 +77,7 @@
 
 1. **守住小内核（不膨胀 `L0` 10.9%）**：新增业务逻辑尽量放外围模块，不往 `ledger`/`authority`/`sandbox`/`core` 塞策略或 UI 逻辑。
 2. **控住 `src/runtime/`（当前 32.6%）**：继续沿用 `src/runtime/boot/` 与 `src/evolve/` 的拆法，避免任何新功能重新把 `start.ts` 推回 1,500+ LOC，并保持 `test/architecture/module-boundaries.test.ts`（`AB1`–`AB4`）红线不退化。
-3. **未来最值得减重的点是 Tier 0 工具面**：43 个 `prts_*` 工具构成每会话固定 ~10K token 税；若后续要进一步降本提速，优先做**按场景/模式裁剪工具暴露面**（复用 `tools.restrict`），而非重动内核或记忆层。
+3. **Tier 0 工具面与 Tier 3 瞬态尾块已完成首轮减重（2026-12-01）**：已落地 `tool-profile.ts`（Chat 档 -52.4% `prts_*` Schema）与 `ephemeral-coalesce.ts` + `step-coordination.ts`（5 链并发 -43.3% 字符、`5 → 1` 气泡）；后续如需进一步降本，可评估将 DSH 内置工具按场景收窄。
 4. **关注 `memory.sqlite` 增长**：它占 75% 磁盘体量，长期使用后重点关注 `mem_turns`/向量索引的定期归档与冗余清理，其余 9 个轻量库短期无需操心。
 
 ---
