@@ -143,13 +143,13 @@ test('MP10 llama-sage-q4 / llama-sage-q8 读写、env 映射与 localFallback ta
     assert.equal(q8.id, 'llama-sage-q8')
     assert.equal(q8.baseUrl, 'http://127.0.0.1:18080')
     assert.equal(q8.model, 'sage-a1.5-q8')
-    assert.equal(q8.contextWindow, 65_536)
+    assert.equal(q8.contextWindow, 131_072)
     assert.equal(readProfile(t.dir).id, 'llama-sage-q8')
 
     const q8Env = profileEnv(q8)
     assert.equal(q8Env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:18080')
     assert.equal(q8Env.PRTS_LLM_MODEL, 'sage-a1.5-q8')
-    assert.equal(q8Env.DSH_CONTEXT_WINDOW, '65536')
+    assert.equal(q8Env.DSH_CONTEXT_WINDOW, '131072')
     assert.equal(q8Env.DEEPSEEK_API_KEY, 'llama-local')
 
     const fb = writeLocalFallback(t.dir, { targetProfile: 'llama-sage-q4' })

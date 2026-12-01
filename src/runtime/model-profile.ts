@@ -1,6 +1,6 @@
 /**
  * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」「本地 Strata（128K 工作窗口）」与
- * 「本地 llama.cpp · Sage-A1.5（Q4 128K / Q8 64K）」之间选。
+ * 「本地 llama.cpp · Sage-A1.5（Q4 128K / Q8 128K）」之间选。
  *
  * 为什么是「切 profile + 重启」而不是热切：`dsh-llm-deepseek-api-key` 把 provider id
  * 硬编码为 `deepseek-official`（`lib/index.js:47`），同一进程注册两个会互相覆盖；
@@ -69,10 +69,10 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
   },
   {
     id: 'llama-sage-q8',
-    label: '本地 llama.cpp · Sage-A1.5 Q8（64K 高精档）',
+    label: '本地 llama.cpp · Sage-A1.5 Q8（128K 高精档）',
     baseUrl: 'http://127.0.0.1:18080',
     model: 'sage-a1.5-q8',
-    contextWindow: 65_536,
+    contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'llama-local',
   },
