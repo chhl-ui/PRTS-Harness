@@ -13,6 +13,7 @@
 import type { PriceTable } from '../cost/index.ts'
 import type { TaskSnapshot } from '../ledger/index.ts'
 import type { HybridRouter, HybridRouterStatus } from './hybrid-router.ts'
+import { isToolCallError } from './pwsh-error-guard.ts'
 import {
   isLocalProviderRoute,
   resolvePriceForProvider,
@@ -243,13 +244,14 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
 
   const offToolResult = deps.events?.on('tools/result', ((execution: unknown, result: unknown) => {
     try {
-      const exec = execution as { agent?: RouteAgentLike } | undefined
+      const exec = execution as { name?: unknown; agent?: RouteAgentLike } | undefined
       const agent = exec?.agent
       const sid = agent?.session?.id
       if (typeof sid !== 'string' || sid === '') return
       if (agent !== undefined) knownAgents.set(sid, agent)
 
-      const ok = (result as { isError?: boolean } | undefined)?.isError !== true
+      const toolName = typeof exec?.name === 'string' ? exec.name : ''
+      const ok = !isToolCallError(toolName, result)
       hybridRouter.recordToolOutcome(sid, ok)
 
       const st = stateOf(sid)

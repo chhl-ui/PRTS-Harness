@@ -123,8 +123,11 @@ import {
 } from './episode-recorder.ts'
 import { attachEvolutionScheduler, type EvolutionScheduler } from './evolution-scheduler.ts'
 import { createHybridRouter, resolveHybridRouteConfig, type HybridRouter } from './hybrid-router.ts'
+import { attachCompactionGuard } from './compaction-guard.ts'
+import { attachPwshErrorGuard } from './pwsh-error-guard.ts'
 import { attachRouteController, type RouteController } from './route-controller.ts'
 import {
+  isLocalProviderRoute,
   registerComplementaryRouteProviders,
   resolveCloudApiKey,
   resolveRouteEndpoints,
@@ -332,6 +335,7 @@ async function wireBootedRuntime(params: {
     getCloudApiKey,
   })
   let routeControllerRef: RouteController | undefined
+  let ownerUiReceiptsRef: OwnerUiReceiptQueue | undefined
   let episodeRecorder: EpisodeRecorder | undefined
 
   const explorationBlackboard = explorationStore === undefined
@@ -386,6 +390,27 @@ async function wireBootedRuntime(params: {
     },
   )
   disposables.add('hooks', () => foregroundGpuLock.dispose(), 'foregroundGpuLock')
+
+  const compactionGuard = attachCompactionGuard(
+    ctx as unknown as {
+      on(name: string, fn: (options: unknown, next: () => unknown) => unknown, options?: { global?: boolean; prepend?: boolean }): () => void
+      get?(name: string): unknown
+    },
+    {
+      isLocalRequest: (req) => {
+        const provider = typeof req.provider === 'string' ? req.provider : undefined
+        if (provider !== undefined) return isLocalProviderRoute(provider, routeEndpoints.primaryIsLocal)
+        const sid = typeof req.sessionId === 'string' ? req.sessionId : ''
+        return routeControllerRef?.isLocalForSession(sid) ?? routeEndpoints.primaryIsLocal
+      },
+      onRejected: (info) => {
+        console.error(
+          `[prts] compaction guard rejected degenerate summary (session=${info.sessionId ?? '?'}, len=${info.textLength}, toolCall=${info.hasToolCall}): ${info.reason}`,
+        )
+      },
+    },
+  )
+  disposables.add('hooks', () => compactionGuard.dispose(), 'compactionGuard')
 
   const egressFirewall = createEgressFirewall({ dataRoot: o.dataRoot })
   const authorityWiring = attachAuthorityGuard(ctx, tools, authority, {
@@ -445,8 +470,34 @@ async function wireBootedRuntime(params: {
       if (explorationRunner?.handleLoopSuspected(ev) === true) return
       backgroundActors.handleLoopSuspected(ev)
     },
+    onLoopAbort: (ev) => {
+      if (explorationRunner?.handleLoopSuspected(ev) === true) return
+      if (backgroundActors.handleLoopSuspected(ev) === true) return
+      try {
+        const agents = ctx.get('agents') as {
+          get?(id: string): { cancel?(cause: { kind: 'user' }): void } | undefined
+          list?(): Array<{ session?: { id?: string }; cancel?(cause: { kind: 'user' }): void }>
+        } | undefined
+        const target = agents?.get?.(ev.sessionId)
+          ?? agents?.list?.().find((a) => a.session?.id === ev.sessionId)
+        target?.cancel?.({ kind: 'user' })
+      } catch { /* 取消失败不阻断工具结果 */ }
+      const notice = `已触发防死循环熔断：工具 ${ev.tool} 连续重复同参达 ${ev.count} 次（且连续忽略硬拦截），已自动中止本轮执行`
+      console.error(`[prts] ${notice} (session ${ev.sessionId})`)
+      try { ownerUiReceiptsRef?.enqueue(ev.sessionId, notice) } catch { /* ignore */ }
+    },
+    enforceLoopHardStop: process.env.PRTS_LOOP_HARD_STOP !== 'off',
   })
   disposables.add('hooks', () => ledgerHooks.dispose(), 'ledgerHooks')
+
+  const pwshErrorGuard = process.platform === 'win32'
+    ? attachPwshErrorGuard(
+        ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
+      )
+    : undefined
+  if (pwshErrorGuard !== undefined) {
+    disposables.add('hooks', () => pwshErrorGuard.dispose(), 'pwshErrorGuard')
+  }
 
   const silenceBudget = createSilenceBudget({
     ...resolveSilenceBudgetConfig(),
@@ -643,6 +694,7 @@ async function wireBootedRuntime(params: {
   disposables.add('hooks', () => assembly.dispose(), 'assembly')
 
   const ownerUiReceipts = createOwnerUiReceiptQueue()
+  ownerUiReceiptsRef = ownerUiReceipts
   const ownerUiSync = attachOwnerUiSync(ctx as unknown as OwnerUiSyncContext, ownerUiReceipts)
   disposables.add('hooks', () => ownerUiSync.dispose(), 'ownerUiSync')
 

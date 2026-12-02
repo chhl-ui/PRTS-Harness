@@ -202,6 +202,7 @@
       Run commands in a persistent PowerShell shell (Windows paths C:\... and $env:NAME).
       * Do not XML-escape "command". Outbound HTTP works direct (.NET proxy cleared); never set -Proxy or HTTP(S)_PROXY.
       * Write UTF-8 without BOM via 'write' or python encoding='utf-8' (avoid Out-File/Set-Content -Encoding UTF8).
+      * Chain commands with ';' (not '&&' before env assignments) and quote paths with backslashes (e.g. Set-Location 'C:\dir'; $env:PYTHONPATH='C:\dir'; & python ...).
       * Avoid huge stdout; run long-lived jobs in background.
 
 - id: sessions

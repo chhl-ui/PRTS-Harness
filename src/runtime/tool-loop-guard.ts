@@ -30,6 +30,14 @@ export interface LoopGuardDeps {
   sameToolFloodThreshold?: number
   /** 受 `sameToolFloodThreshold` 约束的只读/检索工具名列表。 */
   floodTools?: readonly string[]
+  /** 滑动窗口大小（最近 N 步防回跳），默认 12。 */
+  windowSize?: number
+  /** 滑动窗口内同指纹累计触发阈值，默认 max(threshold, 5)。 */
+  windowThreshold?: number
+  /** 执行前硬拦截阈值（返回 isError:true 拒绝执行），默认同 threshold（5）。 */
+  blockThreshold?: number
+  /** 超限止损阈值（连吃硬拦仍重发则中止当前轮），默认 max(blockThreshold + 2, 7)。 */
+  abortThreshold?: number
   /** 判定成立时的回调。想接审计用 `attachToolLoopAudit`，不必直接传这个。 */
   onSuspect?: (e: SuspectEvent) => void
 }
@@ -60,14 +68,23 @@ export interface SuspectEvent {
   kind: 'tool.loop.suspected'
   sessionId: string
   tool: string
-  /** 阈值那一次的连续次数。事后能看出是「第 3 次就报了」还是「跑到第 9 次才报」。 */
+  /** 阈值那一次的连续或窗口累计次数。事后能看出是「第 3 次就报了」还是「跑到第 9 次才报」。 */
   count: number
   fingerprint: string
+  /** 是否达到超限止损阈值（默认 ≥ 7 次重复，要求中止主会话当前轮）。 */
+  abort?: boolean
 }
 
 export type LoopVerdict =
   | { kind: 'ok'; count: number }
-  | { kind: 'suspect'; count: number; fingerprint: string }
+  | { kind: 'suspect'; count: number; fingerprint: string; abort?: boolean }
+
+export interface LoopBlockDecision {
+  blocked: boolean
+  abort: boolean
+  count: number
+  fingerprint: string
+}
 
 /**
  * 参数指纹：递归排序对象键后再序列化。
@@ -103,8 +120,16 @@ export class ToolLoopGuard {
   private readonly consecutiveErrorThreshold: number
   private readonly sameToolFloodThreshold: number
   private readonly floodTools: ReadonlySet<string>
-  /** sessionId → 上一个指纹与已连续次数。只留最近一次，历史不需要。 */
+  private readonly windowSize: number
+  private readonly windowThreshold: number
+  private readonly blockThreshold: number
+  private readonly abortThreshold: number
+  /** sessionId → 上一个指纹与已连续次数。 */
   private readonly state = new Map<string, { fingerprint: string; count: number }>()
+  /** sessionId → 最近 windowSize 次调用的指纹滑窗（防止中间插 1 步别的调用就重置复发）。 */
+  private readonly recentWindow = new Map<string, string[]>()
+  /** sessionId → 已触发超限止损标记。 */
+  private readonly abortTriggered = new Set<string>()
   /** sessionId → 连续 isError 次数。 */
   private readonly errorStreak = new Map<string, number>()
   /** sessionId → 同一 flood 工具连续调用次数。 */
@@ -124,6 +149,16 @@ export class ToolLoopGuard {
     const sf = deps.sameToolFloodThreshold ?? 8
     this.sameToolFloodThreshold = Number.isFinite(sf) && sf >= 2 ? Math.floor(sf) : 8
     this.floodTools = new Set(deps.floodTools ?? DEFAULT_FLOOD_TOOLS)
+    const ws = deps.windowSize ?? 12
+    this.windowSize = Number.isFinite(ws) && ws >= 4 ? Math.floor(ws) : 12
+    const defaultWindowThreshold = Math.max(this.threshold, 5)
+    const wt = deps.windowThreshold ?? defaultWindowThreshold
+    this.windowThreshold = Number.isFinite(wt) && wt >= 2 ? Math.floor(wt) : defaultWindowThreshold
+    const bt = deps.blockThreshold ?? this.threshold
+    this.blockThreshold = Number.isFinite(bt) && bt >= 2 ? Math.floor(bt) : this.threshold
+    const defaultAbort = Math.max(this.blockThreshold + 2, 7)
+    const at = deps.abortThreshold ?? defaultAbort
+    this.abortThreshold = Number.isFinite(at) && at >= this.blockThreshold ? Math.floor(at) : defaultAbort
     if (deps.onSuspect !== undefined) this.listeners.add(deps.onSuspect)
   }
 
@@ -140,11 +175,52 @@ export class ToolLoopGuard {
     return hint
   }
 
+  /**
+   * 执行前硬拦截查询（供 `tools/execute` 在执行工具体前调用）。
+   * 仅只读推算“如果放行本次调用将达到的连续次数与滑窗次数”，不修改内部状态。
+   */
+  shouldBlock(sessionId: string, toolName: string, args: unknown): LoopBlockDecision {
+    const fingerprint = `${toolName}:${fingerprintArgs(args)}`
+    const prev = this.state.get(sessionId)
+    const nextStreak = prev !== undefined && prev.fingerprint === fingerprint ? prev.count + 1 : 1
+    const win = this.recentWindow.get(sessionId)
+    const tail = win === undefined
+      ? []
+      : win.length >= this.windowSize
+        ? win.slice(win.length - (this.windowSize - 1))
+        : win
+    let nextWindowCount = 1
+    for (const fp of tail) {
+      if (fp === fingerprint) nextWindowCount += 1
+    }
+    const count = Math.max(nextStreak, nextWindowCount)
+    const blocked = nextStreak >= this.blockThreshold || nextWindowCount >= this.windowThreshold
+    const abort = nextStreak >= this.abortThreshold || nextWindowCount >= this.abortThreshold
+    return { blocked, abort, count, fingerprint }
+  }
+
+  /** 返回该会话是否已触达超限止损阈值。 */
+  shouldAbort(sessionId: string): boolean {
+    return this.abortTriggered.has(sessionId)
+  }
+
   observe(o: LoopObservation): LoopVerdict {
     const fingerprint = `${o.toolName}:${fingerprintArgs(o.args)}`
     const prev = this.state.get(o.sessionId)
     const count = prev !== undefined && prev.fingerprint === fingerprint ? prev.count + 1 : 1
     this.state.set(o.sessionId, { fingerprint, count })
+
+    let win = this.recentWindow.get(o.sessionId)
+    if (win === undefined) {
+      win = []
+      this.recentWindow.set(o.sessionId, win)
+    }
+    win.push(fingerprint)
+    if (win.length > this.windowSize) win.splice(0, win.length - this.windowSize)
+    let windowCount = 0
+    for (const fp of win) {
+      if (fp === fingerprint) windowCount += 1
+    }
 
     const errors = o.isError === true ? (this.errorStreak.get(o.sessionId) ?? 0) + 1 : 0
     if (errors > 0) this.errorStreak.set(o.sessionId, errors)
@@ -159,12 +235,13 @@ export class ToolLoopGuard {
       this.toolRun.delete(o.sessionId)
     }
 
-    if (count >= this.softRepeatThreshold) {
+    const repeatCount = Math.max(count, windowCount >= this.windowThreshold ? windowCount : 0)
+    if (repeatCount >= this.softRepeatThreshold) {
       this.pendingHints.set(o.sessionId, {
         kind: 'identical-repeat',
         sessionId: o.sessionId,
         tool: o.toolName,
-        count,
+        count: repeatCount,
       })
     } else if (o.isError === true && errors >= this.consecutiveErrorThreshold) {
       this.pendingHints.set(o.sessionId, {
@@ -185,31 +262,40 @@ export class ToolLoopGuard {
       })
     }
 
-    if (count < this.threshold) return { kind: 'ok', count }
+    const hitSuspect = count >= this.threshold || windowCount >= this.windowThreshold
+    if (!hitSuspect) return { kind: 'ok', count }
+    const suspectCount = Math.max(count, windowCount)
+    const abort = suspectCount >= this.abortThreshold
+    if (abort) this.abortTriggered.add(o.sessionId)
     const event: SuspectEvent = {
       kind: 'tool.loop.suspected',
       sessionId: o.sessionId,
       tool: o.toolName,
-      count,
+      count: suspectCount,
       fingerprint,
+      ...(abort ? { abort: true } : {}),
     }
     for (const fn of this.listeners) {
       // 订阅者（审计 / 日志）失败不得改变判定结果，也不得让 observe 抛错——
       // 观测是增强，不是闸门。
       try { fn(event) } catch { /* 忽略：判定照常返回 */ }
     }
-    return { kind: 'suspect', count, fingerprint }
+    return { kind: 'suspect', count: suspectCount, fingerprint, ...(abort ? { abort: true } : {}) }
   }
 
   /** 清掉某会话（或全部）的计数。会话结束、工具集变化后不该沿用旧计数。 */
   reset(sessionId?: string): void {
     if (sessionId === undefined) {
       this.state.clear()
+      this.recentWindow.clear()
+      this.abortTriggered.clear()
       this.errorStreak.clear()
       this.toolRun.clear()
       this.pendingHints.clear()
     } else {
       this.state.delete(sessionId)
+      this.recentWindow.delete(sessionId)
+      this.abortTriggered.delete(sessionId)
       this.errorStreak.delete(sessionId)
       this.toolRun.delete(sessionId)
       this.pendingHints.delete(sessionId)

@@ -10,6 +10,7 @@
 import type { Authority } from '../authority/index.ts'
 import { priceOf, type CostStore, type PriceTable } from '../cost/index.ts'
 import { usageExceeded, type Ledger, type TaskId, type TaskSnapshot } from '../ledger/index.ts'
+import { isToolCallError } from './pwsh-error-guard.ts'
 import { isLedgerTool, type StepAllocator } from './task-tools.ts'
 import { isSandboxDenial } from './tool-denial.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
@@ -47,6 +48,10 @@ export interface LedgerHooksDeps {
   onBudgetExceeded?: (taskId: TaskId, snap: TaskSnapshot) => void
   /** `ToolLoopGuard` 触发疑似循环时回调（供后台 Actor 自动止损）。 */
   onLoopSuspected?: (e: SuspectEvent) => void
+  /** `ToolLoopGuard` 达到超限止损阈值（默认 ≥ 7 次重复）时回调（供主会话中止当前轮）。 */
+  onLoopAbort?: (e: SuspectEvent) => void
+  /** 是否在 `tools/execute` 执行前对超阈值同参重复做硬拦截（默认 true）。 */
+  enforceLoopHardStop?: boolean
 }
 
 export interface LedgerHooks {
@@ -67,15 +72,41 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
   /** callId → 本进程已 begin 的 step；被守卫拒绝的调用不会进这张表。 */
   const startedSteps = new Map<string, { taskId: TaskId; stepNo: number }>()
 
+  const toolLoopGuard = new ToolLoopGuard(
+    deps.loopHintErrorThreshold === undefined
+      ? {}
+      : { consecutiveErrorThreshold: deps.loopHintErrorThreshold },
+  )
+  const enforceLoopHardStop = deps.enforceLoopHardStop !== false
+  const detachToolLoopAudit = attachToolLoopAudit(toolLoopGuard, authority.auditLog)
+
   const offToolExecute = ctx.on('tools/execute', async (execution: unknown, next: () => unknown) => {
     const exec = execution as {
       readonly callId: unknown
       readonly name: string
+      readonly arguments?: unknown
       readonly agent?: { session?: { id?: string } }
     }
     if (typeof exec.name === 'string' && isLedgerTool(exec.name)) return next()
+    const sessionId = exec.agent?.session?.id
+    if (enforceLoopHardStop && typeof exec.name === 'string' && sessionId !== undefined && sessionId !== '') {
+      const block = toolLoopGuard.shouldBlock(sessionId, exec.name, exec.arguments)
+      if (block.blocked) {
+        const message =
+          `LOOP_GUARD_BLOCKED: 工具 ${exec.name} 与前序调用参数完全相同（第 ${block.count} 次重复）并已被硬拦截，`
+          + `严禁再次重复此调用。请立即核对前序结果、更换方法/参数，或直接向用户说明卡点。`
+        return {
+          isError: true,
+          error: {
+            name: 'LoopGuardBlockedError',
+            code: 'LOOP_GUARD_BLOCKED',
+            message,
+          },
+          content: [{ type: 'text', text: message }],
+        }
+      }
+    }
     try {
-      const sessionId = exec.agent?.session?.id
       if (sessionId !== undefined && sessionId !== '') {
         const task = ledger.taskForSession(sessionId)
         if (task !== undefined && task.phase === 'active') {
@@ -103,12 +134,6 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
     return next()
   })
 
-  const toolLoopGuard = new ToolLoopGuard(
-    deps.loopHintErrorThreshold === undefined
-      ? {}
-      : { consecutiveErrorThreshold: deps.loopHintErrorThreshold },
-  )
-  const detachToolLoopAudit = attachToolLoopAudit(toolLoopGuard, authority.auditLog)
   const offToolResult = events?.on('tools/result', ((execution: unknown, result: unknown) => {
     try {
       const exec = execution as {
@@ -124,22 +149,29 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
             sessionId: loopSessionId,
             toolName: exec.name,
             args: exec.arguments,
-            isError: (result as { isError?: boolean } | undefined)?.isError === true,
+            isError: isToolCallError(exec.name, result),
           })
           if (verdict.kind === 'suspect') {
             console.error(
-              `[prts] tool loop suspected: ${exec.name} 连续 ${verdict.count} 次相同参数`
+              `[prts] tool loop suspected: ${exec.name} 重复 ${verdict.count} 次相同参数`
               + `（session ${loopSessionId}，指纹 ${verdict.fingerprint}）`,
             )
+            const ev: SuspectEvent = {
+              kind: 'tool.loop.suspected',
+              sessionId: loopSessionId,
+              tool: exec.name,
+              count: verdict.count,
+              fingerprint: verdict.fingerprint,
+              ...(verdict.abort === true ? { abort: true } : {}),
+            }
             try {
-              deps.onLoopSuspected?.({
-                kind: 'tool.loop.suspected',
-                sessionId: loopSessionId,
-                tool: exec.name,
-                count: verdict.count,
-                fingerprint: verdict.fingerprint,
-              })
+              deps.onLoopSuspected?.(ev)
             } catch { /* 循环止损回调失败不阻断工具结果 */ }
+            if (verdict.abort === true) {
+              try {
+                deps.onLoopAbort?.(ev)
+              } catch { /* 超限中止回调失败不阻断工具结果 */ }
+            }
           }
         }
       } catch { /* 循环检测是观测，失败静默 */ }
