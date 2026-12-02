@@ -50,6 +50,21 @@ function extractText(content: unknown): string {
     .trim()
 }
 
+/**
+ * Phase 2C：清洗多步助手回复入库文本。
+ * - 单步：原样去首尾空白返回；
+ * - 多步：若最后一步含实质正文（≥ 20 字），只保存干净的最后一步（丢弃前序工具前导碎念）；
+ *   若最后一步不足 20 字，则将各非空步以双换行 `\n\n` 连接，避免无分隔粘连。
+ */
+export function finalizeAssistantTurnText(steps: readonly string[], finalStepMinChars = 20): string {
+  const nonEmpty = steps.map((s) => s.trim()).filter((s) => s !== '')
+  if (nonEmpty.length === 0) return ''
+  if (nonEmpty.length === 1) return nonEmpty[0]!
+  const last = nonEmpty[nonEmpty.length - 1]!
+  if (last.length >= finalStepMinChars) return last
+  return nonEmpty.join('\n\n')
+}
+
 export function attachMemoryTurnCapture(input: {
   memory?: MemoryStore
   events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
@@ -87,7 +102,7 @@ export function attachMemoryTurnCapture(input: {
     }
   }) as never)
 
-  const assistantBuffers = new Map<string, string>()
+  const assistantSteps = new Map<string, string[]>()
 
   const offMemoryAssistantStream = events.on('agent/assistant-stream', ((payload: unknown) => {
     try {
@@ -99,10 +114,32 @@ export function attachMemoryTurnCapture(input: {
       if (typeof sid !== 'string' || sid === '') return
       if (isSyntheticMemorySession(sid)) return
       const frame = p.frame
-      if (frame?.type !== 'chunk' || frame.chunk?.type !== 'text-delta') return
+      if (frame?.type === 'start') {
+        const steps = assistantSteps.get(sid)
+        if (steps === undefined) {
+          assistantSteps.set(sid, [''])
+        } else if (steps.length === 0 || steps[steps.length - 1] !== '') {
+          steps.push('')
+        }
+        return
+      }
+      if (frame?.type !== 'chunk') return
+      if (frame.chunk?.type === 'tool-call-delta') {
+        const steps = assistantSteps.get(sid)
+        if (steps !== undefined && steps.length > 0 && steps[steps.length - 1] !== '') {
+          steps.push('')
+        }
+        return
+      }
+      if (frame.chunk?.type !== 'text-delta') return
       const text = frame.chunk.text
       if (typeof text !== 'string' || text === '') return
-      assistantBuffers.set(sid, (assistantBuffers.get(sid) ?? '') + text)
+      let steps = assistantSteps.get(sid)
+      if (steps === undefined || steps.length === 0) {
+        steps = ['']
+        assistantSteps.set(sid, steps)
+      }
+      steps[steps.length - 1] = `${steps[steps.length - 1]!}${text}`
     } catch (error) {
       console.error(`[prts] memory stream buffer failed: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -113,8 +150,9 @@ export function attachMemoryTurnCapture(input: {
       const p = payload as { agent?: { session?: { id?: string } }; turn?: number }
       const sid = p.agent?.session?.id
       if (typeof sid !== 'string' || sid === '') return
-      const text = (assistantBuffers.get(sid) ?? '').trim()
-      assistantBuffers.delete(sid)
+      const steps = assistantSteps.get(sid) ?? []
+      assistantSteps.delete(sid)
+      const text = finalizeAssistantTurnText(steps)
       if (isSyntheticMemorySession(sid)) return
       if (text === '') return
       memory.recordTurn({

@@ -79,6 +79,72 @@ const UNITS = 'mm|cm|km|m|kg|g|mg|gb|mb|tb|kb|ms|s|sec|min|mins|h|hr|hrs|%|px|fp
 const QUOTED = [/["“]([^"”\n]{2,60})["”]/g]
 const ACRONYM = /\b[A-Z]{2,5}\b/g
 const QUANTITY = new RegExp(`\\b\\d+(?:[.,]\\d+)?\\s?(?:${UNITS})\\b`, 'gi')
+/** PowerShell 批准动词集合：仅在 `Verb-Noun` Cmdlet 形态下用于过滤命令噪声。 */
+const PWSH_CMDLET_VERBS = new Set([
+  'get', 'set', 'new', 'remove', 'invoke', 'test', 'select', 'where', 'foreach',
+  'write', 'read', 'out', 'format', 'start', 'stop', 'restart', 'copy', 'move',
+  'rename', 'clear', 'resolve', 'split', 'join', 'convertto', 'convertfrom',
+  'export', 'import', 'add', 'update', 'enable', 'disable', 'measure', 'compare',
+  'sort', 'group', 'find', 'register', 'unregister', 'grant', 'revoke', 'mkdir',
+])
+
+/** 命令日志 / 系统路径 / PowerShell 常见噪声键（规范化小写），绝不作为自然语言实体入图。 */
+const CODE_NOISE_KEYS = new Set([
+  'force', 'recurse', 'itemtype', 'itemtype file', 'itemtype directory',
+  'erroraction', 'erroraction silentlycontinue', 'silentlycontinue', 'noprofile',
+  'nologo', 'noninteractive', 'executionpolicy', 'bypass', 'encoding', 'utf8',
+  'categoryinfo', 'fullyqualifiederrorid', 'invocationinfo', 'positionmessage',
+  'permissiondenied', 'unauthorizedaccess', 'objectnotfound', 'commandnotfound',
+  'program files', 'program files x86', 'system32', 'appdata', 'localappdata',
+  'powershell', 'pwsh', 'cmdlet', 'stdout', 'stderr', 'exitcode', 'lastexitcode',
+])
+
+/** 驼峰异常 / 错误类名（如 UnauthorizedAccessException / FileNotFoundError / ParseException）。 */
+const EXCEPTION_IDENT_RE = /^[A-Z][A-Za-z0-9]*(?:Exception|Error|Command)$/
+
+function isCodeOrShellNoise(raw: string, words: string[], text: string, at: number): boolean {
+  const joinedLower = words.join(' ').toLowerCase()
+  if (CODE_NOISE_KEYS.has(joinedLower)) return true
+
+  // 1. CLI 参数旗标（如 `-Force`、`-ItemType File`、`-ErrorAction SilentlyContinue`）
+  //    仅过滤前面是空白/行首紧接 `-` 的旗标，不误伤复合词（如 `Wi-Fi`）。
+  if (at > 0 && text[at - 1] === '-' && (at === 1 || /[\s([{'",]/.test(text[at - 2]!))) {
+    return true
+  }
+
+  // 2. Windows 盘符路径内部段（如 `C:\Users\Administrator`、`C:\Program Files\...`）
+  if (at > 0 && (text[at - 1] === '\\' || text[at - 1] === '/')) {
+    return true
+  }
+  const afterChar = text[at + raw.length]
+  if (afterChar === ':' && words.length >= 1 && words[words.length - 1]!.length === 1) {
+    // 形如 `New-Item C:` 被截成 `New-Item C`
+    return true
+  }
+
+  // 3. PowerShell `Verb-Noun` Cmdlet（如 `New-Item`、`Invoke-WebRequest`、`Get-ChildItem`）
+  if (raw.includes('-')) {
+    const firstDash = raw.indexOf('-')
+    const verb = raw.slice(0, firstDash).toLowerCase()
+    const rest = raw.slice(firstDash + 1)
+    if (PWSH_CMDLET_VERBS.has(verb) && /^[A-Z][A-Za-z0-9]+/.test(rest)) {
+      return true
+    }
+  }
+
+  // 4. .NET / Python 异常与命令类名（如 `UnauthorizedAccessException`、`FileNotFoundError`）
+  if (words.some((w) => EXCEPTION_IDENT_RE.test(w))) {
+    return true
+  }
+
+  // 5. 紧接 `.` 构成 .NET 命名空间链的片段（如 `Microsoft.PowerShell.Commands`）
+  if (at > 0 && text[at - 1] === '.' && at >= 2 && /[A-Za-z0-9_]/.test(text[at - 2]!)) {
+    return true
+  }
+
+  return false
+}
+
 /** 句中连续大写开头的词序列（1–4 个词），如 `Adobe Premiere Pro`、`Sony A7R IV`。 */
 const PROPER = /\b[A-Z][A-Za-z0-9]*(?:[ -][A-Z][A-Za-z0-9]*){0,3}\b/g
 
@@ -177,6 +243,7 @@ export function extractEntities(text: string): ExtractedEntity[] {
     }
     const first = effective[0].toLowerCase()
     if (STOPWORDS.has(first)) continue
+    if (isCodeOrShellNoise(raw, effective, text, at)) continue
     const name = effective.join(' ')
     if (name.length < 2) continue
     add(name, 'proper')

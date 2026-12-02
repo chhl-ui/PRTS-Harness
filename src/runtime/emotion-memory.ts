@@ -99,9 +99,20 @@ export interface MemoryRecallDeps {
   log?: (msg: string) => void
 }
 
+/** 过滤测试/输出格式控制类短指令，避免往情绪链写“想起旧事：用一句话回答”。 */
+const RECALL_NOISE_RE = /(?:用一句话回答|一句话|一个字|两个字回复|只读[，,]?不要修改|不重写文件|不重新读参考库|只诊断不改|原样贴出输出|删除测试文件|控制在\s*\d+\s*字以内)/
+
+function isEligibleRecallFact(h: MemoryHit): boolean {
+  if (h.kind !== 'fact') return false
+  const t = h.text.trim()
+  if (t.length < 6) return false
+  if (RECALL_NOISE_RE.test(t)) return false
+  return true
+}
+
 /**
  * 接 memory-inject 的 onHits：注入成功后调用。
- * 每次注入最多写一条（第一条 fact 命中）；自吞异常是契约（见文件头）。
+ * 每次注入最多写一条（第一条实质 fact 命中）；自吞异常是契约（见文件头）。
  */
 export function createMemoryRecallSignal(
   deps: MemoryRecallDeps,
@@ -110,7 +121,7 @@ export function createMemoryRecallSignal(
   const log = deps.log ?? ((msg: string) => console.error(msg))
   return (hits, ctx) => {
     try {
-      const fact = hits.find((h) => h.kind === 'fact' && h.text.trim() !== '')
+      const fact = hits.find(isEligibleRecallFact)
       if (fact === undefined) return
       const lastRecallAtMs = deps.emotion.lastEventAtMs(RECALL_COMPONENT, fact.id)
       if (!shouldWriteRecall({ nowMs: ctx.nowMs, lastRecallAtMs, cooldownMs })) return

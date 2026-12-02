@@ -459,16 +459,29 @@ export function queryTimeline(db: DatabaseSync, opts: QueryTimelineOptions): Tim
       }
     }
 
+/** 2 字中文泛词停用表：避免单个高频通用词在 LIKE 兜底中乱匹配无关历史时间线。 */
+const SHORT_CJK_FALLBACK_STOP = new Set([
+  '测试', '功能', '具体', '需求', '决定', '评估', '查看', '确认', '文件', '目录',
+  '问题', '插件', '系统', '使用', '操作', '处理', '运行', '执行', '分析', '优化',
+  '开始', '完成', '继续', '修改', '创建', '检查', '代码', '脚本', '模块', '方案',
+  '模式', '工具', '方法', '步骤', '结果', '情况', '内容', '信息', '数据', '工作',
+  '项目', '任务', '相关', '主要', '现在', '之后', '之前', '如何', '怎么', '什么',
+  '可以', '需要', '应该', '没有', '已经', '还是', '这个', '那个', '这些', '那些',
+  '一个', '两种', '区别', '目前', '进行', '支持', '实现', '方式', '部分', '全部',
+  '加载', '试用', '一下', '里面', '什么', '有什么', '先看', '看看',
+])
+
     if (entityKeys.size === 0 && directEventIds.size === 0 && tokens.length > 0) {
-      const shortTokens = tokens
-        .filter((t) => {
-          const lower = t.toLowerCase()
-          if (TIMELINE_QUERY_NOISE.has(lower)) return false
-          const len = [...lower].length
-          if (len !== 2) return false
-          return informativeTokens.length === 0 || /[\u4e00-\u9fff]/.test(lower)
-        })
-        .slice(0, 6)
+      const shortTokens = [...new Set(
+        tokens
+          .map((t) => t.toLowerCase())
+          .filter((lower) => {
+            if (TIMELINE_QUERY_NOISE.has(lower) || SHORT_CJK_FALLBACK_STOP.has(lower)) return false
+            const len = [...lower].length
+            if (len !== 2) return false
+            return informativeTokens.length === 0 || /[\u4e00-\u9fff]/.test(lower)
+          }),
+      )].slice(0, 6)
       if (shortTokens.length > 0) {
         const shortClauses = shortTokens.map(() => "(e.entity_key LIKE ? ESCAPE '\\' OR e.event_summary LIKE ? ESCAPE '\\')")
         const shortArgs = shortTokens.flatMap((t) => {
@@ -476,18 +489,31 @@ export function queryTimeline(db: DatabaseSync, opts: QueryTimelineOptions): Tim
           return [pat, pat]
         })
         const matched = db.prepare(
-          `SELECT e.event_id AS eid, e.entity_key AS ek
+          `SELECT e.event_id AS eid, e.entity_key AS ek, e.event_summary AS summary,
+                  COALESCE(e.occurred_at_ms, 0) AS ts
              FROM mem_timeline_events e
             WHERE e.scope = ? AND e.origin IN (${originSlots}) AND e.deleted_at_ms IS NULL
               AND (${shortClauses.join(' OR ')})
+            ORDER BY ts DESC, e.event_id DESC
             LIMIT 24`,
-        ).all(scope, ...origins, ...shortArgs) as Array<{ eid: string; ek: string }>
-        const maxGeneric = Math.min(limit, 6)
+        ).all(scope, ...origins, ...shortArgs) as Array<{ eid: string; ek: string; summary: string; ts: number }>
+        const minHits = shortTokens.length >= 2 ? 2 : 1
+        const scored: Array<{ eid: string; ek: string; hits: number; ts: number }> = []
         for (const r of matched) {
-          if (GENERIC_SUBJECTS.has(r.ek)) {
-            if (directEventIds.size < maxGeneric) directEventIds.add(r.eid)
-          } else if (entityKeys.size < MAX_FTS_ENTITIES) {
-            entityKeys.add(r.ek)
+          const hay = `${r.ek} ${r.summary}`.toLowerCase()
+          let hits = 0
+          for (const tok of shortTokens) {
+            if (hay.includes(tok)) hits += 1
+          }
+          if (hits >= minHits) scored.push({ eid: r.eid, ek: r.ek, hits, ts: r.ts })
+        }
+        scored.sort((a, b) => (b.hits - a.hits) || (b.ts - a.ts))
+        const maxDirect = Math.min(limit, 6)
+        for (const item of scored.slice(0, maxDirect)) {
+          if (item.hits >= 2 && !GENERIC_SUBJECTS.has(item.ek) && entityKeys.size < MAX_FTS_ENTITIES) {
+            entityKeys.add(item.ek)
+          } else {
+            directEventIds.add(item.eid)
           }
         }
       }

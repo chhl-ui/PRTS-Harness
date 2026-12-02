@@ -210,12 +210,16 @@ function buildCognitiveContextBlock(
     worldStateMinSim: number
     maxTokens?: number
     estimateTokens: (text: string) => number
+    sessionId?: string
+    includeOwnSession?: boolean
+    seen?: ReadonlySet<string>
   },
-): string {
-  if (opts.maxTokens !== undefined && opts.maxTokens <= 0) return ''
+): { text: string; keys: string[] } {
+  if (opts.maxTokens !== undefined && opts.maxTokens <= 0) return { text: '', keys: [] }
   const storeAny = store as Partial<Pick<MemoryStore, 'searchPolicyRules' | 'searchWorldStates' | 'queryTimeline'>>
   const semanticOnly = opts.queryVector !== undefined
-  const lines: string[] = []
+  const entries: Array<{ key: string; line: string }> = []
+  const seen = opts.seen
 
   if (typeof storeAny.searchPolicyRules === 'function') {
     try {
@@ -228,7 +232,9 @@ function buildCognitiveContextBlock(
         limit: 5,
       })
       for (const r of rules) {
-        lines.push(`- [偏好规则${r.pinned ? '/钉住' : ''} | ${r.domain}] ${r.ruleText}`)
+        const key = `cog:policy:${r.ruleId}`
+        if (seen?.has(key) === true) continue
+        entries.push({ key, line: `- [偏好规则${r.pinned ? '/钉住' : ''} | ${r.domain}] ${r.ruleText}` })
       }
     } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
   }
@@ -244,7 +250,9 @@ function buildCognitiveContextBlock(
         limit: 6,
       })
       for (const w of states) {
-        lines.push(`- [当前状态 | ${w.subject}.${w.slotKey}] ${w.currentValue}`)
+        const key = `cog:ws:${w.stateId}`
+        if (seen?.has(key) === true) continue
+        entries.push({ key, line: `- [当前状态 | ${w.subject}.${w.slotKey}] ${w.currentValue}` })
       }
     } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
   }
@@ -257,26 +265,41 @@ function buildCognitiveContextBlock(
         limit: 6,
       })
       for (const ev of events) {
+        if (
+          opts.includeOwnSession !== true
+          && opts.sessionId !== undefined
+          && opts.sessionId !== ''
+          && ev.sessionId === opts.sessionId
+        ) {
+          continue
+        }
+        const key = `cog:tl:${ev.eventId}`
+        if (seen?.has(key) === true) continue
         const when = ev.occurredRaw !== null && ev.occurredRaw !== '' ? ` ${ev.occurredRaw}` : ''
-        lines.push(`- [相关时间线${when} | ${ev.entityKey}] ${ev.eventSummary}`)
+        entries.push({ key, line: `- [相关时间线${when} | ${ev.entityKey}] ${ev.eventSummary}` })
       }
     } catch { /* 单个投影查询失败不影响其他投影或原文注入 */ }
   }
 
-  if (lines.length === 0) return ''
+  if (entries.length === 0) return { text: '', keys: [] }
   const header = '[认知记忆摘要]（来自长期认知投影，供优先参考；与原文冲突时以时间标注与原文为准）：'
   if (opts.maxTokens === undefined) {
-    return [header, ...lines].join('\n')
-  }
-  if (opts.estimateTokens(header) > opts.maxTokens) return ''
-  const kept: string[] = []
-  for (const line of lines) {
-    const candidate = [header, ...kept, line].join('\n')
-    if (opts.estimateTokens(candidate) <= opts.maxTokens) {
-      kept.push(line)
+    return {
+      text: [header, ...entries.map((e) => e.line)].join('\n'),
+      keys: entries.map((e) => e.key),
     }
   }
-  return kept.length === 0 ? '' : [header, ...kept].join('\n')
+  if (opts.estimateTokens(header) > opts.maxTokens) return { text: '', keys: [] }
+  const kept: Array<{ key: string; line: string }> = []
+  for (const entry of entries) {
+    const candidate = [header, ...kept.map((e) => e.line), entry.line].join('\n')
+    if (opts.estimateTokens(candidate) <= opts.maxTokens) {
+      kept.push(entry)
+    }
+  }
+  return kept.length === 0
+    ? { text: '', keys: [] }
+    : { text: [header, ...kept.map((e) => e.line)].join('\n'), keys: kept.map((e) => e.key) }
 }
 
 const isSyntheticSessionId = (sid?: string): boolean =>
@@ -426,7 +449,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
       const cogMaxTokens = deps.budget === undefined
         ? undefined
         : Math.min(400, Math.floor(Math.max(0, deps.budget.maxTokens - BUDGET_HEADER_TOKENS) * 0.4))
-      const cognitiveBlock = includeCognitiveContext
+      const cognitive = includeCognitiveContext
         ? buildCognitiveContextBlock(deps.store, {
           query,
           ...(queryVector === undefined ? {} : { queryVector }),
@@ -434,8 +457,12 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           worldStateMinSim,
           ...(cogMaxTokens === undefined ? {} : { maxTokens: cogMaxTokens }),
           estimateTokens,
+          sessionId,
+          includeOwnSession,
+          seen,
         })
-        : ''
+        : { text: '', keys: [] }
+      const cognitiveBlock = cognitive.text
       const cognitiveTokens = cognitiveBlock === '' ? 0 : estimateTokens(cognitiveBlock)
       // ③ 预算裁剪：header 与可选认知摘要先从预算里扣掉，避免「装了 N 条但算不下 header」。
       // 未传 budget 且未开认知摘要 = 不限制（旧行为一字不变，默认接线前结果与历史一致）。
@@ -456,6 +483,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
 
       injectedSteps.add(stepKey)
       for (const h of hits) seen.add(h.id)
+      for (const k of cognitive.keys) seen.add(k)
       injectedHitIds.set(sessionId, seen)
       let text = cognitiveBlock
       if (hits.length > 0) {
