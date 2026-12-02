@@ -42,8 +42,8 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # 分层测试运行器（scripts/run-tests.mjs）：332 个测试文件（1721 用例）
-npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（326 个文件，1686 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：341 个测试文件（1767 用例）
+npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（332 个文件，1716 用例）
 npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
@@ -155,7 +155,7 @@ src\
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact / evolve）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
 scripts\        分层测试运行器（run-tests.mjs）与离线冻结验收/基准脚本
-test\           332 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           341 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根
