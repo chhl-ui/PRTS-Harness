@@ -261,3 +261,95 @@ export function stallProbeMessage(status: ModelBackendStatus): string {
   }
   return `[prts] 后端探测：${status.baseUrl} 不可达（${status.detail}）——不是模型在思考，是端点没起来。`
 }
+
+export interface DelayedModelReprobeOptions {
+  initialStatus: ModelBackendStatus
+  probe: () => Promise<ModelBackendStatus>
+  /** 轮询间隔（ms），默认 3000ms。 */
+  intervalMs?: number
+  /** 最长等待窗口（ms），默认 60000ms。 */
+  maxDurationMs?: number
+  /** 首次重探成功时的回调（同步 n_ctx、唤醒巩固等）。 */
+  onReady?: (status: ModelBackendStatus) => void
+}
+
+export interface DelayedModelReprobeHandle {
+  status(): ModelBackendStatus
+  triggerNow(): Promise<ModelBackendStatus>
+  dispose(): void
+}
+
+/**
+ * 冷启动延迟重探活（Phase 3A）：
+ * 当启动时本地模型后端尚未就绪（如桌面端 `chat:serve` 先于 `llama-server` 几秒拉起），
+ * 按固定间隔异步重试直到就绪或超时；一旦可达立即回调 `onReady` 核对 `n_ctx` 并解锁后台巩固。
+ * 初始已可达或官方跳过时为纯 no-op，不创建任何定时器。
+ */
+export function attachDelayedModelReprobe(opts: DelayedModelReprobeOptions): DelayedModelReprobeHandle {
+  let latest: ModelBackendStatus = opts.initialStatus
+  let disposed = false
+  let done = opts.initialStatus.skipped || opts.initialStatus.ok
+  let inflight: Promise<ModelBackendStatus> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const intervalMs = Math.max(5, Math.floor(opts.intervalMs ?? 3000))
+  const maxDurationMs = Math.max(intervalMs, Math.floor(opts.maxDurationMs ?? 60_000))
+  const deadline = Date.now() + maxDurationMs
+
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  const runProbe = async (): Promise<ModelBackendStatus> => {
+    if (done || disposed) return latest
+    if (inflight !== undefined) return inflight
+    inflight = (async () => {
+      try {
+        const st = await opts.probe()
+        latest = st
+        if (st.ok && !st.skipped) {
+          done = true
+          clearTimer()
+          try { opts.onReady?.(st) } catch { /* 观测/热同步异常不阻断运行时 */ }
+        }
+        return st
+      } catch {
+        return latest
+      } finally {
+        inflight = undefined
+      }
+    })()
+    return inflight
+  }
+
+  const scheduleNext = (): void => {
+    if (done || disposed) return
+    if (Date.now() >= deadline) {
+      done = true
+      return
+    }
+    timer = setTimeout(() => {
+      timer = undefined
+      void runProbe().then(() => {
+        if (!done && !disposed) scheduleNext()
+      })
+    }, intervalMs)
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref()
+    }
+  }
+
+  if (!done) scheduleNext()
+
+  return {
+    status: () => latest,
+    triggerNow: () => runProbe(),
+    dispose() {
+      disposed = true
+      done = true
+      clearTimer()
+    },
+  }
+}

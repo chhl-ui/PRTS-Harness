@@ -536,26 +536,41 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
     'prts_task_get',
     '读取本会话某个任务的完整执行现场：步骤列表与各自状态、已登记证据、接手信息'
     + '（下一步 / 未关闭待办 / 最后完成步骤）、阻塞原因、用量与预算。'
-    + '省略 taskId 时直接取当前绑定任务（本会话已绑定任务时首选直接无参调用本工具，无需先调 prts_task_list）。'
+    + '省略 taskId 时直接取当前绑定任务（本会话已绑定任务时首选直接无参调用本工具，无需先调 prts_task_list；日常对话无明确任务追踪需求时不必主动先调本工具）。'
     + 'stepCount 为 0 表示这个任务尚未开始——直接据此判断，不要另写脚本去读数据库或翻文件找进度。',
     { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
     {
+      active: { type: 'boolean' },
       task: {
-        type: 'object',
-        properties: {
-          taskId: { type: 'string' },
-          phase: { type: 'string' },
-          stepCount: { type: 'number' },
-          steps: { type: 'array', items: { type: 'object' } },
-          evidence: { type: 'array', items: { type: 'object' } },
-          resume: { type: 'object' },
-          blockedReason: { type: 'object' },
-        },
+        oneOf: [
+          {
+            type: 'object',
+            properties: {
+              taskId: { type: 'string' },
+              phase: { type: 'string' },
+              stepCount: { type: 'number' },
+              steps: { type: 'array', items: { type: 'object' } },
+              evidence: { type: 'array', items: { type: 'object' } },
+              resume: { type: 'object' },
+              blockedReason: { type: 'object' },
+            },
+            additionalProperties: true,
+          },
+          { type: 'null' },
+        ],
       },
     },
     (c) => {
+      const hasExplicitId = typeof c.explicitTaskId === 'string' && c.explicitTaskId.trim() !== ''
+      if (!hasExplicitId && ledger.taskForSession(c.sessionId) === undefined) {
+        return {
+          message: '本会话当前没有绑定进行中的任务，无需追踪任务，请直接响应用户请求。',
+          active: false,
+          task: null,
+        }
+      }
       const detail = buildDetail(ledger, taskIdOf(c))
-      return { message: detailMessage(detail), task: detail }
+      return { message: detailMessage(detail), active: true, task: detail }
     },
   )
 

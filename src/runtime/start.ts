@@ -91,7 +91,11 @@ import {
   type PriestessNoteStore,
   type SilenceBudget,
 } from '../proactive/index.ts'
-import type { ModelBackendStatus } from './model-probe.ts'
+import {
+  attachDelayedModelReprobe,
+  clampContextWindow,
+  type ModelBackendStatus,
+} from './model-probe.ts'
 import { readProfileIfPresent } from './model-profile.ts'
 import {
   installAnthropicSseCompat,
@@ -253,7 +257,7 @@ async function wireBootedRuntime(params: {
   disposeSseCompat: () => void
 }) {
   const { o, preflight, disposeSseCompat } = params
-  const { backend, aclContainerSids, appContainerProfile, persona, backendLine, bootPatches, modelProbe } = preflight
+  const { backend, aclContainerSids, appContainerProfile, persona, backendLine, bootPatches, modelProbe, startupProbe } = preflight
   const disposables = new DisposeRegistry()
   disposables.add('ctx', disposeSseCompat, 'sseCompat')
   if (persona !== undefined) disposables.add('aux-stores', () => persona.close(), 'persona')
@@ -1192,7 +1196,7 @@ async function wireBootedRuntime(params: {
     disposables.add('schedulers', () => evolutionScheduler.dispose(), 'evolutionScheduler')
   }
 
-  const memoryScheduler = setupMemoryScheduler({
+  const memorySchedulerSetup = setupMemoryScheduler({
     memory,
     emotion,
     gpuMutex,
@@ -1202,6 +1206,26 @@ async function wireBootedRuntime(params: {
     meterGeneration,
     disposables,
   })
+  const memoryScheduler = memorySchedulerSetup.scheduler
+
+  if (isLocalModel && !startupProbe.skipped && !startupProbe.ok) {
+    const delayedReprobe = attachDelayedModelReprobe({
+      initialStatus: startupProbe,
+      probe: modelProbe,
+      onReady: (st) => {
+        const ctxNote = st.maxContext !== undefined ? `, n_ctx=${st.maxContext}` : ''
+        console.error(`[prts] 本地模型后端延迟重探活已就绪（${st.baseUrl ?? 'local'}${ctxNote}）`)
+        const windowClamp = clampContextWindow(Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000'), st)
+        if (windowClamp.note !== null) {
+          console.error(windowClamp.note)
+          process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
+        }
+        memorySchedulerSetup.invalidateProbe()
+        void memoryScheduler?.runOnce()
+      },
+    })
+    disposables.add('schedulers', () => delayedReprobe.dispose(), 'delayedModelReprobe')
+  }
 
   const clockRegisteredTools = new Set<string>([
     ...taskTools.names,

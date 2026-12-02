@@ -46,6 +46,7 @@ export interface BootPreflightResult {
   backendLine: string
   bootPatches: unknown[]
   modelProbe: () => Promise<ModelBackendStatus>
+  startupProbe: ModelBackendStatus
 }
 
 export function createAppReady() {
@@ -223,5 +224,6 @@ export async function runBootPreflight(o: BootPreflightOptions): Promise<BootPre
     backendLine,
     bootPatches,
     modelProbe,
+    startupProbe,
   }
 }

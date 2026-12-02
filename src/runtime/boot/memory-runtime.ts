@@ -274,6 +274,11 @@ export function setupMemoryRetrieval(input: {
   }
 }
 
+export interface MemorySchedulerSetupResult {
+  scheduler: MemoryScheduler | undefined
+  invalidateProbe(): void
+}
+
 export function setupMemoryScheduler(input: {
   memory?: MemoryStore
   emotion?: EmotionStore
@@ -283,7 +288,7 @@ export function setupMemoryScheduler(input: {
   retrieval: MemoryRetrievalSetup
   meterGeneration: (g: TextGenerator) => TextGenerator
   disposables: DisposeRegistry
-}): MemoryScheduler | undefined {
+}): MemorySchedulerSetupResult {
   const { memory, emotion, gpuMutex, arbiter, events, retrieval, meterGeneration, disposables } = input
   const consolidateModel = process.env.PRTS_CONSOLIDATE_MODEL
   const consolidateBackend = process.env.PRTS_CONSOLIDATE_BACKEND ?? 'ollama'
@@ -343,5 +348,11 @@ export function setupMemoryScheduler(input: {
     .then((probe) => { if (probe.warning !== null) console.error(probe.warning) })
     .catch(() => { /* 自检失败不改变启动结论 */ })
 
-  return memoryScheduler
+  return {
+    scheduler: memoryScheduler,
+    invalidateProbe() {
+      consolidateProbe.invalidate()
+      retrieval.ollamaProbe.invalidate()
+    },
+  }
 }

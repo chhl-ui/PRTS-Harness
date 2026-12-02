@@ -560,15 +560,25 @@ async function withDeadline(pending: Promise<boolean>, timeoutMs: number): Promi
  * `path` 默认 Ollama 的 `/api/version`；OpenAI 兼容端点传 `/models`
  * （Strata / llama.cpp / vLLM 都有这个 GET，语义同为「模型已就绪」）。
  */
-export function createOllamaProbe(opts: { baseUrl: string; path?: string; timeoutMs?: number; cacheMs?: number; fetchImpl?: typeof fetch }): () => Promise<boolean> {
+export interface OllamaProbeFn {
+  (): Promise<boolean>
+  /** 立即清除探活缓存（用于冷启动后端就绪后马上解锁后台巩固）。 */
+  invalidate(): void
+}
+
+export function createOllamaProbe(opts: { baseUrl: string; path?: string; timeoutMs?: number; cacheMs?: number; fetchImpl?: typeof fetch }): OllamaProbeFn {
   const baseUrl = opts.baseUrl.replace(/\/+$/, '')
   const path = opts.path ?? '/api/version'
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CONSOLIDATE_PROBE_TIMEOUT_MS
   const cacheMs = opts.cacheMs ?? 60_000
+  const negativeCacheMs = Math.min(cacheMs, 5_000)
   const fetchImpl = opts.fetchImpl ?? fetch
   let cached: { up: boolean; at: number } | undefined
-  return async () => {
-    if (cached !== undefined && Date.now() - cached.at < cacheMs) return cached.up
+  const probe = (async () => {
+    if (cached !== undefined) {
+      const ttl = cached.up ? cacheMs : negativeCacheMs
+      if (Date.now() - cached.at < ttl) return cached.up
+    }
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), timeoutMs)
     let up = false
@@ -578,5 +588,7 @@ export function createOllamaProbe(opts: { baseUrl: string; path?: string; timeou
     } catch { up = false } finally { clearTimeout(t) }
     cached = { up, at: Date.now() }
     return up
-  }
+  }) as OllamaProbeFn
+  probe.invalidate = () => { cached = undefined }
+  return probe
 }
