@@ -10,6 +10,7 @@ import { EmotionStore } from '../../src/emotion/index.ts'
 import { buildFactPrompt, MemoryStore, parseFacts } from '../../src/memory/index.ts'
 import { DisposeRegistry } from '../../src/runtime/boot/disposables.ts'
 import { attachMemoryTurnCapture, finalizeAssistantTurnText } from '../../src/runtime/boot/memory-runtime.ts'
+import { evaluateClosureHealth } from '../../src/runtime/closure-sentinel.ts'
 import { createMemoryRecallSignal } from '../../src/runtime/emotion-memory.ts'
 import { attachMemoryInjection } from '../../src/runtime/memory-inject.ts'
 
@@ -277,6 +278,55 @@ test('2D-2 MemoryStore.forget 支持清理 compact-* 前缀的压缩摘要', () 
     assert.equal(res.ok, true)
     assert.equal(store.countSummaries(), 0)
     assert.equal(store.verifyChain().ok, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test('2D-3 工程类多值槽（软件/目录/工具链）共存不覆盖、不触发世界模型高频震荡误报', () => {
+  const { store, cleanup } = openTempMemory('prts-p2d-ws-additive-')
+  try {
+    const baseMs = 1_796_220_000_000
+    for (const [i, val] of ['Zemax', 'ZOS-API', 'OpticStudio 26.0.1.27'].entries()) {
+      store.assertFact({
+        actor: 'system',
+        subject: '博士',
+        predicate: '使用',
+        slot: '光学设计软件',
+        object: val,
+        provenance: 'inferred',
+        confirmationBasis: 'model-inferred',
+        validFromMs: baseMs + i * 1000,
+      })
+    }
+    for (const [i, dir] of ['C:\\prts-workspace\\zemax_control\\', 'C:\\Users\\Administrator\\Desktop\\zemax文件夹'].entries()) {
+      store.assertFact({
+        actor: 'system',
+        subject: '博士',
+        predicate: '拥有',
+        slot: '实验数据目录',
+        object: dir,
+        provenance: 'inferred',
+        confirmationBasis: 'model-inferred',
+        validFromMs: baseMs + i * 1000,
+      })
+    }
+    store.compileWorldModel({ nowMs: baseMs + 10_000 })
+    const active = store.listWorldStates({ includeRetired: false })
+    const sw = active.filter((s) => s.slotKey === '光学设计软件')
+    const dirs = active.filter((s) => s.slotKey === '实验数据目录')
+    assert.equal(sw.length, 3, '软件类槽应多值共存而非互相退役')
+    assert.equal(dirs.length, 2, '目录类槽应多值共存而非互相退役')
+
+    const report = evaluateClosureHealth({
+      now: () => baseMs + 20_000,
+      worldStates: () => store.listWorldStates({ includeRetired: true }),
+    })
+    assert.equal(
+      report.alerts.some((a) => a.metric === 'world-model-conflict'),
+      false,
+      `工程多值槽不应触发世界模型震荡告警，实际: ${JSON.stringify(report.alerts)}`,
+    )
   } finally {
     cleanup()
   }

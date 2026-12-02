@@ -53,12 +53,14 @@ const ADDITIVE_ZH_SUFFIXES = [
   '项目', '课程', '经历', '实验', '库存', '工具', '应用', '品牌', '成员', '朋友',
   '同事', '植物', '首饰', '电影', '书籍', '播客', '音乐', '游戏', '桌游', '食谱',
   '菜品', '景点', '方式', '问题', '技巧', '建议', '宠物',
+  '软件', '目录', '路径', '工具链', '插件', '框架', '语言',
 ] as const
 
 const ADDITIVE_EN_TOKENS = new Set([
   'hobbies', 'interests', 'activities', 'courses', 'classes', 'trips', 'travel',
   'movies', 'books', 'preferences', 'habits', 'tools', 'brands', 'items', 'gifts',
   'plants', 'jewelry', 'family', 'friends', 'projects', 'skills', 'events',
+  'software', 'directories', 'paths', 'toolchains', 'plugins', 'frameworks', 'languages',
 ])
 
 /** 判定槽位是否属于多值并存/集合类语义槽（model-inferred 候选默认共存而非覆盖退役）。 */
