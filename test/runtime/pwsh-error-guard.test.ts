@@ -13,6 +13,7 @@ import {
   attachPwshErrorGuard,
   isPwshNonZeroExitResult,
   isToolCallError,
+  sanitizeConptyOutput,
   wrapPwshCommand,
 } from '../../src/runtime/pwsh-error-guard.ts'
 import { attachRouteController } from '../../src/runtime/route-controller.ts'
@@ -178,5 +179,97 @@ test('1B-6 isPwshNonZeroExitResult 与 RouteController 识别 pwsh 非零退出�
     assert.equal(selected[0]?.provider, 'deepseek-cloud')
   } finally {
     rc.dispose()
+  }
+})
+
+test('1B-7 负退出码与 shell reset 尾行识别、ConPTY 清屏空格裁剪及 unknown PTY session 透明重试', async () => {
+  // 1) 负退出码 + dsh-tool-pwsh-persistent 固定附加的 SHELL_RESET_MESSAGE
+  assert.equal(
+    isPwshNonZeroExitResult('pwsh', {
+      isError: false,
+      content: [{
+        type: 'text',
+        text: '<response clipped>\n[shell exited: code -1]\nThe persistent pwsh shell was reset; the next pwsh call starts from the workspace.',
+      }],
+    }),
+    true,
+  )
+  assert.equal(
+    isPwshNonZeroExitResult('pwsh', {
+      isError: false,
+      content: [{
+        type: 'text',
+        text: '[shell exited: code 0]\nThe persistent pwsh shell was reset; the next pwsh call starts from the workspace.',
+      }],
+    }),
+    false,
+  )
+  assert.equal(
+    isPwshNonZeroExitResult('pwsh', {
+      isError: false,
+      content: [{ type: 'text', text: 'err\n[exit code: -1073741510]' }],
+    }),
+    true,
+  )
+
+  // 2) ConPTY 切 chcp 65001 刷出的 12800 空格清屏符应被剥离，正常缩进不受影响
+  const conptyDirty = `${' '.repeat(12_800)}已连接 Zemax\n    面 1: R=54.15`
+  assert.equal(sanitizeConptyOutput(conptyDirty), '已连接 Zemax\n    面 1: R=54.15')
+  assert.equal(sanitizeConptyOutput('    keep indent\n  normal'), '    keep indent\n  normal')
+
+  // 3) `/sandbox` 切换杀旧 PTY 后首次报 unknown PTY session 时，不重复调 next() 而通过 tools registry 透明重跑一次
+  const handlers: Array<(exec: unknown, next: () => unknown) => unknown> = []
+  let retryCalls = 0
+  const guard = attachPwshErrorGuard({
+    on(name, fn) {
+      if (name === 'tools/execute') handlers.push(fn)
+      return () => {}
+    },
+    get(name) {
+      if (name !== 'tools') return undefined
+      return {
+        definitions() {
+          return [{
+            name: 'pwsh',
+            async execute(args: unknown) {
+              retryCalls += 1
+              assert.match((args as { command: string }).command, /FromBase64String/)
+              return `${' '.repeat(12_800)}recovered ok`
+            },
+          }]
+        },
+      }
+    },
+  })
+  try {
+    const origArgs = Object.freeze({ command: 'Write-Output ok' })
+    const exec: { name: string; arguments: unknown; agent: object; signal: AbortSignal } = {
+      name: 'pwsh',
+      arguments: origArgs,
+      agent: {},
+      signal: new AbortController().signal,
+    }
+    let nextCalls = 0
+    const res = await handlers[0]!(exec, async () => {
+      nextCalls += 1
+      return { isError: true, content: [{ type: 'text', text: 'Error: unknown PTY session pty-2' }] }
+    }) as { isError: boolean; value: string; content: Array<{ text: string }> }
+    assert.equal(nextCalls, 1, '绝对不可重复调用 next()')
+    assert.equal(retryCalls, 1, '应通过 pwsh definition 透明重试一次')
+    assert.equal(res.isError, false)
+    assert.equal(res.value, 'recovered ok')
+    assert.equal(res.content[0]?.text, 'recovered ok')
+    assert.equal(exec.arguments, origArgs)
+
+    // 普通成功结果里的 ConPTY 清屏空白也应被裁剪
+    const res2 = await handlers[0]!(exec, async () => ({
+      isError: false,
+      value: `${' '.repeat(12_800)}hello`,
+      content: [{ type: 'text', text: `${' '.repeat(12_800)}hello` }],
+    })) as { isError: boolean; value: string; content: Array<{ text: string }> }
+    assert.equal(res2.value, 'hello')
+    assert.equal(res2.content[0]?.text, 'hello')
+  } finally {
+    guard.dispose()
   }
 })

@@ -238,3 +238,46 @@ test('2D buildFactPrompt 涵盖工具链/目录路径/架构决策且 parseFacts
   assert.equal(parsed.facts.length, 1)
   assert.equal(parsed.facts[0]?.slot, '建模软件')
 })
+
+test('2B-4 compileTimeline 长中文句兜底不按 8 字硬切出残词实体键', () => {
+  const { store, cleanup } = openTempMemory('prts-p2b-cjk-anchor-')
+  try {
+    store.recordTurn({
+      actor: 'system',
+      sessionId: 's-cjk-long',
+      turnIndex: 0,
+      speaker: 'user',
+      text: '你用镜头库里的一个镜头测试zemax插件的全部功能',
+      occurredAtMs: 1_796_221_259_598,
+    })
+    store.compileTimeline({ nowMs: 1_796_221_300_000 })
+    const evs = store.queryTimeline({ text: '镜头库 镜头测试', limit: 10 })
+    const keys = evs.map((e) => e.entityKey)
+    assert.ok(keys.includes('镜头库'), `期望抽出自然短语「镜头库」，实际: ${JSON.stringify(keys)}`)
+    assert.equal(keys.includes('你用镜头库里的一'), false, '不应出现 8 字硬切残词')
+    assert.equal(keys.includes('个镜头测试'), false, '不应出现 8 字硬切残词')
+  } finally {
+    cleanup()
+  }
+})
+
+test('2D-2 MemoryStore.forget 支持清理 compact-* 前缀的压缩摘要', () => {
+  const { store, cleanup } = openTempMemory('prts-p2d-forget-compact-')
+  try {
+    const id = store.putSummary({
+      summaryId: 'compact-test-001',
+      subjectKind: 'compaction',
+      subjectId: 's-compact',
+      text: 'Let me run it:',
+      sourceTurnIds: [],
+    })
+    const plan = store.planForget([id])
+    assert.deepEqual(plan.summaries, [id])
+    const res = store.forget([id], 'owner')
+    assert.equal(res.ok, true)
+    assert.equal(store.countSummaries(), 0)
+    assert.equal(store.verifyChain().ok, true)
+  } finally {
+    cleanup()
+  }
+})

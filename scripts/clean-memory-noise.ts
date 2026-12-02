@@ -21,10 +21,19 @@ import { extractEntities, MemoryStore } from '../src/memory/index.ts'
 
 const args = process.argv.slice(2)
 const apply = args.includes('--apply')
+const forgetBadSummaries = args.includes('--forget-bad-summaries')
 const dbArgIdx = args.indexOf('--db')
 const dbPath = dbArgIdx >= 0 && args[dbArgIdx + 1] ? args[dbArgIdx + 1]! : 'C:\\prts-data\\memory.sqlite'
 const cutoffArgIdx = args.indexOf('--cutoff')
 const cutoffIso = cutoffArgIdx >= 0 && args[cutoffArgIdx + 1] ? args[cutoffArgIdx + 1]! : '2026-12-01T00:00:00+08:00'
+const rewindArgIdx = args.indexOf('--rewind-fact-cursor')
+const rewindFactCursor = rewindArgIdx >= 0 && args[rewindArgIdx + 1] !== undefined
+  ? Number(args[rewindArgIdx + 1])
+  : undefined
+if (rewindFactCursor !== undefined && (!Number.isInteger(rewindFactCursor) || rewindFactCursor < 0)) {
+  console.error(`Invalid --rewind-fact-cursor value: ${args[rewindArgIdx + 1]}`)
+  process.exit(2)
+}
 const cutoffMs = Date.parse(cutoffIso)
 if (!Number.isFinite(cutoffMs)) {
   console.error(`Invalid --cutoff ISO date: ${cutoffIso}`)
@@ -35,8 +44,9 @@ function isNoiseTopic(topic: string): boolean {
   const t = topic.trim().toLowerCase()
   if (t === '') return true
   if (
-    /^(?:force|recurse|itemtype(?:\s+\w+)?|new item(?:\s+c)?|invoke webrequest|get childitem|set content|test path|out file|categoryinfo|fullyqualifiederrorid|permissiondenied|program files(?:\s+x86)?|powershell|pwsh|stdout|stderr|exitcode|lastexitcode)$/.test(t)
+    /^(?:force|recurse|itemtype(?:\s+\w+)?|new item(?:\s+c)?|invoke webrequest|get childitem|set content|test path|out file|categoryinfo|fullyqualifiederrorid|permissiondenied|program files(?:\s+x86)?|powershell|pwsh|stdout|stderr|exitcode|lastexitcode|users|administrator|desktop|documents)$/.test(t)
     || /(?:exception|error|command)$/.test(t)
+    || /(?:^|[\\/])path[\\/]to[\\/]/i.test(t)
   ) {
     return true
   }
@@ -45,6 +55,14 @@ function isNoiseTopic(topic: string): boolean {
   if (t.includes(' ') && extractEntities(`prefix ${probe} suffix`).length === 0) {
     return true
   }
+  return false
+}
+
+function isBrokenOrStaleCompactionSummary(summaryText: string): boolean {
+  const t = summaryText.trim()
+  if (t.length < 160) return true
+  if (/(?:let me run it|检查\s+\S+：|用反射获取：)\s*$/i.test(t)) return true
+  if (/Zemax software appears NOT installed/i.test(t)) return true
   return false
 }
 
@@ -83,6 +101,13 @@ function inspectDb(path: string) {
       `SELECT topic, entry_count FROM mem_topics ORDER BY entry_count DESC`,
     ).all() as Array<{ topic: string; entry_count: number }>
 
+    const badSummaries = (raw.prepare(
+      `SELECT s.summary_id, s.subject_id, b.body
+         FROM mem_summaries s LEFT JOIN mem_bodies b ON s.body_ref = b.body_ref
+        WHERE s.origin = 'live' AND s.deleted_at_ms IS NULL AND s.subject_kind = 'compaction'`,
+    ).all() as Array<{ summary_id: string; subject_id: string; body: string | null }>)
+      .filter((s) => isBrokenOrStaleCompactionSummary(s.body ?? ''))
+
     return {
       oldTurns,
       keptTurns: keptTurns.c,
@@ -92,6 +117,7 @@ function inspectDb(path: string) {
       activeTimeline,
       topics,
       noiseTopics: topics.filter((t) => isNoiseTopic(t.topic)),
+      badSummaries,
     }
   } finally {
     raw.close()
@@ -102,12 +128,13 @@ const before = inspectDb(dbPath)
 const forgetIds = [...new Set([
   ...before.oldTurns.map((t) => t.turn_id),
   ...before.oldFacts.map((f) => f.fact_id),
+  ...(forgetBadSummaries ? before.badSummaries.map((s) => s.summary_id) : []),
 ])]
 
 console.log(`Target DB: ${dbPath}`)
 console.log(`Cutoff: ${cutoffIso} (${cutoffMs})`)
 console.log(`Mode: ${apply ? 'APPLY' : 'DRY-RUN'}`)
-console.log(`Before: oldTurns=${before.oldTurns.length}, keptTurns=${before.keptTurns}, oldFacts=${before.oldFacts.length}, policyRules=${before.activePolicyRules}, worldStates=${before.activeWorldStates}, timeline=${before.activeTimeline}, topics=${before.topics.length} (noise=${before.noiseTopics.length})`)
+console.log(`Before: oldTurns=${before.oldTurns.length}, keptTurns=${before.keptTurns}, oldFacts=${before.oldFacts.length}, policyRules=${before.activePolicyRules}, worldStates=${before.activeWorldStates}, timeline=${before.activeTimeline}, topics=${before.topics.length} (noise=${before.noiseTopics.length}), badSummaries=${before.badSummaries.length}`)
 console.log(`Noise topics preview: ${before.noiseTopics.slice(0, 15).map((t) => `${t.topic}(${t.entry_count})`).join(', ')}`)
 
 if (!apply) {
@@ -191,8 +218,19 @@ try {
   const retiredOrphanWs = raw.prepare(
     `UPDATE mem_world_states SET status = 'retired', retired_at_ms = ? WHERE origin = 'live' AND status = 'active' AND deleted_at_ms IS NULL AND updated_at_ms < ?`,
   ).run(nowMs, cutoffMs).changes
+  let rewoundCursor: number | undefined
+  if (rewindFactCursor !== undefined) {
+    raw.prepare(
+      `UPDATE mem_consolidation SET fact_cursor_turn_rowid = ?, updated_at_ms = ? WHERE scope = 'prts'`,
+    ).run(rewindFactCursor, nowMs)
+    rewoundCursor = rewindFactCursor
+  }
+  // 清理旧版 8 字硬切产出的畸形中文 timeline 派生键（重编译会以新算法重新生成）
+  const removedMalformedTl = raw.prepare(
+    `DELETE FROM mem_timeline_events WHERE origin = 'live' AND entity_key IN ('你用镜头库里的一', '个镜头测试')`,
+  ).run().changes
   raw.exec('COMMIT')
-  console.log(`Post-cleanup: removedNoiseTopics=${removedTopics}, retiredOrphanPolicies=${retiredOrphanPolicies}, retiredOrphanWorldStates=${retiredOrphanWs}`)
+  console.log(`Post-cleanup: removedNoiseTopics=${removedTopics}, retiredOrphanPolicies=${retiredOrphanPolicies}, retiredOrphanWorldStates=${retiredOrphanWs}, removedMalformedTl=${removedMalformedTl}, rewoundFactCursor=${rewoundCursor ?? 'unchanged'}`)
 } catch (e) {
   raw.exec('ROLLBACK')
   throw e
@@ -200,9 +238,10 @@ try {
   raw.close()
 }
 
-// 4. 最终二次校验哈希链与清理后状态
+// 4. 最终二次校验哈希链、重编译 timeline（刷新实体键）与输出清理后状态
 const storeVerify = MemoryStore.open(dbPath)
 try {
+  storeVerify.compileTimeline({ nowMs: Date.now() })
   const verify = storeVerify.verifyChain()
   if (!verify.ok) throw new Error(`Final chain verify failed: ${JSON.stringify(verify)}`)
 } finally {

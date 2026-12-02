@@ -38,7 +38,7 @@ export function resolveForgetTarget(
     ['summary_id', 'mem_summaries', 'summary'],
   ]
   for (const [col, table, kind] of checks) {
-    if (id.startsWith(kind + '-')) {
+    if (id.startsWith(kind + '-') || (kind === 'summary' && id.startsWith('compact-'))) {
       const row = db.prepare(`SELECT deleted_at_ms AS d FROM ${table} WHERE ${col} = ?`).get(id) as { d: number | null } | undefined
       if (row === undefined) return undefined
       return { kind, row: { deleted: row.d !== null } }

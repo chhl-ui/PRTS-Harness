@@ -132,10 +132,24 @@ function extractTimelineAnchors(
     keys.add(k)
   }
   if (keys.size === 0) {
-    const cjkPhrases = (text.match(/[\u4e00-\u9fff]{2,8}/g) ?? [])
+    // 连续中文 > 8 字时不按 8 字硬切（避免切出 `你用镜头库里的一` / `个镜头测试`），
+    // 改为按常见虚词/介词切出自然短语后再取 2–8 字。
+    const rawRuns = text.match(/[\u4e00-\u9fff]{2,}/g) ?? []
+    const cjkPhrases: string[] = []
+    for (const run of rawRuns) {
+      if (run.length <= 8) {
+        cjkPhrases.push(run)
+      } else {
+        const parts = run
+          .split(/(?:一个|全部|所有|这个|那个|一下|里面|[的了在和与把将被用从对给向里中上你我他它这那])/u)
+          .filter((p) => p.length >= 2 && p.length <= 8)
+        cjkPhrases.push(...parts)
+      }
+    }
+    const cleaned = cjkPhrases
       .map((s) => normalizeKey(s))
       .filter((s) => s.length >= 2 && !GENERIC_SUBJECTS.has(s))
-    for (const p of cjkPhrases.slice(0, 2)) keys.add(p)
+    for (const p of cleaned.slice(0, 2)) keys.add(p)
   }
   if (keys.size === 0 && sessionId !== '') {
     keys.add(`session:${sessionId}`)

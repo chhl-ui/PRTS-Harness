@@ -15,7 +15,72 @@
  * - `finally` 还原原始冻结的 `exec.arguments`，确保 `tools/result`、循环检测与审计看到的仍是原命令。
  */
 
-const NON_ZERO_EXIT_RE = /(?:\[exit code: ([1-9]\d*)\]|\[shell exited: code ([1-9]\d*)\])$/
+const NON_ZERO_EXIT_RE =
+  /(?:\[exit code: (-?[1-9]\d*)\]|\[shell exited: code (-?[1-9]\d*)\](?:\r?\nThe persistent pwsh shell was reset[^\n]*)?)$/
+
+const UNKNOWN_PTY_SESSION_RE = /unknown PTY session\b/i
+const CONPTY_BLANK_FAST_NEEDLE = ' '.repeat(64)
+
+/**
+ * 裁剪 Windows ConPTY 切换代码页（如 `chcp 65001`）时刷出的整屏空白填充（如 `2×160×40 = 12800` 空格），
+ * 保留正常缩进与表格排版。
+ */
+export function sanitizeConptyOutput(text: string): string {
+  if (text.length < 128 || !text.includes(CONPTY_BLANK_FAST_NEEDLE)) return text
+  return text
+    .replace(/^(?:[ ]{128,}\r?\n?)+/, '')
+    .replace(/\r?\n[ ]{128,}/g, '\n')
+    .replace(/[ ]{128,}/g, '\n')
+}
+
+function isUnknownPtySessionResult(result: unknown): boolean {
+  if (result === null || typeof result !== 'object') return false
+  if ((result as { isError?: unknown }).isError !== true) return false
+  return UNKNOWN_PTY_SESSION_RE.test(extractToolResultText(result))
+}
+
+function sanitizePwshToolResult(result: unknown): unknown {
+  if (result === null || typeof result !== 'object') return result
+  const rec = result as Record<string, unknown>
+  if (rec.isError === true) return result
+  const rawValue = typeof rec.value === 'string' ? rec.value : undefined
+  const rawContent = rec.content
+  let changed = false
+
+  const nextValue = rawValue !== undefined ? sanitizeConptyOutput(rawValue) : undefined
+  if (nextValue !== rawValue) changed = true
+
+  let nextContent = rawContent
+  if (typeof rawContent === 'string') {
+    const cleaned = sanitizeConptyOutput(rawContent)
+    if (cleaned !== rawContent) {
+      nextContent = cleaned
+      changed = true
+    }
+  } else if (Array.isArray(rawContent)) {
+    const mapped = rawContent.map((item) => {
+      if (item !== null && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+        const origText = (item as { text: string }).text
+        const cleaned = sanitizeConptyOutput(origText)
+        if (cleaned !== origText) {
+          changed = true
+          return { ...(item as Record<string, unknown>), text: cleaned }
+        }
+      }
+      return item
+    })
+    if (changed) nextContent = mapped
+  }
+
+  if (!changed) return result
+  const valueForPipeline = nextValue !== undefined ? nextValue : extractToolResultText({ content: nextContent })
+  return {
+    ...rec,
+    isError: false,
+    value: valueForPipeline,
+    content: nextContent,
+  }
+}
 
 /** 将 PowerShell 命令包装为点源 ScriptBlock + 显式 stderr 透错脚本。 */
 export function wrapPwshCommand(command: string): string {
@@ -74,10 +139,18 @@ export interface PwshErrorGuard {
  * 须挂在 `ledgerHooks`（循环检测/记账）之后，保证循环检测按原始命令计算指纹。
  */
 export function attachPwshErrorGuard(
-  ctx: { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
+  ctx: {
+    on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
+    get?(name: string): unknown
+  },
 ): PwshErrorGuard {
   const off = ctx.on('tools/execute', async (execution: unknown, next: () => unknown) => {
-    const exec = execution as { name?: unknown; arguments?: unknown } | undefined
+    const exec = execution as {
+      name?: unknown
+      arguments?: unknown
+      agent?: unknown
+      signal?: { aborted?: boolean }
+    } | undefined
     if (exec === undefined || exec.name !== 'pwsh') return next()
     const origArgs = exec.arguments
     if (origArgs === null || typeof origArgs !== 'object') return next()
@@ -90,7 +163,36 @@ export function attachPwshErrorGuard(
       command: wrapped,
     })
     try {
-      return await next()
+      const first = await next()
+      // `/sandbox` 切换会杀掉旧 PTY，dsh-tool-pwsh-persistent 捕获 NO_SESSION 时已 reset 缓存；
+      // 此处不重复调 next()（遵守 Cordis waterfall 单次 next 契约），而是通过 tools registry 透明重跑一次。
+      if (isUnknownPtySessionResult(first) && exec.signal?.aborted !== true) {
+        const tools = ctx.get?.('tools') as
+          | {
+              definitions?(scope?: unknown): Array<{
+                name?: unknown
+                execute?: (args: unknown, exec: unknown) => Promise<unknown>
+              }>
+            }
+          | undefined
+        const pwshDef = tools?.definitions?.(exec.agent)?.find((d) => d.name === 'pwsh')
+        if (typeof pwshDef?.execute === 'function') {
+          try {
+            const retried = await pwshDef.execute(exec.arguments, exec)
+            const text = typeof retried === 'string'
+              ? sanitizeConptyOutput(retried)
+              : sanitizeConptyOutput(extractToolResultText(retried))
+            return {
+              isError: false,
+              value: text,
+              content: [{ type: 'text', text }],
+            }
+          } catch {
+            return first
+          }
+        }
+      }
+      return sanitizePwshToolResult(first)
     } finally {
       exec.arguments = origArgs
     }
