@@ -8,9 +8,12 @@
  *
  * 硬边界：本模块绝不向模型工具面注册任何入口。
  */
+import { isAbsolute, resolve } from 'node:path'
 import type { AuditLog } from '../audit/index.ts'
 import type { Authority } from '../authority/index.ts'
+import { isWithin, realpathBestEffort } from '../authority/paths.ts'
 import type { DeviceTwinRegistry } from '../devices/index.ts'
+import { ingestPathToKbAsync, type KbSourceTrust, type KbStore } from '../kb/index.ts'
 import type { Ledger, TaskId, TaskSnapshot } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
@@ -26,6 +29,7 @@ import type { BackgroundActorPool } from './background-actors.ts'
 import type { EpisodeRecorder } from './episode-recorder.ts'
 import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import type { RouteController, RouteMode } from './route-controller.ts'
+import type { PersonaChannelSwitchResult } from './persona-channels.ts'
 import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
 import {
   ownerMutateErrorPush,
@@ -67,6 +71,8 @@ export interface OwnerMutatePatch {
 export interface OwnerMutateDeps {
   ledger?: Ledger
   memory?: MemoryStore
+  kb?: KbStore
+  extractPdf?: (filePath: string) => { text: string; pageStarts: number[] } | Promise<{ text: string; pageStarts: number[] }>
   persona?: PersonaStore
   skills?: SkillStore
   silenceBudget?: SilenceBudget
@@ -85,6 +91,8 @@ export interface OwnerMutateDeps {
   workspace?: string
   dataRoot?: string
   currentSessionId(): string
+  /** 双人格独立频道切换钩子；提供时 `persona.switch` 同步切换至目标频道专属会话。 */
+  switchPersonaChannel?: (preset: string) => Promise<PersonaChannelSwitchResult>
   onPatch?: (patch: OwnerMutatePatch) => void
   onReceipt?: (sessionId: string, receipt: string) => void
 }
@@ -148,6 +156,7 @@ function classifyCaughtError(err: unknown): { code: MutateErrorCode; message: st
   }
   if (
     rawCode === 'bad-request'
+    || rawCode === 'not-found'
     || rawCode === 'NOT_FOUND'
     || rawCode === 'INVALID_INPUT'
     || rawCode === 'INVALID_TRANSITION'
@@ -296,6 +305,13 @@ export function createOwnerMutate(
         case 'persona.switch': {
           if (deps.persona === undefined) throw mutateError('unavailable', '人格库未配置')
           const preset = requireStr(args, 'preset')
+          if (deps.switchPersonaChannel !== undefined) {
+            const switched = await deps.switchPersonaChannel(preset)
+            const receipt = switched.created
+              ? `已切入「${switched.active}」独立频道（新建会话 ${switched.sessionId}）`
+              : `已切入「${switched.active}」独立频道（会话 ${switched.sessionId}）`
+            return commit(req, 'persona', switched, switched, receipt)
+          }
           const active = deps.persona.switchTo(OWNER, preset)
           const receipt = `人格预设已切换为「${active}」`
           return commit(req, 'persona', { active }, { active }, receipt)
@@ -623,6 +639,84 @@ export function createOwnerMutate(
             { promotion: result },
             `已将探索分支 ${runId}/${branchId} 产物晋升至 ${result.destPath}`,
           )
+        }
+        case 'kb.ingest': {
+          if (deps.kb === undefined) throw mutateError('unavailable', '知识库未配置')
+          const rawPath = requireStr(args, 'path')
+          let candidate: string
+          if (isAbsolute(rawPath)) {
+            candidate = resolve(rawPath)
+          } else {
+            if (deps.workspace === undefined || deps.workspace.trim() === '') {
+              throw mutateError('bad-request', '相对路径需要已配置工作区，请传绝对路径')
+            }
+            candidate = resolve(deps.workspace, rawPath)
+          }
+          const realTarget = realpathBestEffort(candidate)
+          const protectedRoots = [
+            ...(deps.authority?.protectedRootPaths() ?? []),
+            ...(deps.dataRoot !== undefined && deps.dataRoot.trim() !== '' ? [deps.dataRoot] : []),
+          ]
+          for (const rawProt of protectedRoots) {
+            const realProt = realpathBestEffort(rawProt)
+            if (isWithin(realTarget, realProt) || isWithin(realProt, realTarget)) {
+              throw mutateError('forbidden', `禁止导入受保护目录或其祖先目录：${rawPath}`)
+            }
+          }
+          const rawTrust = optionalStr(args, 'sourceTrust') ?? 'external'
+          if (rawTrust !== 'external' && rawTrust !== 'local' && rawTrust !== 'owner') {
+            throw mutateError('bad-request', `无效的 sourceTrust：${rawTrust}（仅允许 external / local / owner）`)
+          }
+          const sourceTrust: KbSourceTrust = rawTrust
+          let tags: string[] = []
+          if (Array.isArray(args.tags)) {
+            tags = args.tags.map((t) => String(t).trim()).filter(Boolean)
+          } else if (typeof args.tags === 'string') {
+            tags = args.tags.split(',').map((t) => t.trim()).filter(Boolean)
+          } else if (args.tags !== undefined) {
+            throw mutateError('bad-request', 'args.tags 必须是字符串数组或逗号分隔字符串')
+          }
+          const includePdf = args.includePdf === undefined ? true : requireBool(args, 'includePdf')
+          const pruneMissing = args.pruneMissing === undefined ? false : requireBool(args, 'pruneMissing')
+
+          let summary
+          try {
+            summary = await ingestPathToKbAsync(deps.kb, {
+              targetPath: realTarget,
+              sourceTrust,
+              tags,
+              includePdf,
+              pruneMissing,
+              ...(deps.extractPdf === undefined ? {} : { extractPdf: deps.extractPdf }),
+            })
+          } catch (err) {
+            throw mutateError('bad-request', err instanceof Error ? err.message : String(err))
+          }
+
+          const allDocs = deps.kb.listDocuments()
+          const totalDocs = allDocs.length
+          const totalChunks = allDocs.reduce((sum, d) => sum + d.chunkCount, 0)
+          const payload = { ...summary, totalDocs, totalChunks }
+          const receipt = summary.kind === 'file'
+            ? `已导入文献「${summary.doc?.title ?? rawPath}」（${summary.inserted > 0 ? '新增' : summary.updated > 0 ? '更新' : '未变'} · ${summary.doc?.chunkCount ?? 0} 块 · trust=${sourceTrust}）`
+            : `已同步目录至文献库（新增 ${summary.inserted}、更新 ${summary.updated}、未变 ${summary.unchanged}、清理 ${summary.removed} · trust=${sourceTrust}）`
+          return commit(req, 'kb', payload, payload, receipt)
+        }
+        case 'kb.remove': {
+          if (deps.kb === undefined) throw mutateError('unavailable', '知识库未配置')
+          const uri = requireStr(args, 'uri')
+          const removed = deps.kb.removeByUri(uri)
+          if (!removed) {
+            throw mutateError('bad-request', `知识库中不存在该文献：${uri}`)
+          }
+          const allDocs = deps.kb.listDocuments()
+          const payload = {
+            uri,
+            removed: true,
+            totalDocs: allDocs.length,
+            totalChunks: allDocs.reduce((sum, d) => sum + d.chunkCount, 0),
+          }
+          return commit(req, 'kb', payload, payload, `已从文献库移除：${uri}`)
         }
         default:
           return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)

@@ -38,6 +38,7 @@ import {
 import { createTerminalServer, attachToolFeed, serveBanner } from '../runtime/terminal-server.ts'
 import { createOwnerQuery } from '../runtime/owner-query.ts'
 import { createOwnerMutate, type OwnerMutateAgentRegistry } from '../runtime/owner-mutate.ts'
+import { createPersonaChannelManager, type ChannelAgentLike, type ChannelAgentRegistryLike } from '../runtime/persona-channels.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
 import { installServeFileLogger } from '../runtime/serve-log.ts'
@@ -142,23 +143,54 @@ stopImpl = async (level) => {
 }
 if (stopRequestedBeforeReady) term.close()
 
-// M3：工具活动上通道——UI 侧的活动流水（桌面客户端与 chat:remote 都能看到
-// 模型调用的是哪个工具）。纯观测，不进入守卫/审批路径。
-const detachToolFeed = attachToolFeed(app.ctx, term)
-const offActionCards = app.backgroundActors.onActionCard((card) => term.pushActionCard(card))
-const offExploreActionCards = app.explorationRunner?.onActionCard((card) => term.pushActionCard(card))
-const offExploreProgress = app.explorationRunner?.onProgress((ev) => term.pushRunProgress(ev))
-
 // 服务端会话 id：同一进程内多次 accept 共用它（重连沿用同一个会话与 agent），
 // 但**跨进程不能复用**。Windows 会快速回收 pid，「上次 serve 被杀、下次拿到同一个
 // pid」时固定 id 会直接撞上 dsh 持久化的 SessionAlreadyExistsError——实测 serve
 // 启动即崩、客户端连上就被断开，且 stdio 是 ignore，日志里什么都看不到。
 // 加启动时间戳保证跨进程唯一；同进程内它仍是常量。
 const serveSessionId = process.env.PRTS_SESSION_ID ?? `prts-serve-${process.pid}-${Date.now().toString(36)}`
+// 当前会话可变（`/switch` `/new` 或双人格独立频道切换），所以传取值函数而不是值。
+let currentSessionId = serveSessionId
+let activeExternalSwitch: ((agent: { status: string; followup(m: unknown): void; cancel?(c: unknown): void }, sessionId: string) => void) | undefined
+let pendingExternalSwitch: { agent: { status: string; followup(m: unknown): void; cancel?(c: unknown): void }; sessionId: string } | undefined
+
+const personaChannels = app.persona === undefined
+  ? undefined
+  : createPersonaChannelManager({
+      persona: app.persona,
+      agents: app.ctx.get('agents') as ChannelAgentRegistryLike,
+      authority: app.authority,
+      ledger: app.ledger,
+      workspace,
+      provider: 'deepseek-official',
+      model: () => process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+      initialSessionId: serveSessionId,
+      currentSessionId: () => currentSessionId,
+      bindSessionPersona: app.bindSessionPersona,
+      applyExternalSwitch: (nextAgent: ChannelAgentLike, nextSid: string) => {
+        const cast = nextAgent as { status: string; followup(m: unknown): void; cancel?(c: unknown): void }
+        if (activeExternalSwitch !== undefined) {
+          pendingExternalSwitch = undefined
+          activeExternalSwitch(cast, nextSid)
+        } else {
+          pendingExternalSwitch = { agent: cast, sessionId: nextSid }
+          currentSessionId = nextSid
+        }
+      },
+      onSessionIdChanged: (nextSid: string) => {
+        currentSessionId = nextSid
+      },
+    })
+
+// M3：工具活动上通道——UI 侧的活动流水（桌面客户端与 chat:remote 都能看到
+// 模型调用的是哪个工具）。纯观测，不进入守卫/审批路径；按当前主会话过滤避免后台/时钟串台。
+const detachToolFeed = attachToolFeed(app.ctx, term, { sessionIdFilter: () => currentSessionId })
+const offActionCards = app.backgroundActors.onActionCard((card) => term.pushActionCard(card))
+const offExploreActionCards = app.explorationRunner?.onActionCard((card) => term.pushActionCard(card))
+const offExploreProgress = app.explorationRunner?.onProgress((ev) => term.pushRunProgress(ev))
+
 // 只读查询（桌面端任务 / 会话 / 记忆 / 意图页）：处理器与 terminal-pipe 的 rig 共用
 // 同一实现（owner-query.ts）——「测试与入口同构」靠共用代码保证，不靠两边对齐。
-// 当前会话可变（`/switch` `/new` 经 runChat 回调），所以传取值函数而不是值。
-let currentSessionId = serveSessionId
 handleQuery = createOwnerQuery({
   ledger: app.ledger,
   memory: app.memory,
@@ -172,6 +204,7 @@ handleQuery = createOwnerQuery({
   devices: app.devices,
   closureSentinel: app.closureSentinel,
   persona: app.persona,
+  ...(personaChannels === undefined ? {} : { personaChannels: () => personaChannels.channelsSnapshot() }),
   dataRoot,
   kb: app.kb,
   cost: app.cost,
@@ -184,6 +217,7 @@ handleQuery = createOwnerQuery({
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
   memory: app.memory,
+  kb: app.kb,
   persona: app.persona,
   skills: app.skills,
   silenceBudget: app.silenceBudget,
@@ -202,6 +236,7 @@ handleMutate = createOwnerMutate({
   workspace,
   dataRoot,
   currentSessionId: () => currentSessionId,
+  ...(personaChannels === undefined ? {} : { switchPersonaChannel: (preset: string) => personaChannels.switchChannel(preset) }),
   onPatch: (p) => term.pushStatePatch(p),
   onReceipt: (sid, r) => app.ownerUiReceipts.enqueue(sid, r),
 })
@@ -255,8 +290,35 @@ try {
       // PRTS_LLM_MODEL，不硬编码官方模型名。
       provider: 'deepseek-official',
       model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
-      // 只读查询的 boundTaskId 要跟着当前会话走。
-      onSessionChange: (id) => { currentSessionId = id },
+      // 只读查询的 boundTaskId 与频道槽位要跟着当前会话走。
+      onSessionChange: (id) => {
+        currentSessionId = id
+        personaChannels?.recordSessionChange(id)
+      },
+      onExternalSwitchRegister: (fn) => {
+        activeExternalSwitch = fn
+        if (fn !== undefined && pendingExternalSwitch !== undefined) {
+          const pending = pendingExternalSwitch
+          pendingExternalSwitch = undefined
+          fn(pending.agent, pending.sessionId)
+        }
+      },
+      ...(personaChannels === undefined ? {} : {
+        switchPersonaChannel: async (preset: string) => {
+          const switched = await personaChannels.switchChannel(preset)
+          const receipt = switched.created
+            ? `已切入「${switched.active}」独立频道（新建会话 ${switched.sessionId}）`
+            : `已切入「${switched.active}」独立频道（会话 ${switched.sessionId}）`
+          term.pushStatePatch({
+            domain: 'persona',
+            op: 'persona.switch',
+            patch: switched,
+            receipt,
+            ts: Date.now(),
+          })
+          return switched
+        },
+      }),
     }))
     console.error(`prts chat:serve — 本代会话结束，共 ${result.turns} 轮；等待下一个客户端`)
     // `/exit` 或客户端断开都只结束本代：断开当前连接（幂等），回到 accept。
@@ -275,15 +337,18 @@ try {
   offExploreProgress?.()
   term.close()
   if (process.env.PRTS_DISTILL_ON_EXIT !== '0') {
-    try {
-      const row = await app.distillSessionCards(currentSessionId)
-      if (row !== undefined && row.error === undefined && row.preferencesAdded + row.statesAdded > 0) {
-        console.error(
-          `prts chat:serve — 退出前蒸馏会话卡（${currentSessionId}）：偏好 +${row.preferencesAdded}、状态 +${row.statesAdded}、跳过 ${row.skipped}`,
-        )
+    const toDistill = personaChannels?.activeSessionIds() ?? [currentSessionId]
+    for (const sid of toDistill) {
+      try {
+        const row = await app.distillSessionCards(sid)
+        if (row !== undefined && row.error === undefined && row.preferencesAdded + row.statesAdded > 0) {
+          console.error(
+            `prts chat:serve — 退出前蒸馏会话卡（${sid}）：偏好 +${row.preferencesAdded}、状态 +${row.statesAdded}、跳过 ${row.skipped}`,
+          )
+        }
+      } catch (error) {
+        console.error(`prts chat:serve — 退出蒸馏跳过（${sid}）：${error instanceof Error ? error.message : String(error)}`)
       }
-    } catch (error) {
-      console.error(`prts chat:serve — 退出蒸馏跳过：${error instanceof Error ? error.message : String(error)}`)
     }
   }
   await app.dispose()

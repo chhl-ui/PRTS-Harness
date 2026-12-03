@@ -4,6 +4,17 @@
  */
 export { KbStore, formatKbCitationsBlock } from './store.ts'
 export { chunkDocument, type ChunkOptions, type RawChunk } from './chunker.ts'
+export {
+  ingestPathToKb,
+  ingestPathToKbAsync,
+  KB_TEXT_EXTENSIONS,
+  KB_ALL_EXTENSIONS,
+  DEFAULT_KB_MAX_FILE_BYTES,
+  DEFAULT_KB_MAX_DIR_FILES,
+  type IngestPathOptions,
+  type IngestPathAsyncOptions,
+  type IngestPathSummary,
+} from './ingest-path.ts'
 export type {
   KbChunk,
   KbChunkRef,

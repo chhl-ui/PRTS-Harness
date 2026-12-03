@@ -7,7 +7,7 @@
  * 输出整篇文本与各页起始偏移；页号（1 起）由 `chunkDocument` 的 `pageStarts` 计算。
  * 扫描版 PDF 没有文本层，这里如实报错（需要 OCR，不在本节点范围内）。
  */
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 
 const PY_SCRIPT = `
 import json, sys
@@ -31,24 +31,7 @@ export interface PdfText {
   pageStarts: number[]
 }
 
-export function extractPdfText(filePath: string): PdfText {
-  const python = process.env.PRTS_PDF_PYTHON ?? 'python'
-  let raw: string
-  try {
-    raw = execFileSync(python, ['-c', PY_SCRIPT, filePath], {
-      encoding: 'utf8',
-      timeout: 120_000,
-      maxBuffer: 256 * 1024 * 1024,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-  } catch (error) {
-    const reason = error instanceof Error ? error.message.split('\n')[0] : String(error)
-    throw new Error(
-      `PDF 文本提取失败（${filePath}）：需要本机 python 且安装 pypdf（pip install pypdf）。原因：${reason}`,
-    )
-  }
-
+function parsePdfExtractorOutput(filePath: string, raw: string): PdfText {
   let parsed: { pages?: unknown; error?: unknown }
   try {
     parsed = JSON.parse(raw.trim().split('\n').pop() ?? '{}') as { pages?: unknown; error?: unknown }
@@ -74,4 +57,55 @@ export function extractPdfText(filePath: string): PdfText {
     throw new Error(`PDF 没有可提取的文本层（${filePath}）——可能是扫描件，需要 OCR`)
   }
   return { text, pageStarts }
+}
+
+export function extractPdfText(filePath: string): PdfText {
+  const python = process.env.PRTS_PDF_PYTHON ?? 'python'
+  let raw: string
+  try {
+    raw = execFileSync(python, ['-c', PY_SCRIPT, filePath], {
+      encoding: 'utf8',
+      timeout: 300_000,
+      maxBuffer: 256 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.split('\n')[0] : String(error)
+    throw new Error(
+      `PDF 文本提取失败（${filePath}）：需要本机 python 且安装 pypdf（pip install pypdf）。原因：${reason}`,
+    )
+  }
+  return parsePdfExtractorOutput(filePath, raw)
+}
+
+/** 非阻塞异步 PDF 文本提取：供 serve 进程内所有者管道 `kb.ingest` 使用，绝不卡死事件循环与 Supervisor 心跳。 */
+export function extractPdfTextAsync(filePath: string): Promise<PdfText> {
+  const python = process.env.PRTS_PDF_PYTHON ?? 'python'
+  return new Promise((resolve, reject) => {
+    execFile(
+      python,
+      ['-c', PY_SCRIPT, filePath],
+      {
+        encoding: 'utf8',
+        timeout: 300_000,
+        maxBuffer: 256 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          const reason = error.message.split('\n')[0] ?? String(error)
+          reject(new Error(
+            `PDF 文本提取失败（${filePath}）：需要本机 python 且安装 pypdf（pip install pypdf）。原因：${reason}`,
+          ))
+          return
+        }
+        try {
+          resolve(parsePdfExtractorOutput(filePath, stdout))
+        } catch (err) {
+          reject(err)
+        }
+      },
+    )
+  })
 }

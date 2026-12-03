@@ -13,10 +13,9 @@
  *   prts kb list   [--db 路径]
  *   prts kb search <查询> [--db 路径] [--limit 8]
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { basename, dirname, extname, join, resolve } from 'node:path'
-import { KbStore, type KbSourceTrust } from '../kb/index.ts'
-import { extractPdfText } from '../kb/pdf.ts'
+import { existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { KbStore, ingestPathToKb, type KbSourceTrust } from '../kb/index.ts'
 
 interface Flags {
   db?: string
@@ -79,82 +78,37 @@ function ingestCommand(rest: string[], flags: Flags): number {
     console.error(`prts kb ingest: 路径不存在 ${root}`)
     return 2
   }
-  const st = statSync(root)
   const dbPath = resolveDbPath(flags.db)
   const trust = flags.trust ?? 'external'
 
-  if (st.isFile()) {
-    const ext = extname(root).toLowerCase()
-    const allowed = ['.md', '.txt', '.pdf']
-    if (!allowed.includes(ext)) {
-      console.error(`prts kb ingest: 不支持的文件类型 ${ext || '(无扩展名)'}（仅支持 .md / .txt / .pdf）`)
-      return 2
-    }
-    const kb = KbStore.open(dbPath)
-    try {
-      const dirPosix = resolve(dirname(root)).replace(/\\/g, '/').replace(/\/+$/, '')
-      const name = basename(root)
-      const uri = `kb-dir://${dirPosix}/${name}`
-      let content: string
-      let pageStarts: number[] | undefined
-      if (ext === '.pdf') {
-        const pdf = extractPdfText(root)
-        content = pdf.text
-        pageStarts = pdf.pageStarts
-      } else {
-        content = readFileSync(root, 'utf8')
-      }
-      if (flags.prune) {
-        console.log('提示：单文件导入模式不执行 --prune，不会清理同目录其他已入库文档。')
-      }
-      const out = kb.ingest({
-        uri,
-        title: name,
-        content,
-        ...(pageStarts === undefined ? {} : { pageStarts }),
-        sourceTrust: trust,
-        tags: flags.tags,
-      })
-      const statusLabel = out.status === 'inserted' ? '新增' : out.status === 'updated' ? '更新' : '未变'
-      console.log(`导入完成（单文件 · ${statusLabel}，trust=${trust}）：${out.doc.chunkCount} 块 → ${dbPath}`)
-      if (ext === '.pdf') console.log('PDF 文本层由本机 python + pypdf 提取（页号已写入分块）。')
-      return 0
-    } finally {
-      kb.close()
-    }
-  }
-
-  if (!st.isDirectory()) {
-    console.error(`prts kb ingest: 不是文件或目录 ${root}`)
-    return 2
-  }
-
   const kb = KbStore.open(dbPath)
   try {
-    const extensions = flags.pdf ? ['.md', '.txt', '.pdf'] : ['.md', '.txt']
-    const result = kb.ingestDirectory(root, {
-      extensions,
+    const out = ingestPathToKb(kb, {
+      targetPath: root,
       sourceTrust: trust,
       tags: flags.tags,
+      includePdf: flags.pdf,
       pruneMissing: flags.prune,
-      ...(flags.pdf
-        ? {
-          readFile: (fullPath: string, relPosix: string) => {
-            if (extname(relPosix).toLowerCase() === '.pdf') {
-              const pdf = extractPdfText(fullPath)
-              return { content: pdf.text, pageStarts: pdf.pageStarts }
-            }
-            return { content: readFileSync(fullPath, 'utf8') }
-          },
-        }
-        : {}),
     })
-    console.log(
-      `导入完成（trust=${trust}）：新增 ${result.inserted}、更新 ${result.updated}、`
-      + `未变 ${result.unchanged}、清理 ${result.removed} → ${dbPath}`,
-    )
-    if (flags.pdf) console.log('PDF 文本层由本机 python + pypdf 提取（页号已写入分块）。')
+    if (out.kind === 'file') {
+      if (out.pruneSkipped) {
+        console.log('提示：单文件导入模式不执行 --prune，不会清理同目录其他已入库文档。')
+      }
+      const statusLabel = out.inserted > 0 ? '新增' : out.updated > 0 ? '更新' : '未变'
+      console.log(`导入完成（单文件 · ${statusLabel}，trust=${trust}）：${out.doc?.chunkCount ?? 0} 块 → ${dbPath}`)
+    } else {
+      console.log(
+        `导入完成（trust=${trust}）：新增 ${out.inserted}、更新 ${out.updated}、`
+        + `未变 ${out.unchanged}、清理 ${out.removed} → ${dbPath}`,
+      )
+    }
+    if (out.usedPdf || (out.kind === 'directory' && flags.pdf)) {
+      console.log('PDF 文本层由本机 python + pypdf 提取（页号已写入分块）。')
+    }
     return 0
+  } catch (err) {
+    console.error(`prts kb ingest: ${err instanceof Error ? err.message : String(err)}`)
+    return 2
   } finally {
     kb.close()
   }
