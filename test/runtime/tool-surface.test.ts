@@ -33,16 +33,18 @@ test('TS1 toolNames 覆盖全部模型可见的 prts_* 工具（含 prts_subtask
     const names = app.toolNames.filter((n) => n.startsWith('prts_'))
     assert.ok(names.includes('prts_subtask'), `toolNames 漏了 prts_subtask：${names.join(', ')}`)
     assert.ok(names.includes('prts_web_search'), 'firecrawl key 在场时联网工具应挂载')
+    assert.ok(names.includes('prts_academic_search'), '免 Key 学术检索工具应挂载')
     assert.ok(names.includes('prts_kb_search'), 'T2-a：知识库检索工具应挂载')
     assert.ok(names.includes('prts_kb_read_chunk'), 'T2-a：知识库读块工具应挂载')
+    assert.ok(!names.some((n) => /kb_ingest|kb_remove/i.test(n)), 'KB 写入/导入只归所有者通道，不得进入模型工具面')
     assert.ok(names.includes('prts_artifact_check'), '交付物自检工具应挂载')
     assert.ok(names.includes('prts_doc_inspect'), '只读文档结构探针工具应挂载')
     assert.ok(names.includes('prts_explore_start'), '探索启动工具应挂载')
     assert.ok(names.includes('prts_explore_adjudicate'), '交叉盲验工具应挂载')
     assert.ok(names.includes('prts_explore_steer'), '探索中段引导工具应挂载')
     assert.ok(names.includes('prts_board_post'), '探索黑板写入工具应挂载')
-    // 14 任务 + 7 技能 + 2 记忆 + 2 会话 + 2 意图 + 2 联网 + 2 知识库 + 1 产物自检 + 1 文档探针 + 1 子任务 + 9 探索
-    assert.equal(names.length, 43, `模型可见 prts_* 工具应为 43 个，实得 ${names.length}：${names.join(', ')}`)
+    // 14 任务 + 7 技能 + 2 记忆 + 2 会话 + 2 意图 + 2 联网 + 1 学术检索 + 2 知识库 + 1 产物自检 + 1 文档探针 + 1 子任务 + 9 探索
+    assert.equal(names.length, 44, `模型可见 prts_* 工具应为 44 个，实得 ${names.length}：${names.join(', ')}`)
   } finally {
     await app.dispose()
     t.cleanup()

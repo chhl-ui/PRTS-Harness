@@ -225,6 +225,15 @@ export interface ChatDeps {
    */
   onAbortRegister?: (abortFn: (() => boolean) | undefined) => void
   /**
+   * 双人格独立频道外部切换注册器：供 chat-serve 的 `persona.switch` 在空闲时直接替换
+   * runChat 的活跃 `(agent, sessionId)`，复用 `applySwitch` 复位中间态。
+   */
+  onExternalSwitchRegister?: (
+    switchFn: ((agent: { status: string; followup(m: unknown): void; cancel?(c: unknown): void }, sessionId: string) => void) | undefined,
+  ) => void
+  /** 双人格独立频道切换入口（存在时 CLI `/persona <preset>` 同步切换独立会话）。 */
+  switchPersonaChannel?: (preset: string) => Promise<{ active: string; sessionId: string; created: boolean }>
+  /**
    * T1-a 远端与桌面链路：`/new` 新开会话或 `archive/requested` 模型归档切走旧会话时，
    * 对已完结的旧会话触发蒸馏钩子（普通 `/switch` 浏览切换不触发）。
    */
@@ -332,17 +341,23 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
    * 切换/新建会话后的公共状态复位：替换 agent/sessionId，清掉属于旧会话的中间态
    * （流式文本、attempt、日志 seq），并丢弃旧会话的待审批请求。
    */
-  const applySwitch = (next: { status: string; followup(m: unknown): void; cancel?(c: unknown): void }, target: string): void => {
+  const applySwitch = (
+    next: { status: string; followup(m: unknown): void; cancel?(c: unknown): void },
+    target: string,
+    opts: { alignSeenSeq?: boolean } = {},
+  ): void => {
     // 旧会话的待审批请求必须丢弃：终端是同一个，切走后读到的 [y/N] 会应答错会话。
     deps.approvalBridge?.dropSession(sessionId)
     agent = next
     sessionId = target
     deps.onSessionChange?.(target)
     // 上一条回复的中间态与旧日志 seq 都属于旧会话，不能带进新会话。
+    // 普通 `/switch` 保持 seenSeq = 0（兼容既有 SW4 契约）；外部频道切回已有历史会话时
+    // 对齐目标日志末尾，避免兜底重播旧回复。
     streamed = ''
     attemptText = ''
     attemptId = undefined
-    seenSeq = 0
+    seenSeq = opts.alignSeenSeq === true ? assistantAfterSeq(deps.dataRoot, target, 0).seq : 0
   }
 
   const abortCurrentTurn = (): boolean => {
@@ -356,6 +371,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     return true
   }
   deps.onAbortRegister?.(abortCurrentTurn)
+  deps.onExternalSwitchRegister?.((next, target) => applySwitch(next, target, { alignSeenSeq: true }))
 
   try {
     // E3：审批应答与主循环共用同一个输入迭代器。审批发生在回合内，此时主循环
@@ -834,6 +850,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     }
   } finally {
     deps.onAbortRegister?.(undefined)
+    deps.onExternalSwitchRegister?.(undefined)
     off?.()
     offApproval?.()
   }

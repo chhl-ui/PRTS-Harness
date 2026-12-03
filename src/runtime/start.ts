@@ -19,6 +19,7 @@ export type { ApprovalBridge, PendingApproval } from './authority-wiring.ts'
 import { createSessionTools } from './session-tools.ts'
 import { registerWebSearch } from './web-search.ts'
 import { createWebTools } from './web-tools.ts'
+import { createAcademicTools } from './academic-tools.ts'
 import { createIntentTools } from './intent-tools.ts'
 import { createSkillTools } from './skill-tools.ts'
 import { createKbTools } from './kb-tools.ts'
@@ -189,6 +190,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   distillSessionCards(sessionId: string): Promise<SessionDistillRow | undefined>
   kb?: KbStore
   persona?: PersonaStore
+  bindSessionPersona(sessionId: string, preset: string): void
+  personaForSession(sessionId: string): string | undefined
   skills?: SkillStore
   emotion?: EmotionStore
   dbPath: string
@@ -569,6 +572,9 @@ async function wireBootedRuntime(params: {
   const webTools = firecrawlKey === '' ? undefined : createWebTools(tools, { apiKey: firecrawlKey })
   if (webTools !== undefined) disposables.add('hooks', () => webTools.dispose(), 'webTools')
 
+  const academicTools = createAcademicTools(tools, { authority })
+  disposables.add('hooks', () => academicTools.dispose(), 'academicTools')
+
   const webSearchRegistry = ctx.get('deepseekLlmApiExtensions') as { register(field: string, provider: unknown): unknown } | undefined
   const webSearchOff = registerWebSearch(webSearchRegistry)
   if (webSearchOff !== undefined) disposables.add('hooks', () => webSearchOff(), 'webSearchOff')
@@ -631,6 +637,12 @@ async function wireBootedRuntime(params: {
     : undefined
   if (ephemeralTail !== undefined) disposables.add('hooks', () => ephemeralTail.dispose(), 'ephemeralTail')
 
+  const sessionPersonaBindings = new Map<string, string>()
+  const bindSessionPersona = (sessionId: string, preset: string): void => {
+    if (sessionId !== '' && preset !== '') sessionPersonaBindings.set(sessionId, preset)
+  }
+  const personaForSession = (sessionId: string): string | undefined => sessionPersonaBindings.get(sessionId)
+
   const assembly = attachAssembly(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -645,10 +657,15 @@ async function wireBootedRuntime(params: {
       }),
       advisoryMaxTokens: 800,
       estimateTier0Tokens: (payload) => {
-        const personaChars = (() => {
-          try { return persona?.renderPrefix()?.length ?? 0 } catch { return 0 }
-        })()
         const sid = (payload as { agent?: { session?: { id?: string } } } | undefined)?.agent?.session?.id ?? ''
+        const personaChars = (() => {
+          try {
+            const bound = sid !== '' ? personaForSession(sid) : undefined
+            return persona?.renderPrefix(bound)?.length ?? 0
+          } catch {
+            return 0
+          }
+        })()
         const schemaTokens = (() => {
           try {
             const schemasFn = (tools as { schemas?: () => Array<{ name?: unknown }> }).schemas
@@ -907,6 +924,7 @@ async function wireBootedRuntime(params: {
     ...(intentTools?.names ?? []),
     ...sessionTools.names,
     ...(webTools?.names ?? []),
+    ...academicTools.names,
     ...(skillTools?.names ?? []),
     ...(kbTools?.names ?? []),
     ...artifactTools.names,
@@ -1072,7 +1090,7 @@ async function wireBootedRuntime(params: {
       mentions: proactiveMentions,
       enabled: process.env.PRTS_PROACTIVE !== 'off',
       silenceBudget,
-      ...(persona === undefined ? {} : { activePersona: () => persona.activePreset() }),
+      ...(persona === undefined ? {} : { activePersona: (sid?: string) => (sid !== undefined ? sessionPersonaBindings.get(sid) : undefined) ?? persona.activePreset() }),
       usePersonaPace: (process.env.PRTS_PROACTIVE_PERSONA_PACE ?? '').toLowerCase() !== 'off',
       shouldYield: ({ sessionId, step }) => step > 0 && ledger.taskForSession(sessionId)?.phase === 'active',
       excludeMemoryIds: (sid) => stepCoord.memoryIdsFor(sid),
@@ -1237,6 +1255,7 @@ async function wireBootedRuntime(params: {
     ...(intentTools?.names ?? []),
     ...(skillTools?.names ?? []),
     ...(webTools?.names ?? []),
+    ...academicTools.names,
   ])
   const clock = wireWakeClock({
     ctx,
@@ -1287,7 +1306,12 @@ async function wireBootedRuntime(params: {
 
   if (ctx.get('loader') !== undefined) appReady.commit()
   if (persona !== undefined) {
-    const attached = attachPersonaSection(ctx as never, () => persona.renderPrefix(), backendLine)
+    const attached = attachPersonaSection(
+      ctx as never,
+      (preset) => persona.renderPrefix(preset),
+      backendLine,
+      { resolvePresetForSession: personaForSession },
+    )
     if (!attached) {
       console.error('[prts] systemPrompt service 不可用——人格 section 未注册，/persona 切换不会影响系统提示')
     }
@@ -1314,6 +1338,8 @@ async function wireBootedRuntime(params: {
     memory,
     distillSessionCards,
     persona,
+    bindSessionPersona,
+    personaForSession,
     skills,
     emotion,
     kb,
@@ -1324,6 +1350,7 @@ async function wireBootedRuntime(params: {
       ...(intentTools?.names ?? []),
       ...sessionTools.names,
       ...(webTools?.names ?? []),
+      ...academicTools.names,
       ...(skillTools?.names ?? []),
       ...(kbTools?.names ?? []),
       ...artifactTools.names,

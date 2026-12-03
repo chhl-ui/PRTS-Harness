@@ -225,14 +225,14 @@ export class PersonaStore {
    * 空库返回空串——**不编一段默认人设**。人格内容按架构需求 §10 第 7 条需博士审定，
    * 这里凭空补一句「你是 PRTS」等于绕过审定把内容塞进系统提示。
    */
-  renderPrefix(): string {
-    const active = this.activePreset()
-    if (active === undefined) return ''
-    const preset = this.get(active)
+  renderPrefix(presetName?: string): string {
+    const target = presetName === undefined ? this.activePreset() : normalizePreset(presetName)
+    if (target === undefined) return ''
+    const preset = this.get(target)
     if (preset === undefined) {
       // 投影缺行说明库被绕过 store 改过（或投影被删还没重建）。静默返回 '' 会让
       // 「底线消失」表现得像「今天没配人格」，所以这里炸。
-      raise('NOT_FOUND', `active persona preset ${active} has no row; call rebuildProjections()`)
+      raise('NOT_FOUND', `persona preset ${target} has no row; call rebuildProjections()`)
     }
     return preset.style.trim() === '' ? preset.core : `${preset.core}\n${preset.style}`
   }

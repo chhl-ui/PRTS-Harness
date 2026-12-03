@@ -353,6 +353,11 @@ export async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
       deps.out('[prts] 用法：/persona <预设名>；切换后下一回合生效（无需重启）\n')
       return
     }
+    if (deps.switchPersonaChannel !== undefined) {
+      const switched = await deps.switchPersonaChannel(arg)
+      deps.out(`[prts] 已切到 ${switched.active} 独立频道（${switched.created ? '新建会话' : '复用会话'} ${switched.sessionId}）\n`)
+      return
+    }
     if (arg === current) {
       deps.out(`[prts] 已经是 ${arg}，无需切换\n`)
       return

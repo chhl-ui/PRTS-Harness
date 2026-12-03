@@ -96,6 +96,8 @@ export interface OwnerChatDepsInput {
   /** 每轮结束后的提示符回调（本地 REPL 用）。 */
   onIdle?: () => void
   onSessionChange?: (sessionId: string) => void
+  onExternalSwitchRegister?: ChatDeps['onExternalSwitchRegister']
+  switchPersonaChannel?: ChatDeps['switchPersonaChannel']
   /** T1-a 会话结束钩子（本地 REPL 用于自动蒸馏；远端可不传）。 */
   onSessionEnd?: (sessionId: string) => Promise<void> | void
   /** T1-a `/new` 或归档切走旧会话时的钩子；未传且 `app.distillSessionCards` 存在时自动绑定。 */
@@ -105,7 +107,7 @@ export interface OwnerChatDepsInput {
 export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
   const {
     app, out, term, lines, sessionId, workspace, dataRoot, provider, model,
-    onIdle, onSessionChange, onSessionEnd, onSessionRollover,
+    onIdle, onSessionChange, onExternalSwitchRegister, switchPersonaChannel, onSessionEnd, onSessionRollover,
   } = input
   const resolvedRollover = onSessionRollover ?? (
     app.distillSessionCards === undefined
@@ -159,6 +161,8 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
       },
     }),
     onSessionChange,
+    ...(onExternalSwitchRegister === undefined ? {} : { onExternalSwitchRegister }),
+    ...(switchPersonaChannel === undefined ? {} : { switchPersonaChannel }),
     onSessionEnd,
     onSessionRollover: resolvedRollover,
     dispatch: { workspace, provider, model },

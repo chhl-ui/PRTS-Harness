@@ -64,8 +64,8 @@ export interface ProactiveRecallDeps {
   enabled?: boolean
   /** 统一沉默预算（ADR-09）：与 wake-clock 共享日上限、专注静默与退避。 */
   silenceBudget?: SilenceBudget
-  /** 当前激活人格预设名取材函数，用于分人格主动节奏（ADR-09）。 */
-  activePersona?: () => string | undefined
+  /** 当前激活人格预设名取材函数，支持按 sessionId 取该频道绑定人格（ADR-09）。 */
+  activePersona?: (sessionId?: string) => string | undefined
   /** 是否启用分人格主动节奏（默认 false 保持既有静态阈值不变）。 */
   usePersonaPace?: boolean
   /** 覆盖当前时刻（测试用，默认 `Date.now`）。 */
@@ -263,7 +263,7 @@ export function attachProactiveRecall(hookCtx: HookContext, deps: ProactiveRecal
 
       const at = now()
       const pace = deps.usePersonaPace === true
-        ? resolvePersonaProactiveProfile(deps.activePersona?.(), {
+        ? resolvePersonaProactiveProfile(deps.activePersona?.(sessionId), {
             ...(deps.maxPerSession === undefined ? {} : { maxPerSession }),
             ...(deps.minTurnsBetween === undefined ? {} : { minTurnsBetween }),
             ...(deps.cooldownMs === undefined ? {} : { cooldownMs }),

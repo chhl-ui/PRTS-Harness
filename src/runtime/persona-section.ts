@@ -35,27 +35,43 @@ interface SystemPromptLike {
   section(section: { name: string; order: number; text: string | ((context: unknown) => string) }): unknown
 }
 
+export interface AttachPersonaSectionOptions {
+  /** 按会话解析绑定的人格预设；返回 undefined 时回落到全局 activePreset()。 */
+  resolvePresetForSession?: (sessionId: string) => string | undefined
+}
+
+function sessionIdFromAssemblyContext(context: unknown): string | undefined {
+  const id = (context as { agent?: { session?: { id?: unknown } } } | undefined)?.agent?.session?.id
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
 /**
  * 把「动态人格 section」挂到运行中的 ctx 上。
  *
- * @param ctx      启动完成后的 cordis Context（`ctx.get('systemPrompt')` 可查）
- * @param renderPrefix 每次装配时调用；必须直查库（`PersonaStore.renderPrefix` 满足）
- * @param suffix   拼在人格前缀之后的运行时事实（例如后端标识）
+ * @param ctx          启动完成后的 cordis Context（`ctx.get('systemPrompt')` 可查）
+ * @param renderPrefix 每次装配时调用；接收可选 `preset` 名，缺省直查全局活跃预设
+ * @param suffix       拼在人格前缀之后的运行时事实（例如后端标识）
+ * @param opts         可选按会话解析绑定人格，保证多频道并存时不互相串台且各自保住 Prompt Cache
  * @returns true = 已注册；false = 没有 systemPrompt service（调用方须大声报错）
  */
 export function attachPersonaSection(
   ctx: Pick<Context, 'get'>,
-  renderPrefix: () => string,
+  renderPrefix: (preset?: string) => string,
   suffix = '',
+  opts: AttachPersonaSectionOptions = {},
 ): boolean {
   const systemPrompt = ctx.get('systemPrompt') as SystemPromptLike | undefined
   if (systemPrompt === undefined || typeof systemPrompt.section !== 'function') return false
   systemPrompt.section({
     name: PERSONA_SECTION_NAME,
     order: PERSONA_SECTION_ORDER,
-    // 函数——不是字符串。这是「切换即生效」的全部机制：DSH 每次装配 system prompt
-    // 都会重新调用它，而 renderPrefix 每次都直查库。
-    text: () => renderPrefix() + suffix,
+    // 函数——不是字符串。DSH 每次装配 system prompt 都会传入 `{ agent, scope }`，
+    // 按会话绑定优先取对应频道预设，未绑定会话回落全局活跃预设。
+    text: (context) => {
+      const sid = sessionIdFromAssemblyContext(context)
+      const bound = sid === undefined ? undefined : opts.resolvePresetForSession?.(sid)
+      return renderPrefix(bound) + suffix
+    },
   })
   return true
 }
