@@ -1196,6 +1196,7 @@ async function wireBootedRuntime(params: {
     disposables.add('schedulers', () => evolutionScheduler.dispose(), 'evolutionScheduler')
   }
 
+  const deferLocalColdStartProbe = isLocalModel && !startupProbe.skipped && !startupProbe.ok
   const memorySchedulerSetup = setupMemoryScheduler({
     memory,
     emotion,
@@ -1205,10 +1206,11 @@ async function wireBootedRuntime(params: {
     retrieval,
     meterGeneration,
     disposables,
+    deferStartupProbe: deferLocalColdStartProbe,
   })
   const memoryScheduler = memorySchedulerSetup.scheduler
 
-  if (isLocalModel && !startupProbe.skipped && !startupProbe.ok) {
+  if (deferLocalColdStartProbe) {
     const delayedReprobe = attachDelayedModelReprobe({
       initialStatus: startupProbe,
       probe: modelProbe,
@@ -1221,6 +1223,7 @@ async function wireBootedRuntime(params: {
           process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
         }
         memorySchedulerSetup.invalidateProbe()
+        memorySchedulerSetup.runStartupProbe()
         void memoryScheduler?.runOnce()
       },
     })

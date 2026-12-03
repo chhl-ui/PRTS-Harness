@@ -225,3 +225,30 @@ test('1A-5 ToolLoopGuard.shouldBlock / shouldAbort 单元契约与 reset 清理'
   assert.equal(g.shouldBlock('s1', 'write', a).blocked, false)
   assert.equal(g.shouldAbort('s1'), false)
 })
+
+test('1A-6 正常改代码→跑测试迭代不被误杀，但无改动空转仍触发硬拦', async () => {
+  const h = createHarness()
+  try {
+    const runTests = { command: 'python test_gen.py' }
+    // 迭代 6 轮：每轮先跑测试，再 edit 修错 → 第 5、6 次跑同一条测试命令不得被误杀
+    for (let i = 1; i <= 6; i += 1) {
+      const rTest = await h.invokeTool('s-dev', 'pwsh', runTests)
+      assert.equal(rTest.executed, true, `第 ${i} 轮改码后重跑测试应放行`)
+      if (i < 6) {
+        const rEdit = await h.invokeTool('s-dev', 'edit', { file_path: 'excel_gen.py', old_string: `v${i}`, new_string: `v${i + 1}` })
+        assert.equal(rEdit.executed, true)
+      }
+    }
+
+    // 同一会话若停止改文件、原样空转连跑 5 次相同 pwsh → 第 5 次必须硬拦
+    const spinCmd = { command: 'python stuck.py' }
+    for (let i = 1; i <= 4; i += 1) {
+      const r = await h.invokeTool('s-dev', 'pwsh', spinCmd)
+      assert.equal(r.executed, true)
+    }
+    const rBlocked = await h.invokeTool('s-dev', 'pwsh', spinCmd)
+    assert.equal(rBlocked.executed, false, '无文件改动连续第 5 次相同 pwsh 必须硬拦截')
+  } finally {
+    h.cleanup()
+  }
+})

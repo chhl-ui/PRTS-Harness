@@ -23,6 +23,9 @@ const COMPACTION_NO_TOOLS_CONSTRAINT =
 const TOOL_PREFACE_TAIL_RE =
   /(?:让我(?:来|先)?(?:运行|执行|查[看找]|检[查测]|测试|读[取]?|写[入]?|改[一下]?|试试)|先(?:看看|运行|执行|检查|测试|获取|确认)|用反射获取|Let me (?:run|check|test|inspect|execute|read|write|try|verify)(?:\s+[\w-]+){0,4}|I(?:'ll| will) (?:run|check|test|execute|inspect)(?:\s+[\w-]+){0,4})\s*[:：…]?\s*$/i
 
+/** 本地模型在 tools 被剥离后仍可能以纯文本吐出原始 XML 工具调用标签，必须直接判退化。 */
+const RAW_TOOL_CALL_TAG_RE = /<\/?tool_call\b|<function\s*=|<parameter\s*=/i
+
 export interface CompactionSummaryCheck {
   ok: boolean
   reason?: string
@@ -44,6 +47,9 @@ export function validateCompactionSummary(
   const trimmed = text.trim()
   if (trimmed.length === 0) {
     return { ok: false, reason: 'compaction produced empty text summary' }
+  }
+  if (RAW_TOOL_CALL_TAG_RE.test(trimmed)) {
+    return { ok: false, reason: 'compaction summary contained raw tool-call XML markup' }
   }
   const minChars = input.minChars ?? 80
   if (input.messageCount >= 4 && trimmed.length < minChars) {
@@ -241,7 +247,7 @@ export function attachCompactionGuard(
         const patched: Record<string, unknown> = { ...rec }
         delete patched.tools
         delete patched.toolChoice
-        if (patched.reasoningEffort === undefined) patched.reasoningEffort = 'off'
+        patched.reasoningEffort = 'off'
         patched.messages = appendNoToolsConstraint(messages)
         bypass.add(patched)
         stream = llm !== undefined && typeof llm.stream === 'function'

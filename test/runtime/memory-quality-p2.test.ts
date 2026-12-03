@@ -238,6 +238,29 @@ test('2D buildFactPrompt 涵盖工具链/目录路径/架构决策且 parseFacts
   )
   assert.equal(parsed.facts.length, 1)
   assert.equal(parsed.facts[0]?.slot, '建模软件')
+
+  // 文档文件路径（如 .pdf 教材）不得写入软件/工具链槽位，保留事实但清空 slot 防止污染世界模型
+  const pdfMisclassified = parseFacts(
+    JSON.stringify([
+      {
+        subject: '博士',
+        predicate: '学习',
+        object: 'C:\\Users\\Administrator\\Desktop\\zemax文件夹\\Zemax书籍\\应用光学（第三版）张以谟.pdf',
+        slot: '光学设计软件',
+        source_index: 0,
+      },
+      {
+        subject: '博士',
+        predicate: '使用',
+        object: 'OpticStudio 26.0.1.27',
+        slot: '光学设计软件',
+        source_index: 1,
+      },
+    ]),
+  )
+  assert.equal(pdfMisclassified.facts.length, 2)
+  assert.equal(pdfMisclassified.facts[0]?.slot, '', 'PDF 文件路径不得占据「光学设计软件」槽位')
+  assert.equal(pdfMisclassified.facts[1]?.slot, '光学设计软件', '真实软件名正常保留槽位')
 })
 
 test('2B-4 compileTimeline 长中文句兜底不按 8 字硬切出残词实体键', () => {

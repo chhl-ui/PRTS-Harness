@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 export interface OwnerUiReceiptQueue {
   enqueue(sessionId: string, receipt: string): void
   peek(sessionId: string): readonly string[]
-  takeForTurn(sessionId: string, turn: number): readonly string[]
+  takeForTurn(sessionId: string, turn: number, step?: number): readonly string[]
   clearTurn(sessionId: string): void
   clearSession(sessionId: string): void
 }
@@ -33,6 +33,7 @@ export interface OwnerUiSyncContext {
 interface PreStepPayload {
   agent?: { session?: { id?: string } }
   turn?: number
+  step?: number
 }
 
 type Decision = { kind?: string; messages?: unknown[] }
@@ -44,7 +45,7 @@ function sessionIdOf(session: unknown): string | undefined {
 
 export function createOwnerUiReceiptQueue(): OwnerUiReceiptQueue {
   const pendingBySession = new Map<string, string[]>()
-  const activeTurnBySession = new Map<string, { turn: number; receipts: string[] }>()
+  const activeTurnBySession = new Map<string, { turn: number; step: number; receipts: string[] }>()
 
   return {
     enqueue(sessionId: string, receipt: string): void {
@@ -52,7 +53,7 @@ export function createOwnerUiReceiptQueue(): OwnerUiReceiptQueue {
       if (clean === '') return
       const key = sessionId.trim() === '' ? '*' : sessionId.trim()
       const list = pendingBySession.get(key) ?? []
-      list.push(clean)
+      if (!list.includes(clean)) list.push(clean)
       pendingBySession.set(key, list)
     },
 
@@ -63,10 +64,11 @@ export function createOwnerUiReceiptQueue(): OwnerUiReceiptQueue {
       return [...inflight, ...direct, ...global]
     },
 
-    takeForTurn(sessionId: string, turn: number): readonly string[] {
+    takeForTurn(sessionId: string, turn: number, step = 0): readonly string[] {
       if (sessionId === '') return []
+      const stepKey = Number.isFinite(step) ? step : 0
       const current = activeTurnBySession.get(sessionId)
-      if (current !== undefined && current.turn === turn) {
+      if (current !== undefined && current.turn === turn && current.step === stepKey) {
         return current.receipts
       }
 
@@ -74,12 +76,11 @@ export function createOwnerUiReceiptQueue(): OwnerUiReceiptQueue {
       const global = pendingBySession.get('*') ?? []
       pendingBySession.delete(sessionId)
       pendingBySession.delete('*')
-      const merged = [...direct, ...global]
-      if (merged.length === 0) {
-        activeTurnBySession.delete(sessionId)
-        return []
+      const merged: string[] = []
+      for (const item of [...direct, ...global]) {
+        if (!merged.includes(item)) merged.push(item)
       }
-      activeTurnBySession.set(sessionId, { turn, receipts: merged })
+      activeTurnBySession.set(sessionId, { turn, step: stepKey, receipts: merged })
       return merged
     },
 
@@ -113,7 +114,8 @@ export function attachOwnerUiSync(
       const sid = p?.agent?.session?.id
       if (typeof sid !== 'string' || sid === '') return decision
       const turn = typeof p.turn === 'number' && Number.isFinite(p.turn) ? p.turn : 0
-      const receipts = queue.takeForTurn(sid, turn)
+      const step = typeof p.step === 'number' && Number.isFinite(p.step) ? p.step : 0
+      const receipts = queue.takeForTurn(sid, turn, step)
       if (receipts.length === 0) return decision
 
       return {

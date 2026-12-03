@@ -310,7 +310,25 @@ test('OM3: Tier 2 [owner-ui] 同步回执同轮幂等+次轮清空，真实 star
   assert.ok(step0.messages[1]!.id.startsWith('owner-ui-'))
   assert.ok(step0.messages[1]!.content[0]!.text.includes('[owner-ui]'))
   assert.ok(step0.messages[1]!.content[0]!.text.includes('任务已激活'))
-  assert.equal(step0Retry.messages.length, 2, '同轮次重入必须幂等看到同一条同步回执')
+  assert.equal(step0Retry.messages.length, 2, '同轮同步重入必须幂等看到同一条同步回执')
+
+  // 同轮后续 step（工具执行后的 step 2/3）不得重复追加已落盘的 [owner-ui]
+  const runHookStep = async (turn: number, step: number) => preStepHooks[0]!(
+    { agent: { session: { id: 's-unit' } }, turn, step },
+    async () => ({ kind: 'enter', messages: [{ id: 'u', role: 'user', content: 'hi' }] }),
+  ) as Promise<{ messages: Array<{ id: string; content: Array<{ text: string }> }> }>
+  const step2 = await runHookStep(1, 2)
+  const step3 = await runHookStep(1, 3)
+  assert.equal(step2.messages.length, 1, '同轮 step 2 不得重复注入 step 1 已落盘的回执')
+  assert.equal(step3.messages.length, 1, '同轮 step 3 不得重复注入回执')
+
+  // 队列重复入队相同回执应去重（防止 onRouteNotice + owner/mutate 写两行）
+  q.enqueue('s-unit', '路由已热切至本地')
+  q.enqueue('s-unit', '路由已热切至本地')
+  const step4 = await runHookStep(1, 4)
+  assert.equal(step4.messages.length, 2, '同轮中途新产生的回执应在下一步及时注入')
+  const matches = step4.messages[1]!.content[0]!.text.match(/路由已热切至本地/g) ?? []
+  assert.equal(matches.length, 1, '完全相同的待注入回执必须去重，不得出现两行')
 
   for (const h of sessionEvents) h({ id: 's-unit' }, { type: 'turn/end' })
   const nextTurn = await runHook(2)

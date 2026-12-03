@@ -113,6 +113,14 @@ export function fingerprintArgs(args: unknown): string {
 }
 
 const DEFAULT_FLOOD_TOOLS: readonly string[] = ['prts_kb_search', 'grep', 'glob', 'read']
+/** 写/改工作区文件成功后，此前命令类工具（如 pwsh 跑测试）的重复计数应失效，避免误杀正常「改码→跑测试」迭代。 */
+const WORKSPACE_MUTATION_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'apply_patch'])
+const SHELL_COMMAND_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'sh', 'cmd'])
+
+function isShellFingerprint(fp: string): boolean {
+  const idx = fp.indexOf(':')
+  return idx > 0 && SHELL_COMMAND_TOOLS.has(fp.slice(0, idx))
+}
 
 export class ToolLoopGuard {
   private readonly threshold: number
@@ -214,6 +222,10 @@ export class ToolLoopGuard {
     if (win === undefined) {
       win = []
       this.recentWindow.set(o.sessionId, win)
+    }
+    if (o.isError !== true && WORKSPACE_MUTATION_TOOLS.has(o.toolName)) {
+      const kept = win.filter((fp) => !isShellFingerprint(fp))
+      win.splice(0, win.length, ...kept)
     }
     win.push(fingerprint)
     if (win.length > this.windowSize) win.splice(0, win.length - this.windowSize)

@@ -56,11 +56,12 @@ test('1C-1 purpose=compaction 走本地路由时剥离 tools/toolChoice 并追�
   )
 
   try {
-    // 1. 本地 compaction：应剥离 tools & toolChoice，保留 toolHistory，并追加禁工具文本
+    // 1. 本地 compaction：应剥离 tools & toolChoice，保留 toolHistory，并强制关闭 reasoningEffort（即使原请求带 high）
     const compactOpts = {
       provider: 'local-provider',
       model: 'sage-a1.5-q8',
       purpose: 'compaction',
+      reasoningEffort: 'high',
       tools: [{ name: 'pwsh' }, { name: 'write' }],
       toolChoice: 'auto',
       toolHistory: ['pwsh'],
@@ -198,5 +199,20 @@ test('1C-3 validateCompactionSummary 边界检查', () => {
   assert.equal(
     validateCompactionSummary('用户询问了 Zemax 安装路径并确认位于 C:\\Program Files\\OpticStudio。', { hasToolCall: false, messageCount: 2 }).ok,
     true,
+  )
+  // 本地剥离 tools 后模型仍以纯文本吐出 <tool_call><function=...> 原始标签：即使 >= 80 字也必须拒写
+  const rawXmlToolCall = [
+    '第三章内容很长。让我直接跳转到章节末尾，了解完整结构。',
+    '',
+    '<tool_call>',
+    '<function=pwsh>',
+    '<parameter=command>& "C:\\Python314\\python.exe" -c "print(1234567890)"</parameter>',
+    '</function>',
+    '</tool_call>',
+  ].join('\n')
+  assert.equal(
+    validateCompactionSummary(rawXmlToolCall, { hasToolCall: false, messageCount: 6 }).ok,
+    false,
+    '纯文本形式的 <tool_call>/<function=...> 必须被质量闸门拦截',
   )
 })

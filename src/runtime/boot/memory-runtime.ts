@@ -277,6 +277,7 @@ export function setupMemoryRetrieval(input: {
 export interface MemorySchedulerSetupResult {
   scheduler: MemoryScheduler | undefined
   invalidateProbe(): void
+  runStartupProbe(): void
 }
 
 export function setupMemoryScheduler(input: {
@@ -288,6 +289,8 @@ export function setupMemoryScheduler(input: {
   retrieval: MemoryRetrievalSetup
   meterGeneration: (g: TextGenerator) => TextGenerator
   disposables: DisposeRegistry
+  /** 本地主模型正处于冷启动延迟重探活期时推迟事实抽取首探，避免启动瞬间误报不可达。 */
+  deferStartupProbe?: boolean
 }): MemorySchedulerSetupResult {
   const { memory, emotion, gpuMutex, arbiter, events, retrieval, meterGeneration, disposables } = input
   const consolidateModel = process.env.PRTS_CONSOLIDATE_MODEL
@@ -344,9 +347,15 @@ export function setupMemoryScheduler(input: {
     disposables.add('schedulers', () => memoryScheduler.dispose(), 'memoryScheduler')
   }
 
-  void probeConsolidateBackend()
-    .then((probe) => { if (probe.warning !== null) console.error(probe.warning) })
-    .catch(() => { /* 自检失败不改变启动结论 */ })
+  const runStartupProbe = (): void => {
+    void probeConsolidateBackend()
+      .then((probe) => { if (probe.warning !== null) console.error(probe.warning) })
+      .catch(() => { /* 自检失败不改变启动结论 */ })
+  }
+
+  if (!input.deferStartupProbe) {
+    runStartupProbe()
+  }
 
   return {
     scheduler: memoryScheduler,
@@ -354,5 +363,6 @@ export function setupMemoryScheduler(input: {
       consolidateProbe.invalidate()
       retrieval.ollamaProbe.invalidate()
     },
+    runStartupProbe,
   }
 }

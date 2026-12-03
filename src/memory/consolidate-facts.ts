@@ -91,6 +91,18 @@ ${lines.join('\n')}`
  * 解析模型输出。非法条目计数后丢弃，不整体失败——
  * 一次抽 20 条里有 1 条格式不对，不该让另外 19 条白跑。
  */
+const SOFTWARE_SLOT_RE = /(?:软件|工具链|框架|语言|software|toolchain|framework|language)$/i
+const DOC_FILE_VALUE_RE = /\.(?:pdf|docx?|xlsx?|pptx?|txt|md|epub|djvu|csv|rtf|html?|xml|log)(?:["'）)]|\s|$)/i
+
+function sanitizeFactSlot(slot: string, object: string): string {
+  if (slot === '') return ''
+  // 防止把教材/文档路径（如 *.pdf）误塞进「光学设计软件」等工具类世界模型槽位
+  if (SOFTWARE_SLOT_RE.test(slot) && DOC_FILE_VALUE_RE.test(object)) {
+    return ''
+  }
+  return slot
+}
+
 export function parseFacts(raw: string): { facts: ExtractedFact[]; skipped: number } {
   const start = raw.indexOf('[')
   const end = raw.lastIndexOf(']')
@@ -115,7 +127,8 @@ export function parseFacts(raw: string): { facts: ExtractedFact[]; skipped: numb
       continue
     }
     // slot 缺失不丢弃整条：事实仍可用，只是失去触发同槽取代的资格——宁漏勿滥。
-    const slot = typeof o.slot === 'string' ? normalizeSlotKey(o.slot).slice(0, SLOT_CAP) : ''
+    const rawSlot = typeof o.slot === 'string' ? normalizeSlotKey(o.slot).slice(0, SLOT_CAP) : ''
+    const slot = sanitizeFactSlot(rawSlot, object)
     facts.push({
       subject: subject.slice(0, SUBJECT_CAP),
       predicate: predicate.slice(0, PREDICATE_CAP),
