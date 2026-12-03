@@ -39,6 +39,19 @@ const PROXY_NET_HOSTS: Record<string, string> = {
   prts_web_fetch: 'api.firecrawl.dev',
 }
 
+/** 学术检索工具根据参数静态决定真实出站域名（绝不退化为 net:*）。 */
+function academicNetCaps(args: unknown): Capability[] {
+  const a = (args !== null && typeof args === 'object' ? args : {}) as Record<string, unknown>
+  const arxivId = typeof a.arxivId === 'string' ? a.arxivId.trim() : ''
+  const doi = typeof a.doi === 'string' ? a.doi.trim() : ''
+  const source = typeof a.source === 'string' ? a.source.trim() : ''
+  if (arxivId !== '') return [cap.net('export.arxiv.org')]
+  if (doi !== '') return [cap.net('api.crossref.org')]
+  if (source === 'arxiv') return [cap.net('export.arxiv.org')]
+  if (source === 'crossref') return [cap.net('api.crossref.org')]
+  return [cap.net('export.arxiv.org'), cap.net('api.crossref.org')]
+}
+
 /**
  * 已知纯本地只读工具，名称恰好命中 NET_TOOL 的 `search` 词根但绝无网络出站。
  * 命中 external 文献后的污点隔离由 `src/runtime/kb-tools.ts` 通过 `markSessionTainted` 负责。
@@ -168,6 +181,8 @@ export function classify(tool: string, args: unknown, opts?: { cwd?: string }): 
     case 'working_directory':
       // 只改变会话 cwd 状态，不产生文件系统副作用（可切任意已存在目录，见报告说明）
       return []
+    case 'prts_academic_search':
+      return academicNetCaps(args)
     default:
       if (typeof tool !== 'string' || tool === '') raise('INVALID_INPUT', 'tool must be a non-empty string')
       // K2b：联网类工具归 net（无 grant 即 ask）。放在 tool 之前判，

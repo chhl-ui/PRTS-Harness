@@ -60,6 +60,33 @@ test('K1d 本地只读工具 prts_kb_search 不误判为 net:*，未知 *_search
   assert.deepEqual(classify('mcp_doc_search', { query: 'x' }), [cap.net('*')])
 })
 
+test('K1e 学术检索工具 prts_academic_search 按参数静态映射到精确出站域名，绝不退化为 net:*', () => {
+  assert.deepEqual(
+    classify('prts_academic_search', { arxivId: '1706.03762' }),
+    [cap.net('export.arxiv.org')],
+  )
+  assert.deepEqual(
+    classify('prts_academic_search', { doi: '10.1038/s41586-021-03819-2' }),
+    [cap.net('api.crossref.org')],
+  )
+  assert.deepEqual(
+    classify('prts_academic_search', { query: 'attention', source: 'arxiv' }),
+    [cap.net('export.arxiv.org')],
+  )
+  assert.deepEqual(
+    classify('prts_academic_search', { query: 'attention', source: 'crossref' }),
+    [cap.net('api.crossref.org')],
+  )
+  assert.deepEqual(
+    classify('prts_academic_search', { query: 'attention' }),
+    [cap.net('export.arxiv.org'), cap.net('api.crossref.org')],
+  )
+  assert.deepEqual(
+    classify('prts_academic_search', { query: 'attention', source: 'both' }),
+    [cap.net('export.arxiv.org'), cap.net('api.crossref.org')],
+  )
+})
+
 test('K2 非网络工具分类一个字节都不变（fs / pwsh / 普通工具）', () => {
   // 路径会被 normalizePath 补成盘符绝对路径（Windows 下 /tmp/x → C:\tmp\x），
   // 所以只断言能力类别，不硬比路径字符串。

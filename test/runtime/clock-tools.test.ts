@@ -32,7 +32,7 @@ test('CT2 危险工具一律不在白名单（逐一断言，不靠长度）', (
     'prts_task_create', 'prts_subtask',
     // 技能状态机与出站网络
     'prts_skill_adopt', 'prts_skill_evaluate', 'prts_skill_propose',
-    'prts_web_fetch', 'prts_web_search',
+    'prts_web_fetch', 'prts_web_search', 'prts_academic_search',
     // 依赖冻结的本地生成 / 写档案
     'prts_memory_summarize', 'prts_session_archive',
   ]
