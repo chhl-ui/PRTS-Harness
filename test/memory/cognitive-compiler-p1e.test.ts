@@ -1141,3 +1141,93 @@ test('CC9 E1b 发现修复：客观时间/计数回溯查询不得被 PolicyMem 
   }).filter((h) => h.kind === 'turn')
   assert.ok(recHits.some((h) => h.id === tPrefNoise), '推荐/建议类查询必须保留 PolicyMem 0.94 语义强插召回')
 })
+
+test('CC10 无向量时寒暄句不得触发 policy-expand 兜底污染；长会话展开优先取最新 turn', async () => {
+  const { store } = openTempStore('prts-p1e-cc10-')
+  const turnIds: string[] = []
+  const baseMs = 1_796_250_000_000
+  const texts = [
+    '资料过大你分批次学习一下《应用光学》',
+    '已提取 717 页文本，共 22 章',
+    '按章节分批整理',
+    '22 章已全部整理完毕',
+    '先学习第一章',
+    '第一章已学习完毕',
+    '继续学习第二章',
+    '第二章已学习完毕',
+    '继续学习第三章',
+    '第三章已学习完毕',
+    '继续学习第四章',
+    '已归档，前四章学习进度已保存，下次继续学习第五章',
+  ]
+  for (let i = 0; i < texts.length; i++) {
+    turnIds.push(store.recordTurn({
+      actor: 'system',
+      sessionId: 's-cc10-optics',
+      turnIndex: i,
+      speaker: i % 2 === 0 ? 'user' : 'assistant',
+      text: texts[i]!,
+      occurredAtMs: baseMs + i * 60_000,
+    }))
+  }
+  store.assertFact({
+    actor: 'system',
+    subject: '博士',
+    predicate: '偏好',
+    object: '按章顺序学习光学教材',
+    slot: '学习偏好',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: turnIds,
+  })
+  store.assertFact({
+    actor: 'system',
+    subject: 'app_optics_text',
+    predicate: 'status',
+    object: 'chapters 1-4 completed, chapter 5 pending',
+    slot: 'project-status',
+    provenance: 'inferred',
+    confirmationBasis: 'model-inferred',
+    sourceTurnIds: turnIds,
+  })
+  await store.compileCognitiveProjections({ nowMs: baseMs + 20 * 60_000 })
+
+  // 1) 无向量寒暄句零字面命中时，绝不得把无关偏好规则对应的早期对话灌进结果
+  const greetHits = store.search({
+    text: '嗨！普瑞赛斯。',
+    limit: 5,
+    policyQuota: 4,
+    timelineQuota: 4,
+    worldStateQuota: 4,
+  })
+  assert.equal(greetHits.length, 0, `寒暄句不应命中无关偏好兜底，实际返回 ${greetHits.length} 条`)
+
+  // 2) 偏好/建议类查询触发 policy-expand 兜底时，必须优先展开最新进展（末尾 turn），而非从最早截断停在第一章
+  const prefHits = store.search({
+    text: '给我推荐接下来的安排',
+    limit: 4,
+    policyQuota: 2,
+  })
+  const prefTurnIds = prefHits.filter((h) => h.kind === 'turn').map((h) => h.id)
+  assert.ok(
+    prefTurnIds.includes(turnIds[turnIds.length - 1]!),
+    `偏好兜底展开应优先包含最新归档 turn，实际仅含：${prefTurnIds.map((id) => turnIds.indexOf(id)).join(',')}`,
+  )
+  assert.equal(
+    prefTurnIds.includes(turnIds[0]!),
+    false,
+    '最新优先截断后不应只保留最早的开场 turn',
+  )
+
+  // 3) world-state-expand 命中多源 turn 时同样优先展开最新 turn
+  const wsHits = store.search({
+    text: 'app_optics_text',
+    limit: 4,
+    worldStateQuota: 2,
+  })
+  const wsTurnIds = wsHits.filter((h) => h.kind === 'turn').map((h) => h.id)
+  assert.ok(
+    wsTurnIds.includes(turnIds[turnIds.length - 1]!),
+    `world-state-expand 应优先包含最新 turn，实际：${wsTurnIds.map((id) => turnIds.indexOf(id)).join(',')}`,
+  )
+})

@@ -50,6 +50,7 @@ export type {
   PinnedFactView,
   Provenance,
   RecallPath,
+  RecentSummary,
   RecentTurn,
   RecordInjectionInput,
   RetentionClass,

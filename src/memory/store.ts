@@ -89,7 +89,7 @@ import type {
   FactMeta, ImportStats, InjectionRecord, IntentRow,
   IntentStatus, MemoryEventKind, MemoryEventRow, MemoryHit, MemoryQuery, Origin, PinnedFactView, PolicyRuleRow,
   Provenance, RecallPath,
-  RecordInjectionInput, RecordTurnInput, RecentTurn,
+  RecordInjectionInput, RecordTurnInput, RecentSummary, RecentTurn,
   ForgetPlan, ForgetResult,
   SourceTrust, TimelineEventRow, TurnEntityMention, UpdateSpokenOffsetInput, VectorOwnerKind, WorldStateRow,
 } from './types.ts'
@@ -1100,6 +1100,67 @@ export class MemoryStore {
   }
 
   /**
+   * 近期归档摘要：跨会话按生成时刻倒序取 `mem_summaries` 切片（⑦ 跨会话连续 S4）。
+   *
+   * 默认仅取 `subject_kind = 'session'`（排除 `compaction` 压缩中间态，避免把半截上下文
+   * 当成已归档进展），且可按 `excludeSubjectId` / `excludeSyntheticSessions` 排除当前与合成会话。
+   */
+  recentSummaries(opts: {
+    limit?: number
+    sinceMs?: number
+    subjectKinds?: readonly string[]
+    excludeSubjectId?: string
+    excludeSyntheticSessions?: boolean
+  } = {}): RecentSummary[] {
+    const rawLimit = opts.limit ?? 3
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 1
+    const kinds = (opts.subjectKinds ?? ['session']).filter((k) => k.trim() !== '')
+    if (kinds.length === 0) return []
+    const where: string[] = [
+      's.scope = ?',
+      "s.origin = 'live'",
+      's.deleted_at_ms IS NULL',
+      'b.body IS NOT NULL',
+      "b.body <> ''",
+      `s.subject_kind IN (${kinds.map(() => '?').join(',')})`,
+    ]
+    const params: Array<string | number> = [SCOPE, ...kinds]
+    if (opts.excludeSyntheticSessions === true) {
+      where.push("s.subject_id NOT LIKE 'subtask-%'")
+      where.push("s.subject_id NOT LIKE 'prts-clock-%'")
+    }
+    if (opts.sinceMs !== undefined && Number.isFinite(opts.sinceMs)) {
+      where.push('s.generated_at_ms >= ?')
+      params.push(opts.sinceMs)
+    }
+    if (opts.excludeSubjectId !== undefined) {
+      where.push('s.subject_id <> ?')
+      params.push(opts.excludeSubjectId)
+    }
+    const rows = this.db.prepare(
+      `SELECT s.summary_id AS summaryId, s.subject_kind AS subjectKind, s.subject_id AS subjectId,
+              s.generated_at_ms AS generatedAtMs, b.body AS text
+         FROM mem_summaries s JOIN mem_bodies b ON b.body_ref = s.body_ref
+        WHERE ${where.join(' AND ')}
+        ORDER BY s.generated_at_ms DESC, s.summary_id
+        LIMIT ?`,
+    ).all(...params, limit) as Array<{
+      summaryId: string
+      subjectKind: string
+      subjectId: string
+      generatedAtMs: number
+      text: string
+    }>
+    return rows.map((r) => ({
+      summaryId: r.summaryId,
+      subjectKind: r.subjectKind,
+      subjectId: r.subjectId,
+      text: r.text,
+      generatedAtMs: r.generatedAtMs,
+    }))
+  }
+
+  /**
    * 阅读阶段（`reading.ts`，roadmap P1）的事实元数据二阶补查。
    *
    * 不挂 `MemoryHit`：`search()` 的投影面已横跨四张表，而 subject/slot/
@@ -1572,8 +1633,10 @@ export class MemoryStore {
       const seen = new Set<string>()
       const ids: string[] = []
       for (const r of rules) {
-        for (const tid of r.sourceTurnIds) {
-          if (tid !== '' && !seen.has(tid)) {
+        // sourceTurnIds 按写入时间正序排列，展开截断时优先取最新 turn（倒序），避免长会话只留开头丢掉后续进展
+        for (let i = r.sourceTurnIds.length - 1; i >= 0; i--) {
+          const tid = r.sourceTurnIds[i]
+          if (tid !== undefined && tid !== '' && !seen.has(tid)) {
             seen.add(tid)
             ids.push(tid)
           }
@@ -1631,7 +1694,8 @@ export class MemoryStore {
             'policy-expand',
           )
           rank(policyExpanded, 'policy-expand', POLICY_EXPAND_WEIGHT)
-        } else {
+        } else if (isPreferenceSeekingQuery(q.text)) {
+          // 仅在查询显式寻求推荐/偏好时才回退到全量活跃偏好规则；寒暄或无关短句不灌入无关旧偏好原文
           const activeRules = listActivePolicyRules(this.db, { scope, origins, limit: policyQuota * 2 })
           const policyTurnIds = collectRuleTurnIds(activeRules).slice(0, expandCap)
           const policyExpanded = this.expandTurnsByIds(
@@ -1694,8 +1758,9 @@ export class MemoryStore {
       const semWsTurnIds: string[] = []
       const semWsTurnSet = new Set<string>()
       for (const st of semanticStates) {
-        for (const tid of st.sourceTurnIds) {
-          if (tid !== '' && !semWsTurnSet.has(tid)) {
+        for (let i = st.sourceTurnIds.length - 1; i >= 0; i--) {
+          const tid = st.sourceTurnIds[i]
+          if (tid !== undefined && tid !== '' && !semWsTurnSet.has(tid)) {
             semWsTurnSet.add(tid)
             semWsTurnIds.push(tid)
           }
@@ -1735,8 +1800,9 @@ export class MemoryStore {
             pairs.push({ subjectNorm, slotKey: st.slotKey })
           }
         }
-        for (const tid of st.sourceTurnIds) {
-          if (tid !== '' && !activeWsTurnSet.has(tid)) {
+        for (let i = st.sourceTurnIds.length - 1; i >= 0; i--) {
+          const tid = st.sourceTurnIds[i]
+          if (tid !== undefined && tid !== '' && !activeWsTurnSet.has(tid)) {
             activeWsTurnSet.add(tid)
             activeWsTurnIds.push(tid)
           }

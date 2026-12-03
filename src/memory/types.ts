@@ -170,6 +170,20 @@ export interface RecentTurn {
   occurredAtMs: number | null
 }
 
+/**
+ * 一条「近期归档摘要」切片（`MemoryStore.recentSummaries`，⑦ 跨会话连续 S4）。
+ *
+ * 与 `recentTurns` 互补：`recentTurns` 只能给最近几条截断裸对话，而长会话的最终进展
+ * （例如「已完成第 1–4 章、下一步第 5 章」）常沉淀在 `subject_kind = 'session'` 的归档摘要里。
+ */
+export interface RecentSummary {
+  summaryId: string
+  subjectKind: string
+  subjectId: string
+  text: string
+  generatedAtMs: number
+}
+
 export interface MemoryQuery {
   text: string
   limit?: number

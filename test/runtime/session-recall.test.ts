@@ -335,3 +335,40 @@ test('SR14 未结任务的 resume.open（未关闭待办）进开场正文，支
     } finally { recall.dispose() }
   } finally { c.cleanup() }
 })
+
+test('SR15 近期归档摘要（subject_kind=session）进开场正文，且排除 compaction 摘要与当前会话', () => {
+  const c = openCtx()
+  try {
+    c.store.putSummary({
+      subjectKind: 'session',
+      subjectId: 's-optics',
+      text: '任务ID：app_optics_learning\n当前状态：已完成第1-4章学习，第5-22章待学习\n下一步待办：继续学习第五章',
+    })
+    c.store.putSummary({
+      subjectKind: 'compaction',
+      subjectId: 's-optics',
+      text: '不应出现的压缩中间态摘要',
+    })
+    c.store.putSummary({
+      subjectKind: 'session',
+      subjectId: 's-new',
+      text: '不应出现的当前会话摘要',
+    })
+    c.store.putSummary({
+      subjectKind: 'session',
+      subjectId: 'prts-clock-auto',
+      text: '不应出现的时钟合成会话摘要',
+    })
+
+    const recall = attachSessionRecall(fakeHookCtx().ctx, { ledger: c.ledger, store: c.store })
+    try {
+      const text = recall.runOnce('s-new')
+      assert.ok(text.includes('近期归档摘要'), `缺近期归档摘要段：\n${text}`)
+      assert.ok(text.includes('已完成第1-4章学习'), `缺归档摘要进度：\n${text}`)
+      assert.ok(text.includes('继续学习第五章'), `缺归档摘要下一步：\n${text}`)
+      assert.ok(!text.includes('不应出现的压缩中间态摘要'), `compaction 摘要不应进开场：\n${text}`)
+      assert.ok(!text.includes('不应出现的当前会话摘要'), `当前会话摘要不应进开场：\n${text}`)
+      assert.ok(!text.includes('不应出现的时钟合成会话摘要'), `合成会话摘要不应进开场：\n${text}`)
+    } finally { recall.dispose() }
+  } finally { c.cleanup() }
+})

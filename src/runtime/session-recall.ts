@@ -52,6 +52,8 @@ export interface SessionRecallDeps {
   maxTasks?: number
   /** 待触发意图最多列几条，默认 3。 */
   maxIntents?: number
+  /** 近期归档会话摘要最多列几条，默认 2。 */
+  maxSummaries?: number
   /** 近期 turn 最多列几条，默认 3。 */
   maxTurns?: number
   /** 近期情景的回看窗口，默认 7 天——更旧的东西不是「上次」。 */
@@ -87,8 +89,11 @@ const HEADER = '[上次聊到哪里] 以下是更早会话留下的上下文，�
 
 /** 单条 turn 的字符上限。开场是索引不是转录——细节留给 prts_memory_recall。 */
 const MAX_TURN_CHARS = 120
+/** 单条归档会话摘要的字符上限（结构化进度通常 100–240 字，保留完整状态与下一步）。 */
+const MAX_SUMMARY_CHARS = 260
 
 const DEFAULT_LIMIT = 3
+const DEFAULT_SUMMARY_LIMIT = 2
 const DEFAULT_WINDOW_MS = 7 * 86_400_000
 
 /** 非有限数 / < 1 回落默认值：截断参数错了不该把整段静默变成空的。 */
@@ -101,9 +106,18 @@ function collapse(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-/** 截到上限以内。留一个字符给省略号，保证结果长度不超过 `MAX_TURN_CHARS`。 */
-function clip(text: string): string {
-  return text.length <= MAX_TURN_CHARS ? text : `${text.slice(0, MAX_TURN_CHARS - 1)}…`
+/** 归档摘要多行字段压成一行，保留字段分隔（如 `当前状态：...｜下一步待办：...`）。 */
+function collapseSummary(text: string): string {
+  return text
+    .split(/\r?\n+/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line !== '')
+    .join('｜')
+}
+
+/** 截到上限以内。留一个字符给省略号，保证结果长度不超过上限。 */
+function clip(text: string, maxChars = MAX_TURN_CHARS): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`
 }
 
 /** 「多久以前」——开场里相对时间比绝对时间戳更好读，也避免误读时区。 */
@@ -136,6 +150,7 @@ function lastStepName(ledger: Pick<Ledger, 'steps'>, taskId: TaskId): string | n
 export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDeps): SessionRecall {
   const maxTasks = positiveInt(deps.maxTasks, DEFAULT_LIMIT)
   const maxIntents = positiveInt(deps.maxIntents, DEFAULT_LIMIT)
+  const maxSummaries = positiveInt(deps.maxSummaries, DEFAULT_SUMMARY_LIMIT)
   const maxTurns = positiveInt(deps.maxTurns, DEFAULT_LIMIT)
   const rawWindow = deps.recentWindowMs ?? DEFAULT_WINDOW_MS
   const recentWindowMs = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : DEFAULT_WINDOW_MS
@@ -183,7 +198,27 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
     return lines.length === 0 ? '' : `待触发的提醒：\n${lines.join('\n')}`
   }
 
-  /** 段三：近期情景（只取别的会话——当前会话的内容已经在上下文里）。 */
+  /** 段三：近期归档摘要（只取更早的真实会话归档，排除 compaction 中间态与当前会话）。 */
+  const summarySection = (sessionId: string, at: number): string => {
+    if (typeof deps.store.recentSummaries !== 'function') return ''
+    const summaries = deps.store.recentSummaries({
+      limit: maxSummaries,
+      sinceMs: at - recentWindowMs,
+      subjectKinds: ['session'],
+      excludeSubjectId: sessionId,
+      excludeSyntheticSessions: true,
+    })
+    const lines: string[] = []
+    for (const r of summaries) {
+      const body = clip(collapseSummary(r.text), MAX_SUMMARY_CHARS)
+      if (body === '') continue
+      const ago = fmtAgo(at - r.generatedAtMs)
+      lines.push(ago === '' ? `- ${body}` : `- （${ago}）${body}`)
+    }
+    return lines.length === 0 ? '' : `近期归档摘要（更早的会话）：\n${lines.join('\n')}`
+  }
+
+  /** 段四：近期情景（只取别的会话——当前会话的内容已经在上下文里）。 */
   const turnSection = (sessionId: string, at: number): string => {
     const turns = deps.store.recentTurns({
       limit: maxTurns,
@@ -216,6 +251,11 @@ export function attachSessionRecall(hookCtx: HookContext, deps: SessionRecallDep
       sections.push(intentSection())
     } catch (error) {
       console.error(`[prts] session recall: 意图段不可用（已跳过）: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try {
+      sections.push(summarySection(sessionId, at))
+    } catch (error) {
+      console.error(`[prts] session recall: 归档摘要段不可用（已跳过）: ${error instanceof Error ? error.message : String(error)}`)
     }
     try {
       sections.push(turnSection(sessionId, at))
