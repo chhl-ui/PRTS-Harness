@@ -30,8 +30,8 @@ export function renderTaskLine(
   return `  ${t.id}  ${t.phase.padEnd(9)} ${progress.padEnd(22)} ${title}`
 }
 
-/** 未结相位（启动提示与 `/tasks` 默认视图共用）。verifying = 模型已声明完成、等博士裁决。 */
-const OPEN_TASK_PHASES = ['draft', 'active', 'blocked', 'verifying'] as const
+/** 未结相位（启动提示与 `/tasks` 默认视图共用）。verifying = 模型已声明完成、等博士裁决；paused = 挂起待续。 */
+const OPEN_TASK_PHASES = ['draft', 'active', 'paused', 'blocked', 'verifying'] as const
 
 /**
  * 列出未结任务作为启动线索：draft（待批准）、active、blocked、**verifying（等裁决）**。

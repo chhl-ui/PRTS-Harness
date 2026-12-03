@@ -89,6 +89,20 @@ export interface CostSummaryQuery {
   capUsd?: number
 }
 
+/** 单日 Token 与费用聚合（供桌面端「Token 活动」热力图 / 周柱 / 累计曲线）。 */
+export interface CostDailyBucket {
+  /** 本地日期 YYYY-MM-DD。 */
+  day: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  /** 总计 = input + cacheRead + cacheWrite + output（与 Anthropic/DSH 缓存分列口径一致）。 */
+  totalTokens: number
+  calls: number
+  usd: number
+}
+
 /**
  * 费用留痕库。
  *
@@ -100,6 +114,8 @@ export interface CostStore {
   record(input: CostRecordInput): void
   /** 按 kind 分组累计；未知 kind 保留在库里但不进两个账户。 */
   summary(opts?: CostSummaryQuery): CostSummary
+  /** 按本地自然日汇总近一年 Token 活动（涵盖 model / consolidation 等全部留痕）。 */
+  dailySeries?(opts?: { sinceMs?: number }): CostDailyBucket[]
   /** 关闭库句柄。可重复调用。 */
   close(): void
 }

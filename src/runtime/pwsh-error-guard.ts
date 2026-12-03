@@ -18,6 +18,12 @@
 const NON_ZERO_EXIT_RE =
   /(?:\[exit code: (-?[1-9]\d*)\]|\[shell exited: code (-?[1-9]\d*)\](?:\r?\nThe persistent pwsh shell was reset[^\n]*)?)$/
 
+const ANY_EXIT_RE =
+  /(?:\[exit code: (-?\d+)\]|\[shell exited: code (-?\d+)\](?:\r?\nThe persistent pwsh shell was reset[^\n]*)?)$/
+
+const WRAPPED_PWSH_RE =
+  /^try \{ \$__prts_cmd = \[System\.Text\.Encoding\]::Unicode\.GetString\(\[System\.Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)\); \$__prts_sb = \[scriptblock\]::Create\(\$__prts_cmd\); \. \$__prts_sb \} catch \{/
+
 const UNKNOWN_PTY_SESSION_RE = /unknown PTY session\b/i
 const CONPTY_BLANK_FAST_NEEDLE = ' '.repeat(64)
 
@@ -96,6 +102,36 @@ export function wrapPwshCommand(command: string): string {
     + `$global:LASTEXITCODE = 1 `
     + `}`
   )
+}
+
+/**
+ * 反向还原 `wrapPwshCommand` 产出的 UTF-16LE Base64 点源脚本；
+ * 非本包装格式原样返回。供 `attachToolFeed` 等外层观测者向用户展示真实命令。
+ */
+export function unwrapPwshCommand(command: string): string {
+  const m = WRAPPED_PWSH_RE.exec(command)
+  if (m === null) return command
+  try {
+    const decoded = Buffer.from(m[1], 'base64').toString('utf16le')
+    return decoded.length > 0 ? decoded : command
+  } catch {
+    return command
+  }
+}
+
+/** 从 `pwsh` / `bash` 工具结果中提取退出码（无法判定或非 shell 工具返回 undefined）。 */
+export function extractPwshExitCode(toolName: string, result: unknown): number | undefined {
+  if (toolName !== 'pwsh' && toolName !== 'bash') return undefined
+  const text = extractToolResultText(result).trimEnd()
+  const m = ANY_EXIT_RE.exec(text)
+  if (m !== null) {
+    const n = Number(m[1] ?? m[2])
+    if (Number.isInteger(n)) return n
+  }
+  if (result !== null && typeof result === 'object') {
+    return (result as { isError?: unknown }).isError === true ? 1 : 0
+  }
+  return undefined
 }
 
 /** 提取 DSH 工具结果中的可见文本。 */

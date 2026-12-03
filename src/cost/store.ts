@@ -11,7 +11,7 @@
  */
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  CostBucket, CostRecordInput, CostStore, CostSummary, CostSummaryQuery,
+  CostBucket, CostDailyBucket, CostRecordInput, CostStore, CostSummary, CostSummaryQuery,
 } from './types.ts'
 
 const SCHEMA = `
@@ -117,11 +117,56 @@ export function openCostStore(path: string): CostStore {
     }
   }
 
+  const dailySeries = (opts: { sinceMs?: number } = {}): CostDailyBucket[] => {
+    const since = typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs) ? opts.sinceMs : undefined
+    const rows = db.prepare(
+      `SELECT date(recorded_at_ms / 1000, 'unixepoch', 'localtime') AS day,
+              COUNT(*)                AS calls,
+              SUM(input_tokens)       AS input_tokens,
+              SUM(output_tokens)      AS output_tokens,
+              SUM(cache_read_tokens)  AS cache_read_tokens,
+              SUM(cache_write_tokens) AS cache_write_tokens,
+              SUM(usd)                AS usd
+         FROM cost_entries
+        ${since === undefined ? '' : 'WHERE recorded_at_ms >= ?'}
+        GROUP BY day
+        ORDER BY day ASC`,
+    ).all(...(since === undefined ? [] : [since])) as unknown as Array<{
+      day: string | null
+      calls: number | bigint
+      input_tokens: number | bigint
+      output_tokens: number | bigint
+      cache_read_tokens: number | bigint
+      cache_write_tokens: number | bigint
+      usd: number
+    }>
+
+    const out: CostDailyBucket[] = []
+    for (const row of rows) {
+      if (typeof row.day !== 'string' || row.day === '') continue
+      const inputTokens = Number(row.input_tokens ?? 0)
+      const outputTokens = Number(row.output_tokens ?? 0)
+      const cacheReadTokens = Number(row.cache_read_tokens ?? 0)
+      const cacheWriteTokens = Number(row.cache_write_tokens ?? 0)
+      out.push({
+        day: row.day,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        totalTokens: inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens,
+        calls: Number(row.calls ?? 0),
+        usd: Number(row.usd ?? 0),
+      })
+    }
+    return out
+  }
+
   const close = (): void => {
     if (closed) return
     closed = true
     db.close()
   }
 
-  return { record, summary, close }
+  return { record, summary, dailySeries, close }
 }

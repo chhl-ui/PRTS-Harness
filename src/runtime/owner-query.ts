@@ -23,7 +23,12 @@
  * 客户端按 `id` 配对结果；收到没有 id 的 `error{bad-request}` 会判成「服务端不支持
  * query」并在本次连接内永久停用查询。把「字段写错」放大成「整条链路不可用」不值得。
  */
-import { listSessions } from './session-table.ts'
+import {
+  isSyntheticSessionId,
+  listSessions,
+  readSessionTitle,
+  readSessionTranscriptFromDisk,
+} from './session-table.ts'
 import { findForOwner } from '../memory/forget-flow.ts'
 import { queryErrorPush, queryResultPush } from './owner-protocol.ts'
 import type { QueryRequest, QueryResultPush } from './owner-protocol.ts'
@@ -75,6 +80,8 @@ export interface OwnerQueryDeps {
   closureSentinel?: ClosureSentinel
   /** 人格库（桌面工作台的人格胶囊：当前预设 + 可切换列表）；只读 `activePreset()` / `listPresets()`。 */
   persona?: Pick<PersonaStore, 'activePreset' | 'listPresets'>
+  /** 双人格独立频道槽位映射（preset -> activeSessionId）。 */
+  personaChannels?: () => Record<string, string>
   /** 数据根路径（读 `model-profile.json` 与 `trial` 只读核销报表用；缺省时回落默认预设）。 */
   dataRoot?: string
   /** 外部静态文献库（T2-a / A02）：只读列表、检索与单块原文读取。 */
@@ -89,6 +96,24 @@ export interface OwnerQueryDeps {
   explorationStore?: Pick<ExplorationStore, 'listBoardEntries'>
   /** S2 云端 / 本地混合路由控制器（只读快照）。 */
   routeController?: Pick<RouteController, 'snapshot'>
+}
+
+const CONTINUITY_OPEN_PHASES: ReadonlySet<string> = new Set([
+  'draft',
+  'active',
+  'paused',
+  'blocked',
+  'verifying',
+])
+
+function clipPreview(text: string, maxChars = 160): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`
+}
+
+function isUserSpeaker(speaker: string): boolean {
+  const s = speaker.trim().toLowerCase()
+  return s === 'user' || s === 'owner' || s === 'doctor' || s === '博士'
 }
 
 export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => Promise<QueryResultPush> {
@@ -107,14 +132,236 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           tasks: ledger.list(),
         }))
       }
-      case 'sessions':
+      case 'sessions': {
+        const currentSessionId = deps.currentSessionId()
+        const base = listSessions({
+          sessionsRoot: deps.sessionsRoot,
+          ...(deps.agents === undefined ? {} : { agents: deps.agents }),
+        })
+        const turnMap = new Map<string, { turnCount: number; firstText: string; lastAtMs: number | null }>()
+        try {
+          for (const row of deps.memory?.sessionsWithTurns?.(60) ?? []) {
+            turnMap.set(row.sessionId, {
+              turnCount: row.turnCount,
+              firstText: row.firstText,
+              lastAtMs: row.lastAtMs,
+            })
+          }
+        } catch { /* 记忆库异常不拖垮会话表 */ }
+        let titleReads = 0
+        const sessions = base.map((s) => {
+          const synthetic = isSyntheticSessionId(s.sessionId)
+          const mem = turnMap.get(s.sessionId)
+          let title: string | null = null
+          if (!synthetic && s.onDisk && titleReads < 24) {
+            titleReads += 1
+            title = readSessionTitle(deps.sessionsRoot, s.sessionId)
+          }
+          const preview = mem?.firstText ? clipPreview(mem.firstText, 120) : null
+          return {
+            ...s,
+            synthetic,
+            ...(title !== null ? { title } : {}),
+            ...(mem !== undefined ? { turnCount: mem.turnCount } : {}),
+            ...(preview !== null ? { preview } : {}),
+          }
+        })
         return Promise.resolve(queryResultPush(id, req.what, {
-          currentSessionId: deps.currentSessionId(),
-          sessions: listSessions({
+          currentSessionId,
+          sessions,
+        }))
+      }
+      case 'continuity': {
+        const currentSessionId = deps.currentSessionId()
+        let boundTaskId: string | null = null
+        let openTasks: unknown[] = []
+        let recentDoneTasks: unknown[] = []
+        try {
+          if (deps.ledger !== undefined) {
+            boundTaskId = deps.ledger.taskForSession(currentSessionId)?.id ?? null
+            const allTasks = deps.ledger.list()
+            openTasks = allTasks
+              .filter((t) => CONTINUITY_OPEN_PHASES.has(t.phase))
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+              .slice(0, 8)
+            recentDoneTasks = allTasks
+              .filter((t) => t.phase === 'done')
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+              .slice(0, 6)
+          }
+        } catch { /* 账本段容错 */ }
+
+        let summaries: Array<{
+          summaryId: string
+          subjectId: string
+          text: string
+          generatedAtMs: number
+        }> = []
+        try {
+          if (typeof deps.memory?.recentSummaries === 'function') {
+            // 严格仅取 subject_kind = 'session'，绝不返回含原始 XML 噪声的 compaction 摘要。
+            summaries = deps.memory.recentSummaries({
+              limit: 6,
+              subjectKinds: ['session'],
+              excludeSyntheticSessions: true,
+            }).map((s) => ({
+              summaryId: s.summaryId,
+              subjectId: s.subjectId,
+              text: s.text,
+              generatedAtMs: s.generatedAtMs,
+            }))
+          }
+        } catch { /* 摘要段容错 */ }
+
+        let pendingIntents: unknown[] = []
+        try {
+          if (deps.memory !== undefined) {
+            pendingIntents = deps.memory.listIntents({ status: 'pending' })
+              .sort((a, b) => a.fireAtMs - b.fireAtMs)
+              .slice(0, 6)
+          }
+        } catch { /* 意图段容错 */ }
+
+        let pendingBgJobs: unknown[] = []
+        try {
+          if (deps.backgroundActors !== undefined) {
+            pendingBgJobs = deps.backgroundActors.list()
+              .filter((j) => j.status === 'blocked' || j.status === 'interrupted' || j.status === 'running' || j.status === 'queued')
+              .slice(0, 6)
+          }
+        } catch { /* 后台作业段容错 */ }
+
+        const summarySessionSet = new Set(summaries.map((s) => s.subjectId))
+        const diskMap = new Map<string, { live: boolean; onDisk: boolean; lastModifiedMs: number | null }>()
+        try {
+          for (const s of listSessions({
             sessionsRoot: deps.sessionsRoot,
             ...(deps.agents === undefined ? {} : { agents: deps.agents }),
-          }),
+          })) {
+            diskMap.set(s.sessionId, { live: s.live, onDisk: s.onDisk, lastModifiedMs: s.lastModifiedMs })
+          }
+        } catch { /* 磁盘扫描容错 */ }
+
+        const recentSessions: Array<{
+          sessionId: string
+          title: string | null
+          live: boolean
+          onDisk: boolean
+          turnCount: number
+          lastModifiedMs: number | null
+          firstText: string | null
+          lastUserText: string | null
+          lastAssistantText: string | null
+          hasSummary: boolean
+        }> = []
+        const seenSess = new Set<string>()
+        try {
+          const memSessions = deps.memory?.sessionsWithTurns?.(16) ?? []
+          for (const ms of memSessions) {
+            if (isSyntheticSessionId(ms.sessionId)) continue
+            if (seenSess.has(ms.sessionId)) continue
+            seenSess.add(ms.sessionId)
+            const disk = diskMap.get(ms.sessionId)
+            let lastUserText: string | null = null
+            let lastAssistantText: string | null = null
+            try {
+              const turns = deps.memory?.turnsForSession?.(ms.sessionId, { limit: 60 }) ?? []
+              for (let i = turns.length - 1; i >= 0; i -= 1) {
+                const t = turns[i]
+                if (lastUserText === null && isUserSpeaker(t.speaker)) lastUserText = clipPreview(t.text, 140)
+                else if (lastAssistantText === null && !isUserSpeaker(t.speaker)) lastAssistantText = clipPreview(t.text, 180)
+                if (lastUserText !== null && lastAssistantText !== null) break
+              }
+            } catch { /* 单会话末轮容错 */ }
+            const title = disk?.onDisk ? readSessionTitle(deps.sessionsRoot, ms.sessionId) : null
+            recentSessions.push({
+              sessionId: ms.sessionId,
+              title,
+              live: disk?.live ?? false,
+              onDisk: disk?.onDisk ?? false,
+              turnCount: ms.turnCount,
+              lastModifiedMs: ms.lastAtMs ?? disk?.lastModifiedMs ?? null,
+              firstText: ms.firstText ? clipPreview(ms.firstText, 120) : null,
+              lastUserText,
+              lastAssistantText,
+              hasSummary: summarySessionSet.has(ms.sessionId),
+            })
+            if (recentSessions.length >= 8) break
+          }
+        } catch { /* 近期会话段容错 */ }
+
+        // 若记忆库暂无会话记录，补充最近磁盘主力会话（排除当前空会话与合成子会话）。
+        if (recentSessions.length < 4) {
+          for (const [sid, disk] of diskMap) {
+            if (recentSessions.length >= 8) break
+            if (sid === currentSessionId || seenSess.has(sid) || isSyntheticSessionId(sid)) continue
+            seenSess.add(sid)
+            const title = disk.onDisk ? readSessionTitle(deps.sessionsRoot, sid) : null
+            recentSessions.push({
+              sessionId: sid,
+              title,
+              live: disk.live,
+              onDisk: disk.onDisk,
+              turnCount: 0,
+              lastModifiedMs: disk.lastModifiedMs,
+              firstText: null,
+              lastUserText: null,
+              lastAssistantText: null,
+              hasSummary: summarySessionSet.has(sid),
+            })
+          }
+        }
+
+        return Promise.resolve(queryResultPush(id, req.what, {
+          currentSessionId,
+          boundTaskId,
+          generatedAtMs: Date.now(),
+          openTasks,
+          recentDoneTasks,
+          summaries,
+          recentSessions,
+          pendingIntents,
+          pendingBgJobs,
         }))
+      }
+      case 'transcript': {
+        const targetSid = typeof req.args?.sessionId === 'string' ? req.args.sessionId.trim() : ''
+        if (targetSid === '') {
+          return Promise.resolve(queryErrorPush(id, req.what, 'bad-request', 'what=transcript 需要非空 args.sessionId'))
+        }
+        const rawLimit = req.args?.limit
+        const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+          ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
+          : 80
+        const diskTitle = readSessionTitle(deps.sessionsRoot, targetSid)
+        let memTurns: Array<{ role: 'user' | 'assistant'; text: string; occurredAtMs: number | null }> = []
+        try {
+          const rows = deps.memory?.turnsForSession?.(targetSid, { limit }) ?? []
+          memTurns = rows
+            .filter((r) => r.text.trim() !== '')
+            .map((r) => ({
+              role: isUserSpeaker(r.speaker) ? 'user' as const : 'assistant' as const,
+              text: r.text,
+              occurredAtMs: r.occurredAtMs,
+            }))
+        } catch { /* 回落磁盘日志 */ }
+
+        if (memTurns.length > 0) {
+          return Promise.resolve(queryResultPush(id, req.what, {
+            sessionId: targetSid,
+            title: diskTitle,
+            source: 'memory',
+            turns: memTurns,
+          }))
+        }
+        const disk = readSessionTranscriptFromDisk(deps.sessionsRoot, targetSid, limit)
+        return Promise.resolve(queryResultPush(id, req.what, {
+          sessionId: targetSid,
+          title: disk.title ?? diskTitle,
+          source: 'session-log',
+          turns: disk.turns,
+        }))
+      }
       case 'intents': {
         const memory = deps.memory
         if (memory === undefined) {
@@ -180,9 +427,11 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '人格库未配置'))
         }
         // `active: null` = 库里还没设当前人格（与「响应残缺」区分，同 sandbox 的 mode）。
+        const channels = deps.personaChannels?.()
         return Promise.resolve(queryResultPush(id, req.what, {
           active: deps.persona.activePreset() ?? null,
           presets: deps.persona.listPresets(),
+          ...(channels === undefined ? {} : { channels, currentSessionId: deps.currentSessionId() }),
         }))
       }
       case 'model': {
@@ -239,12 +488,55 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', '费用库未配置'))
         }
         const cfg = deps.costCap ?? {}
+        const nowMs = Date.now()
         const win = deps.cost.summary({
           ...(cfg.capUsd === undefined ? {} : { capUsd: cfg.capUsd }),
           ...(cfg.sinceMs === undefined ? {} : { sinceMs: cfg.sinceMs }),
         })
-        const today = deps.cost.summary({ sinceMs: startOfLocalDay(Date.now()) })
+        const today = deps.cost.summary({ sinceMs: startOfLocalDay(nowMs) })
         const gate = checkCostGate(deps.cost, cfg)
+
+        let activity: {
+          windowDays: number
+          todayKey: string
+          todayTokens: number
+          yearTokens: number
+          peakTokens: number
+          peakDay: string | null
+          activeDays: number
+          days: ReturnType<NonNullable<CostStore['dailySeries']>>
+        } | undefined
+        if (typeof deps.cost.dailySeries === 'function') {
+          const d = new Date(nowMs)
+          const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+          const sinceYearMs = startOfLocalDay(nowMs - 365 * 86_400_000)
+          const days = deps.cost.dailySeries({ sinceMs: sinceYearMs })
+          let yearTokens = 0
+          let peakTokens = 0
+          let peakDay: string | null = null
+          let activeDays = 0
+          let todayTokens = 0
+          for (const row of days) {
+            if (row.totalTokens > 0) activeDays += 1
+            yearTokens += row.totalTokens
+            if (row.totalTokens > peakTokens) {
+              peakTokens = row.totalTokens
+              peakDay = row.day
+            }
+            if (row.day === todayKey) todayTokens = row.totalTokens
+          }
+          activity = {
+            windowDays: 365,
+            todayKey,
+            todayTokens,
+            yearTokens,
+            peakTokens,
+            peakDay,
+            activeDays,
+            days,
+          }
+        }
+
         return Promise.resolve(queryResultPush(id, req.what, {
           model: win.model,
           consolidation: win.consolidation,
@@ -253,6 +545,7 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           capUsd: cfg.capUsd ?? null,
           sinceMs: cfg.sinceMs ?? null,
           gate,
+          ...(activity === undefined ? {} : { activity }),
         }))
       }
       case 'trial': {

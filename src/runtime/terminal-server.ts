@@ -46,10 +46,21 @@ import type {
   QueryResultPush,
   RunProgressPush,
   StatePatchPush,
+  ToolFeedDiff,
+  ToolFeedKind,
+  ToolFeedPreview,
+  ToolPushExtra,
   VoiceBargeInRequest,
   VoiceState,
   VoiceStatePush,
 } from './owner-protocol.ts'
+import {
+  extractPwshExitCode,
+  extractToolResultText,
+  isToolCallError,
+  sanitizeConptyOutput,
+  unwrapPwshCommand,
+} from './pwsh-error-guard.ts'
 import {
   actionCardPush,
   approvalRequestPush,
@@ -96,8 +107,15 @@ export interface TerminalServer {
   pushHostOutput(text: string): void
   /** 回合结束 → event{kind:'turn-end'}。 */
   pushTurnEnd(text: string): void
-  /** 工具活动 → tool push（call/result）。 */
-  pushTool(phase: 'call' | 'result', callId: string, name: string, detail: string, isError?: boolean): void
+  /** 工具活动 → tool push（call/result），支持可选富语义扩展字段。 */
+  pushTool(
+    phase: 'call' | 'result',
+    callId: string,
+    name: string,
+    detail: string,
+    isError?: boolean,
+    extra?: ToolPushExtra,
+  ): void
   /** 后台 Actor 遇未授权动作并自动阻塞时推送非阻塞动作卡（ADR-04 / P1-f）。 */
   pushActionCard(card: Omit<ActionCardPush, 'type'>): void
   /** 多分支探索运行进度节流推送（Stage E1 / §4.5）。 */
@@ -388,8 +406,8 @@ export function createTerminalServer(
       push(eventPush('host', text))
     },
     pushTurnEnd(text: string): void { push(eventPush('turn-end', text)) },
-    pushTool(phase, callId, name, detail, isError): void {
-      push(toolPush(phase, callId, name, detail, isError))
+    pushTool(phase, callId, name, detail, isError, extra): void {
+      push(toolPush(phase, callId, name, detail, isError, extra))
     },
     pushActionCard(card: Omit<ActionCardPush, 'type'>): void {
       if (client === undefined) {
@@ -465,19 +483,286 @@ export function createTerminalServer(
   }
 }
 
+export interface AttachToolFeedOptions {
+  /**
+   * 仅转发当前前台主会话的工具事件，避免后台作业/唤醒时钟/探索子分支的工具调用
+   * 流入前台并把桌面端误锁在 `running` 相位。不传时保持全量转发（向后兼容旧单测）。
+   */
+  sessionIdFilter?: () => string
+}
+
+function classifyToolKind(name: string): ToolFeedKind {
+  if (name === 'pwsh' || name === 'bash') return 'shell'
+  if (name === 'read' || name === 'prts_doc_inspect') return 'read'
+  if (name === 'write' || name === 'edit') return 'edit'
+  if (name === 'glob' || name === 'grep' || name === 'prts_kb_search') return 'search'
+  if (name.startsWith('prts_memory_') || name.startsWith('prts_intent_')) return 'memory'
+  if (
+    name.startsWith('prts_task_')
+    || name.startsWith('prts_step_')
+    || name.startsWith('prts_explore_')
+    || name === 'prts_subtask'
+  ) return 'task'
+  if (name.startsWith('prts_web_') || name.startsWith('prts_academic_')) return 'web'
+  return 'other'
+}
+
+function baseNameOf(p: string): string {
+  const parts = p.replace(/\\/g, '/').split('/').filter(Boolean)
+  return parts.length === 0 ? p : parts[parts.length - 1]
+}
+
+function clipText(text: string, maxChars: number): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false }
+  return { text: `${text.slice(0, maxChars)}\n…(已截断，共 ${text.length} 字符)`, truncated: true }
+}
+
+function firstNonEmptyLine(text: string, maxLen = 88): string {
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line !== '') return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line
+  }
+  return ''
+}
+
+function normalizeToolArgs(name: string, args: unknown): unknown {
+  if ((name === 'pwsh' || name === 'bash') && args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const rec = args as Record<string, unknown>
+    if (typeof rec.command === 'string') {
+      const unwrapped = unwrapPwshCommand(rec.command)
+      if (unwrapped !== rec.command) return { ...rec, command: unwrapped }
+    }
+  }
+  return args
+}
+
+function extractCallPresentation(
+  name: string,
+  kind: ToolFeedKind,
+  normArgs: unknown,
+): { title: string; preview?: ToolFeedPreview; path?: string; command?: string } {
+  const rec = normArgs !== null && typeof normArgs === 'object' && !Array.isArray(normArgs)
+    ? normArgs as Record<string, unknown>
+    : undefined
+  const pathVal = typeof rec?.path === 'string'
+    ? rec.path
+    : typeof rec?.file_path === 'string'
+      ? rec.file_path
+      : undefined
+  const cmdVal = typeof rec?.command === 'string' ? rec.command : undefined
+
+  if (kind === 'shell' && cmdVal !== undefined) {
+    const first = firstNonEmptyLine(cmdVal, 72)
+    const clipped = clipText(cmdVal, 2400)
+    return {
+      title: first || name,
+      command: cmdVal,
+      preview: { lang: 'pwsh', command: clipped.text, ...(clipped.truncated ? { truncated: true } : {}) },
+    }
+  }
+  if ((kind === 'read' || kind === 'edit') && pathVal !== undefined) {
+    const label = baseNameOf(pathVal)
+    const range = typeof rec?.offset === 'number' && typeof rec?.limit === 'number'
+      ? ` L${rec.offset}–${rec.offset + rec.limit}`
+      : ''
+    return {
+      title: `${label}${range}`,
+      path: pathVal,
+      preview: { path: pathVal },
+    }
+  }
+  if (kind === 'search') {
+    const pat = typeof rec?.pattern === 'string'
+      ? rec.pattern
+      : typeof rec?.query === 'string'
+        ? rec.query
+        : ''
+    const title = pat !== '' ? `${name} · ${pat.slice(0, 64)}` : name
+    return {
+      title,
+      ...(pathVal !== undefined ? { path: pathVal } : {}),
+      preview: {
+        ...(pathVal !== undefined ? { path: pathVal } : {}),
+        ...(rec !== undefined ? { argsJson: clipText(JSON.stringify(rec, null, 2), 1600).text } : {}),
+      },
+    }
+  }
+  if (rec !== undefined) {
+    const hint = typeof rec.query === 'string'
+      ? rec.query
+      : typeof rec.url === 'string'
+        ? rec.url
+        : typeof rec.title === 'string'
+          ? rec.title
+          : typeof rec.taskId === 'string'
+            ? rec.taskId
+            : ''
+    const title = hint !== '' ? `${name} · ${hint.slice(0, 60)}` : name
+    const clipped = clipText(JSON.stringify(rec, null, 2), 1800)
+    return {
+      title,
+      preview: { argsJson: clipped.text, ...(clipped.truncated ? { truncated: true } : {}) },
+    }
+  }
+  return { title: name }
+}
+
+function countDiffDelta(diffs: readonly ToolFeedDiff[]): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const d of diffs) {
+    const oldLines = d.oldText === '' ? [] : d.oldText.split(/\r?\n/)
+    const newLines = d.newText === '' ? [] : d.newText.split(/\r?\n/)
+    // 简明行级统计：去除相同首尾后计数，足以给卡片标题展示直观的 +N / -M。
+    let s = 0
+    while (s < oldLines.length && s < newLines.length && oldLines[s] === newLines[s]) s += 1
+    let oe = oldLines.length - 1
+    let ne = newLines.length - 1
+    while (oe >= s && ne >= s && oldLines[oe] === newLines[ne]) { oe -= 1; ne -= 1 }
+    removed += Math.max(0, oe - s + 1)
+    added += Math.max(0, ne - s + 1)
+  }
+  return { added, removed }
+}
+
+function buildResultExtra(
+  name: string,
+  kind: ToolFeedKind,
+  result: unknown,
+  isError: boolean,
+  durationMs: number | undefined,
+  pending: { command?: string; path?: string } | undefined,
+): { extra: ToolPushExtra; errDetail: string } {
+  const rec = result !== null && typeof result === 'object' ? result as Record<string, unknown> : undefined
+  const meta = rec?.meta !== null && typeof rec?.meta === 'object' ? rec.meta as Record<string, unknown> : undefined
+  const rawText = sanitizeConptyOutput(extractToolResultText(result))
+  const exitCode = extractPwshExitCode(name, result)
+
+  const extra: ToolPushExtra = {
+    kind,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+  }
+
+  // 1) shell（pwsh / bash）
+  if (kind === 'shell') {
+    const cleaned = rawText.trimEnd()
+    const lineCount = cleaned === '' ? 0 : cleaned.split(/\r?\n/).length
+    const clippedOut = clipText(cleaned, 4000)
+    const clippedCmd = pending?.command !== undefined ? clipText(pending.command, 2000).text : undefined
+    extra.summary = exitCode !== undefined
+      ? (exitCode === 0 ? `exit 0 · ${lineCount} 行` : `exit ${exitCode} · ${firstNonEmptyLine(cleaned, 56) || '执行失败'}`)
+      : (isError ? firstNonEmptyLine(cleaned, 64) || '执行失败' : `${lineCount} 行输出`)
+    extra.preview = {
+      lang: 'pwsh',
+      ...(clippedCmd !== undefined ? { command: clippedCmd } : {}),
+      output: clippedOut.text,
+      ...(clippedOut.truncated ? { truncated: true } : {}),
+    }
+    return { extra, errDetail: firstNonEmptyLine(cleaned, 160) }
+  }
+
+  // 2) edit / write（利用 DSH result.meta.diffs）
+  if (kind === 'edit' && meta !== undefined && Array.isArray(meta.diffs)) {
+    const diffs: ToolFeedDiff[] = []
+    for (const rawD of meta.diffs.slice(0, 4)) {
+      if (rawD === null || typeof rawD !== 'object') continue
+      const d = rawD as Record<string, unknown>
+      const oldText = typeof d.oldText === 'string' ? clipText(d.oldText, 3000).text : ''
+      const newText = typeof d.newText === 'string' ? clipText(d.newText, 3000).text : ''
+      diffs.push({
+        ...(typeof d.path === 'string' ? { path: d.path } : {}),
+        oldText,
+        newText,
+      })
+    }
+    const pathStr = typeof meta.path === 'string' ? meta.path : pending?.path
+    if (diffs.length > 0) {
+      const { added, removed } = countDiffDelta(diffs)
+      const op = meta.operation === 'create' ? '新建' : meta.operation === 'overwrite' ? '覆写' : '修改'
+      extra.summary = `${op} +${added} -${removed} 行`
+      extra.preview = {
+        ...(pathStr !== undefined ? { path: pathStr } : {}),
+        diffs,
+        ...(meta.diffs.length > 4 ? { truncated: true } : {}),
+      }
+      return { extra, errDetail: firstNonEmptyLine(rawText, 160) }
+    }
+  }
+
+  // 3) read（利用 DSH result.meta.lines）
+  if (kind === 'read' && meta !== undefined && Array.isArray(meta.lines)) {
+    const lines = meta.lines
+      .slice(0, 80)
+      .map((item) => (item !== null && typeof item === 'object' ? String((item as { text?: unknown }).text ?? '') : ''))
+    const offset = typeof meta.offset === 'number' ? meta.offset : 1
+    const totalLines = typeof meta.totalLines === 'number' ? meta.totalLines : lines.length
+    const pathStr = typeof meta.path === 'string' ? meta.path : pending?.path
+    const lang = typeof meta.lang === 'string' ? meta.lang : undefined
+    const joined = clipText(lines.join('\n'), 4000)
+    extra.summary = `读取 ${meta.lines.length} / ${totalLines} 行`
+    extra.preview = {
+      ...(pathStr !== undefined ? { path: pathStr } : {}),
+      ...(lang !== undefined ? { lang } : {}),
+      offset,
+      totalLines,
+      output: joined.text,
+      ...(joined.truncated || meta.lines.length > 80 ? { truncated: true } : {}),
+    }
+    return { extra, errDetail: firstNonEmptyLine(rawText, 160) }
+  }
+
+  // 4) search（glob / grep 的 meta.paths / meta.files）
+  if (kind === 'search' && meta !== undefined) {
+    const rawList = Array.isArray(meta.paths)
+      ? meta.paths
+      : Array.isArray(meta.files)
+        ? meta.files
+        : undefined
+    if (rawList !== undefined) {
+      const matches = rawList.slice(0, 30).map((x) => String(x))
+      const total = typeof meta.total === 'number' ? meta.total : rawList.length
+      const truncated = meta.truncated === true || rawList.length > 30
+      extra.summary = `命中 ${total} 项${truncated ? '（已截断）' : ''}`
+      extra.preview = { matches, total, ...(truncated ? { truncated: true } : {}) }
+      return { extra, errDetail: firstNonEmptyLine(rawText, 160) }
+    }
+  }
+
+  // 5) 通用兜底（prts_* 与无 meta 结果）
+  const trimmed = rawText.trim()
+  if (trimmed !== '') {
+    const clipped = clipText(trimmed, 2500)
+    extra.summary = firstNonEmptyLine(trimmed, 72)
+    extra.preview = {
+      output: clipped.text,
+      ...(pending?.path !== undefined ? { path: pending.path } : {}),
+      ...(clipped.truncated ? { truncated: true } : {}),
+    }
+  } else {
+    extra.summary = isError ? '执行失败' : '完成'
+  }
+  return { extra, errDetail: firstNonEmptyLine(trimmed, 160) }
+}
+
 /**
- * 把工具活动翻译成 tool push 挂到 ctx 上（M3）。
+ * 把工具活动翻译成 tool push 挂到 ctx 上（M3 + 富遥测升级）。
  *
  * - `tools/execute`（waterfall，守卫已过、工具未跑）→ phase 'call'；
  *   **必须调 next()**，cordis waterfall 不调会 veto 整条链。
- * - `tools/result`（emit）→ phase 'result'，带 isError。
+ * - `tools/result`（emit）→ phase 'result'，带真实 `isError`（含 pwsh 非零退出码）、`durationMs`、`summary`、`preview`。
+ * - 传入 `sessionIdFilter` 时仅转发当前主会话，避免后台/时钟工具误触发前台运行态。
  *
  * 全程观测、绝不否决：任何一步抛错都只静默——feed 挂了不能连累工具执行。
  * chat-serve.ts 与 test/runtime/terminal-pipe.test.ts 的 rig 都要调它
  * （rig 与入口同构是那条测试文件自己的纪律）。
  * 返回 detach；ctx 缺 on/events.on 时返回 noop。
  */
-export function attachToolFeed(ctx: unknown, term: TerminalServer): () => void {
+export function attachToolFeed(
+  ctx: unknown,
+  term: TerminalServer,
+  opts: AttachToolFeedOptions = {},
+): () => void {
   const c = ctx as {
     on?(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
     events?: { on?(name: string, fn: (exec: unknown, result: unknown) => void): () => void }
@@ -488,22 +773,77 @@ export function attachToolFeed(ctx: unknown, term: TerminalServer): () => void {
       return s === undefined ? '' : s.length > n ? s.slice(0, n) + '…' : s
     } catch { return '' }
   }
+  const pendingCalls = new Map<string, { startedAtMs: number; kind: ToolFeedKind; command?: string; path?: string }>()
+  const matchesSession = (exec: { agent?: { session?: { id?: unknown } } }): boolean => {
+    if (opts.sessionIdFilter === undefined) return true
+    const sid = exec.agent?.session?.id
+    if (typeof sid !== 'string' || sid === '') return true
+    const cur = opts.sessionIdFilter()
+    return cur === '' || sid === cur
+  }
+
   const offExecute = c.on?.('tools/execute', (execution: unknown, next: () => unknown) => {
     try {
-      const exec = execution as { callId?: unknown; name?: unknown; arguments?: unknown }
-      if (typeof exec.name === 'string') {
-        term.pushTool('call', String(exec.callId ?? ''), exec.name, trunc(exec.arguments))
+      const exec = execution as {
+        callId?: unknown
+        name?: unknown
+        arguments?: unknown
+        agent?: { session?: { id?: unknown } }
+      }
+      if (typeof exec.name === 'string' && matchesSession(exec)) {
+        const callId = String(exec.callId ?? '')
+        const kind = classifyToolKind(exec.name)
+        const normArgs = normalizeToolArgs(exec.name, exec.arguments)
+        const pres = extractCallPresentation(exec.name, kind, normArgs)
+        if (callId !== '') {
+          if (pendingCalls.size > 200) {
+            const firstKey = pendingCalls.keys().next().value
+            if (firstKey !== undefined) pendingCalls.delete(firstKey)
+          }
+          pendingCalls.set(callId, {
+            startedAtMs: Date.now(),
+            kind,
+            ...(pres.command !== undefined ? { command: pres.command } : {}),
+            ...(pres.path !== undefined ? { path: pres.path } : {}),
+          })
+        }
+        term.pushTool('call', callId, exec.name, trunc(normArgs), undefined, {
+          kind,
+          title: pres.title,
+          ...(pres.preview !== undefined ? { preview: pres.preview } : {}),
+        })
       }
     } catch { /* 观测失败不否决 */ }
     return next()
   })
   const offResult = c.events?.on?.('tools/result', (execution: unknown, result: unknown) => {
     try {
-      const exec = execution as { callId?: unknown; name?: unknown }
-      if (typeof exec.name !== 'string') return
-      const isError = (result as { isError?: boolean }).isError === true
-      term.pushTool('result', String(exec.callId ?? ''), exec.name, isError ? trunc(result) : '', isError)
+      const exec = execution as {
+        callId?: unknown
+        name?: unknown
+        agent?: { session?: { id?: unknown } }
+      }
+      if (typeof exec.name !== 'string' || !matchesSession(exec)) return
+      const callId = String(exec.callId ?? '')
+      const pending = callId !== '' ? pendingCalls.get(callId) : undefined
+      if (callId !== '') pendingCalls.delete(callId)
+      const kind = pending?.kind ?? classifyToolKind(exec.name)
+      const durationMs = pending !== undefined ? Math.max(0, Date.now() - pending.startedAtMs) : undefined
+      const isError = isToolCallError(exec.name, result)
+      const { extra, errDetail } = buildResultExtra(exec.name, kind, result, isError, durationMs, pending)
+      term.pushTool(
+        'result',
+        callId,
+        exec.name,
+        isError ? (errDetail || trunc(result)) : '',
+        isError,
+        extra,
+      )
     } catch { /* 观测失败不否决 */ }
   })
-  return () => { offExecute?.(); offResult?.() }
+  return () => {
+    pendingCalls.clear()
+    offExecute?.()
+    offResult?.()
+  }
 }

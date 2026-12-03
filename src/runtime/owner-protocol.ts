@@ -91,18 +91,22 @@ export type QueryWhat =
   | 'trial'
   | 'background'
   | 'runs'
+  | 'continuity'
+  | 'transcript'
 
 export interface QueryArgs {
   /** `what='memory'` 必填、`what='kb'` 可选：检索词。 */
   query?: string
   /** `what='intents'`：true = 含已触发 / 已取消（缺省只看 pending）。 */
   all?: boolean
-  /** `what='kb'`：检索返回条数上限（1..20）。 */
+  /** `what='kb'`（1..20）或 `what='transcript'`（1..200）：返回条数上限。 */
   limit?: number
   /** `what='kb'`：按 chunkId 精确读回原文全块。 */
   chunkId?: string
   /** `what='runs'`：可选过滤单个探索运行 ID。 */
   runId?: string
+  /** `what='transcript'` 必填：要回看历史记录的目标会话 ID。 */
+  sessionId?: string
 }
 
 export type OwnerMutateOp =
@@ -136,6 +140,8 @@ export type OwnerMutateOp =
   | 'run.steer'
   | 'run.prune'
   | 'run.promote'
+  | 'kb.ingest'
+  | 'kb.remove'
 
 /**
  * 语音插件 Barge-in 打断请求（ADR-16 / P3-c）：
@@ -233,13 +239,46 @@ export interface ErrorPush {
   message: string
 }
 
+/** 工具活动语义分类（供桌面端工具遥测盒做分类图标、光谱条与检视器路由）。 */
+export type ToolFeedKind = 'shell' | 'read' | 'edit' | 'search' | 'memory' | 'task' | 'web' | 'other'
+
+export interface ToolFeedDiff {
+  path?: string
+  oldText: string
+  newText: string
+}
+
+export interface ToolFeedPreview {
+  lang?: string
+  command?: string
+  output?: string
+  path?: string
+  offset?: number
+  totalLines?: number
+  diffs?: readonly ToolFeedDiff[]
+  matches?: readonly string[]
+  total?: number
+  truncated?: boolean
+  argsJson?: string
+}
+
+export interface ToolPushExtra {
+  kind?: ToolFeedKind
+  title?: string
+  summary?: string
+  durationMs?: number
+  exitCode?: number
+  preview?: ToolFeedPreview
+}
+
 /**
  * 工具活动推送（M3：把「模型调了哪个工具」放上所有者通道）。
  * `phase:'call'` 在 tools/execute 发出（守卫已过、工具未跑）；
  * `phase:'result'` 在 tools/result 发出。
- * `detail`：call 阶段是参数 JSON 截断串；result 阶段仅在 isError 时给错误摘要。
+ * `detail`：call 阶段是参数 JSON 截断串（pwsh 已反解真实命令）；result 阶段仅在 isError 时给错误摘要。
+ * 新增可选富字段（`kind`/`title`/`summary`/`durationMs`/`exitCode`/`preview`）保持旧客户端与 CLI 100% 兼容。
  */
-export interface ToolPush {
+export interface ToolPush extends ToolPushExtra {
   type: 'tool'
   phase: 'call' | 'result'
   callId: string
@@ -277,7 +316,7 @@ export type OwnerMutateResultPush =
     error: { code: MutateErrorCode; message: string }
   }
 
-export type StatePatchDomain = 'tasks' | 'memory' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model' | 'background' | 'runs'
+export type StatePatchDomain = 'tasks' | 'memory' | 'kb' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model' | 'background' | 'runs'
 
 export interface RunProgressPush {
   type: 'run.progress'
@@ -350,8 +389,19 @@ export function toolPush(
   name: string,
   detail: string,
   isError?: boolean,
+  extra?: ToolPushExtra,
 ): ToolPush {
-  return { type: 'tool', phase, callId, name, detail, isError }
+  const out: ToolPush = { type: 'tool', phase, callId, name, detail }
+  if (isError !== undefined) out.isError = isError
+  if (extra !== undefined) {
+    if (extra.kind !== undefined) out.kind = extra.kind
+    if (extra.title !== undefined && extra.title !== '') out.title = extra.title
+    if (extra.summary !== undefined && extra.summary !== '') out.summary = extra.summary
+    if (extra.durationMs !== undefined && Number.isFinite(extra.durationMs)) out.durationMs = extra.durationMs
+    if (extra.exitCode !== undefined && Number.isInteger(extra.exitCode)) out.exitCode = extra.exitCode
+    if (extra.preview !== undefined) out.preview = extra.preview
+  }
+  return out
 }
 
 export function actionCardPush(card: Omit<ActionCardPush, 'type'>): ActionCardPush {
@@ -461,6 +511,9 @@ export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
       }
       if (typeof rawArgs?.runId === 'string' && rawArgs.runId.trim() !== '') {
         args.runId = rawArgs.runId.trim()
+      }
+      if (typeof rawArgs?.sessionId === 'string' && rawArgs.sessionId.trim() !== '') {
+        args.sessionId = rawArgs.sessionId.trim()
       }
       // `what` 只校验「是非空字符串」，合法性交给服务端处理器回 `bad-request`——
       // 解码层返回 null 会让调用方回无 id 的 `error`，客户端据此判成

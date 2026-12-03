@@ -188,3 +188,30 @@ test('CP5 本地预设默认免套用云端单价，除非 PRTS_PRICE_APPLY_LOCA
     cacheWritePerM: 0.28,
   })
 })
+
+test('CS8 dailySeries 按本地自然日聚合四路 token（含缓存读/写）与窗口过滤', () => {
+  const { t, store } = fresh()
+  try {
+    const day1 = new Date(2026, 10, 20, 10, 0, 0).getTime()
+    const day2 = new Date(2026, 10, 21, 14, 0, 0).getTime()
+    store.record({ kind: 'model', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 5000, cacheWriteTokens: 0, usd: 0.01, recordedAtMs: day1 })
+    store.record({ kind: 'consolidation', inputTokens: 300, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, usd: 0, recordedAtMs: day1 + 60_000 })
+    store.record({ kind: 'model', inputTokens: 400, outputTokens: 100, cacheReadTokens: 2000, cacheWriteTokens: 500, usd: 0.02, recordedAtMs: day2 })
+
+    const all = store.dailySeries!()
+    assert.equal(all.length, 2)
+    assert.equal(all[0].day, '2026-11-20')
+    assert.equal(all[0].calls, 2)
+    assert.equal(all[0].inputTokens, 1300)
+    assert.equal(all[0].outputTokens, 250)
+    assert.equal(all[0].cacheReadTokens, 5000)
+    assert.equal(all[0].totalTokens, 6550)
+
+    assert.equal(all[1].day, '2026-11-21')
+    assert.equal(all[1].totalTokens, 3000)
+
+    const sliced = store.dailySeries!({ sinceMs: day2 })
+    assert.equal(sliced.length, 1)
+    assert.equal(sliced[0].day, '2026-11-21')
+  } finally { store.close(); t.cleanup() }
+})
