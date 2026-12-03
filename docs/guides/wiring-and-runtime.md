@@ -6,7 +6,7 @@
 
 ## 一、工具面与账本接线（D2 / D5）
 
-- **注册与回执**：模型可见 `prts_*` 工具以 `startRuntime().toolNames` 为权威回执（当前 43 个，回归 `test/runtime/tool-surface.test.ts`）。**每个新增工具集都必须汇入 `toolNames`**，否则工具面审计会静默失真。其余基础工具来自 DSH 插件（`config/prts.yml`：`read` / `read_image` / `write` / `edit`、`glob` / `grep`、`working_directory`、`pwsh` / `bash`）。
+- **注册与回执**：模型可见 `prts_*` 工具以 `startRuntime().toolNames` 为权威回执（当前 44 个，回归 `test/runtime/tool-surface.test.ts`）。**每个新增工具集都必须汇入 `toolNames`**，否则工具面审计会静默失真。其余基础工具来自 DSH 插件（`config/prts.yml`：`read` / `read_image` / `write` / `edit`、`glob` / `grep`、`working_directory`、`pwsh` / `bash`）。
 - **actor 固定与双层闸门**：
   - 工具层 `execute` 内写死 `{ kind: 'model', sessionId }`；`verify / ownerAccept / ownerReject / setBudget / stopByOwner / resumeFromStop / chargeUsage / recoverOnStartup` 在工具面无封装。
   - 库层 `MODEL_OPS`（`src/ledger/ledger.ts`）是 model actor 白名单，已删掉 `bindSession`（模型永不绑定在工具面与库层两侧成立，回归 `test/ledger/task-binding.test.ts`）。`perm()` 对 model 只放白名单 op、对 `system` 一律 `FORBIDDEN`。

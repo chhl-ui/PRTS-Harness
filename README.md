@@ -42,8 +42,8 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # 分层测试运行器（scripts/run-tests.mjs）：341 个测试文件（1767 用例）
-npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（332 个文件，1716 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：345 个测试文件（1796 用例）
+npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（336 个文件，1745 用例）
 npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
 npm run verify:e10     # E10 硬门：四臂全部符合才 exit 0，这是所有者通道唯一的安全判据
@@ -91,7 +91,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 
 模型能调的工具 = DSH 插件提供的 + PRTS 自己注册的。权威清单看代码与 `startRuntime().toolNames`（由 `test/runtime/tool-surface.test.ts` 守卫）：
 
-- **PRTS 自有工具**（当前 43 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、探索与黑板 9（`prts_explore_start` / `status` / `board` / `prune` / `promote` / `adjudicate` / `steer` 与 `prts_board_post` / `read`）、记忆 2、会话 2、意图 2、分派 1（`prts_subtask`）、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载）、知识库 2（`prts_kb_search` / `prts_kb_read_chunk`，只读；命中外部文献会给会话打 external 污点）、产物自检 1（`prts_artifact_check`）、文档结构探针 1（`prts_doc_inspect`）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
+- **PRTS 自有工具**（当前 44 个 `prts_*`）：任务 14（create / list / get / note / set_resume / step_begin / step_end / step_retry / add_evidence / claim_done / block / unblock / pause / resume）、技能 7（propose / list / evaluate / adopt / reject / retire / restore）、探索与黑板 9（`prts_explore_start` / `status` / `board` / `prune` / `promote` / `adjudicate` / `steer` 与 `prts_board_post` / `read`）、记忆 2、会话 2、意图 2、分派 1（`prts_subtask`）、联网 2（`prts_web_search` / `prts_web_fetch`，`<dataRoot>/secrets/firecrawl.key` 存在即挂载）、学术检索 1（`prts_academic_search`，免 Key 直连 arXiv / Crossref，含精确域名分类与 BibTeX）、知识库 2（`prts_kb_search` / `prts_kb_read_chunk`，只读；命中外部文献会给会话打 external 污点；导入/移除仅归所有者 CLI 与 `kb.ingest`/`kb.remove` 通道）、产物自检 1（`prts_artifact_check`）、文档结构探针 1（`prts_doc_inspect`）。模型只能建 `draft` 任务，不能自己批准、不能自己激活。
 - **DSH 插件工具**（`config\prts.yml`）：`read` / `read_image` / `write` / `edit`（经 K2a 守卫）、`glob` / `grep`（ripgrep 后端）、`working_directory`（只切会话 cwd，不产生能力）、`pwsh`（win32）/ `bash`（非 win32，互斥）。
 - **写前必读**：`write` 新建放行；覆盖会话从未接触过的已存在文件被拒（`FS_NOT_OBSERVED`）；`edit` 必须先读，读过后文件被外部改动会报 `FS_STALE_VERSION`。回归见 `test\runtime\fs-tools.test.ts`。
 - **模型侧不接受 actor 入参**：actor 在工具内部写死为 `{ kind: 'model', sessionId }`；属于 owner/system 的固定通道没有任何工具封装。
@@ -109,7 +109,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/memory <检索词>` | 检索长期记忆 |
 | `/forget <id,...> [--yes]` · `/forget-session <sessionId,...> [--yes]` · `/correct <factId> <新内容>` | 记忆删除与纠正 |
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
-| `/persona [预设名]` | 人格预设；切换后**下一回合**生效（无需重启，`src\runtime\persona-section.ts` 每回合动态装配） |
+| `/persona [预设名]` | 双人格独立频道切换（PRTS 战术台 / 普瑞赛斯沉浸）：各自维护独立 live 会话与短期上下文，共享长期 `memory.sqlite`，`/new` 仅重置当前频道 |
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
 | `/model <预设名>` | 模型后端（`deepseek` / `llama-sage-q4` / `llama-sage-q8`）；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
 | `/effort [off\|low\|high\|max]` | 查看或热切当前会话思考强度（下一轮立即生效，无需重启） |
@@ -155,7 +155,7 @@ src\
   cli\          chat（REPL）、chat-serve、chat-client、prts（upgrade / memory / emotion / archive / backup / kb / artifact / evolve）
 config\prts.yml 运行时组合树（sdk-minimal 展开，剥掉 sdk-app 与账户链）
 scripts\        分层测试运行器（run-tests.mjs）与离线冻结验收/基准脚本
-test\           341 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
+test\           345 个测试文件；test\support\ 是驱动、脚本化模型替身、临时目录
 ```
 
 ## 数据根

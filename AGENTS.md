@@ -55,7 +55,7 @@ npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 
 1. **守卫是唯一强制点（K2a）**：`Authority.guard(call)` 同步、返回理由串即拒绝，每次直查 SQLite；`pre-execute` 瀑布不可作为安全防线。覆盖 `fs.read:` / `fs.write:` / `fs.delete:` / `net:`；`pwsh` 命令体内部写删归 OS 沙箱（U3 / K2b）。
 2. **输入域校验 ≠ 授权判定**：`Authority.guard` 不校验未登记工具的文件路径参数。任何新增带文件路径参数的工具，必须在工具内部自建路径域收敛（`isWithin(realpathBestEffort(...))` 包含工作区且排除 `protectedRoots` / `dataRoot`），并在文件头注释写明。
-3. **模型永不绑定，只建 `draft`**：`MODEL_OPS` 已移除 `bindSession`；会话绑定唯一入口是 owner 通道（`/task`、`/task-approve`、`/task-bind`）。`toolNames` 必须汇入所有模型可见的 `prts_*` 工具（当前 43 个，由 `test/runtime/tool-surface.test.ts` 守卫）。
+3. **模型永不绑定，只建 `draft`**：`MODEL_OPS` 已移除 `bindSession`；会话绑定唯一入口是 owner 通道（`/task`、`/task-approve`、`/task-bind`）。`toolNames` 必须汇入所有模型可见的 `prts_*` 工具（当前 44 个，由 `test/runtime/tool-surface.test.ts` 守卫）。
 4. **控制管道认证与凭证安全**：真实运行时在派生任何子进程前调用 `connectControl` 并从 env 读即删 `PRTS_CONTROL_*`；API key 仅存于内存 `credentials` 服务。所有者管道仅接受 `stop` / `status`。
 5. **账本与审计是事实来源**：事件表只追加且复用 `src/chain/` 原语；状态表只能由 `fold.ts` 在同事务内更新。`startupCheck` 返回 `read-only` 时不得调用 `initCoreDb`，`startRuntime` 必须直接拒绝启动。
 6. **长任务探索与后台红线（Stage E0–E3）**：
