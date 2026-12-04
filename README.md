@@ -111,7 +111,7 @@ npm run chat:remote    # 另开终端，PRTS_DATA_ROOT 指向同一数据根
 | `/intent [list [--all] \| --all \| cancel <id或前缀,...>]` | 前瞻意图。裸 `--all` 等同 `list --all`；`cancel` 接受 intentId 前缀（先精确后前缀） |
 | `/persona [预设名]` | 双人格独立频道切换（PRTS 战术台 / 普瑞赛斯沉浸）：各自维护独立 live 会话与短期上下文，共享长期 `memory.sqlite`，`/new` 仅重置当前频道 |
 | `/skill [list [--all\|active\|retired\|rejected] \| show <id> \| eval <id> <结论> <依据> \| adopt <id> \| reject\|retire\|restore <id> <理由>]` | 技能库（V1-09）：默认列待评估候选；采用后**下一轮**就注入，不用重启。模型自己也能评估、采用、否决与回退（注入标为「模型自采」）；博士的 `/skill` 始终能撤任何一条。**reject / retire / restore 的理由必填**——退掉却不记为什么，下次还会被重新提出。相位前提：`evaluate`/`adopt`/`reject` 只对 `candidate`；`retire` 只对 `active`；`restore` 只对 `retired`；**`rejected` 是终态**（拒绝就是拒绝，无恢复出口） |
-| `/model <预设名>` | 模型后端（`deepseek` / `llama-sage-q4` / `llama-sage-q8`）；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
+| `/model <预设名>` | 模型后端（`deepseek` / `llama-qwen4-35b` / `llama-sage-q4` / `llama-sage-q8`）；切换后需重启当前入口（`chat:serve` 或 `prts chat`；窗口在启动期定） |
 | `/effort [off\|low\|high\|max]` | 查看或热切当前会话思考强度（下一轮立即生效，无需重启） |
 | `/sandbox <view\|edit\|full>` | 沙箱档位，per-session。别名：view = read / read-only / 仅可查看，edit = workspace / workspace-write / 工作区内修改，full = danger / danger-full-access / 完全权限（大小写不敏感） |
 | `/sessions` · `/switch <sessionId>` · `/new` | 会话表、切到已存在的 live 会话、新建会话。`/sessions` 末尾额外打一行保留策略汇总（磁盘占用 / 超过 `PRTS_SESSION_RETENTION_DAYS` 的条数） |

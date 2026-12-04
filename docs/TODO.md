@@ -9,10 +9,10 @@
 ## 0. 初版范围与本地后端变更
 
 - **V1-11 语音移出初版**（2026-11-05 博士决定）：`src/` 零音频代码，改为后续作为独立插件实施，作为 V1-01「可选功能插件化」的首个真实用例。
-- **本地推理底座定案（`llama-sage-q4` 取代 `strata`）**：
+- **本地推理底座定案（2026-12-04 升级至 `llama-qwen4-35b`，保留 `llama-sage-q4/q8` 回退）**：
   - 原 Strata 6 次触发 `0x116` VIDEO_TDR_FAILURE（2026-11-25 确认物理链路为 PCIe 5.0 Riser + ASPM，BIOS 锁 `PCIe Gen4 ×16` + `ASPM=0` 后 `Replays 0→0`，50 题 `A02` 本机 `50/50 PASS`；详录见 [`strata-crash-rootcause-2026-11-14.md`](strata-crash-rootcause-2026-11-14.md)）。
-  - `strata` 已从 `listSelectableProfiles()` 移除（仅保留兼容解析），本地主力切至 `llama-sage-q4`（`127.0.0.1:18080`，128K 工作窗口）与 `llama-sage-q8`（128K）；巩固/摘要统一走 `resolveConsolidateOpenAiTarget()` / `resolveSummaryOpenAiTarget()` 跟随 `:18080`。
-  - **纪律**：本机保持「单一生成模型（`llama-sage-q4`）+ CPU `bge-m3` 嵌入」共存；启动 `llama-server` 保持默认参数（勿裸传 `-np 1`，避免禁用 `kv_unified` 触发 CUDA 非法访存）。
+  - `strata` 已从 `listSelectableProfiles()` 移除（仅保留兼容解析）。2026-12-04 本机升级至 `llama.cpp b12977 (CUDA 13.5)` + `Qwen4-35B-A3B UD-Q4_K_XL`（`llama-qwen4-35b`，`127.0.0.1:18080`，256K 工作窗口，`--n-cpu-moe 33` + `-ot per_layer_token_embd=CPU` + `q8_0` KV + MTP；核显输出下 5080 空载 568 MiB）：实测 42.8K 针尖 100% 召回且 decode **69.4 t/s**、`verify-v1-06-extract` **7/7（10/10 召回）**、`verify:e2e` 12 题全运行时基准 **12/12（100%，均耗时 71.0s）**；巩固/摘要统一走 `resolveConsolidateOpenAiTarget()` / `resolveSummaryOpenAiTarget()` 跟随 `:18080`。
+  - **纪律**：本机保持「单一生成模型（`llama-qwen4-35b`）+ CPU `bge-m3` 嵌入」共存；启动 `llama-server` 保持默认参数（勿裸传 `-np 1`，避免禁用 `kv_unified` 触发 CUDA 非法访存；`b12977` 在 `sm_120` 上已实测支持 `q8_0` KV + `-fa on`）。
 
 ---
 

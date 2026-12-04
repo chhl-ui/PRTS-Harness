@@ -31,7 +31,7 @@ npm run test:os    # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（需避开嵌套 
 npm run typecheck  # tsc -p .（strict + erasableSyntaxOnly + noEmit）
 ```
 
-> Windows 运行提示：本地模型 `llama-sage-q4` 默认监听 `127.0.0.1:18080`；跑全量 `node --test` 时需避开嵌套 ConPTY，建议枚举 `test/**/*.test.ts` 并保持 `--test-concurrency=4`。
+> Windows 运行提示：本地主力模型 `llama-qwen4-35b`（保留 `llama-sage-q4/q8` 回退）默认监听 `127.0.0.1:18080`；跑全量 `node --test` 时需避开嵌套 ConPTY，建议枚举 `test/**/*.test.ts` 并保持 `--test-concurrency=4`。
 
 ---
 
