@@ -1,0 +1,677 @@
+{
+  "version": 1,
+  "createdAt": "2026-12-04",
+  "description": "PRTS 中文工程记忆回归冻结集（PRTS_EMBED=0 无向量主线基线）",
+  "contentSha256": "26f9f53b4ef96c7c022282bd804da9b5bdea8fa98afadb577ec81fa30b54ebef",
+  "cases": [
+    {
+      "id": "ZE-01",
+      "category": "zh-eng-mixed",
+      "turns": [
+        {
+          "sessionId": "s-ze-1",
+          "turnIndex": 0,
+          "text": "Zemax 控制脚本的源码目录在 C:\\\\prts-workspace\\\\zemax_control\\\\zos_wrapper.py"
+        }
+      ],
+      "query": "Zemax 源码目录 zos_wrapper",
+      "expectContains": [
+        "zemax_control\\\\zos_wrapper.py"
+      ]
+    },
+    {
+      "id": "ZE-02",
+      "category": "zh-eng-mixed",
+      "turns": [
+        {
+          "sessionId": "s-ze-2",
+          "turnIndex": 0,
+          "text": "昨晚编译报错 ERR_SQLITE_BUSY，排查发现是 WAL checkpoint 没关连接"
+        }
+      ],
+      "query": "ERR_SQLITE_BUSY 报错原因",
+      "expectContains": [
+        "WAL checkpoint"
+      ]
+    },
+    {
+      "id": "ZE-03",
+      "category": "zh-eng-mixed",
+      "turns": [
+        {
+          "sessionId": "s-ze-3",
+          "turnIndex": 0,
+          "text": "本地模型已切换为 Qwen4-35B-A3B UD-Q4_K_XL，端口监听 127.0.0.1:18080"
+        }
+      ],
+      "query": "本地模型 18080 端口 Qwen4",
+      "expectContains": [
+        "Qwen4-35B-A3B",
+        "18080"
+      ]
+    },
+    {
+      "id": "ZE-04",
+      "category": "zh-eng-mixed",
+      "turns": [
+        {
+          "sessionId": "s-ze-4",
+          "turnIndex": 0,
+          "text": "OpticStudio 26.0.1.27 的 ZOS-API 需要在 Python 3.11 + pythonnet 3.0.3 下运行"
+        }
+      ],
+      "query": "OpticStudio pythonnet 版本",
+      "expectContains": [
+        "pythonnet 3.0.3",
+        "Python 3.11"
+      ]
+    },
+    {
+      "id": "SU-01",
+      "category": "slot-update",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "使用",
+          "object": "35mm f/1.4",
+          "slot": "主力镜头",
+          "validFrom": "2026-10-01T00:00:00Z"
+        },
+        {
+          "subject": "博士",
+          "predicate": "使用",
+          "object": "50mm f/1.2",
+          "slot": "主力镜头",
+          "supersedeSlot": true,
+          "validFrom": "2026-11-25T00:00:00Z"
+        }
+      ],
+      "query": "主力镜头",
+      "expectContains": [
+        "50mm f/1.2"
+      ],
+      "expectNotTop1": [
+        "35mm f/1.4"
+      ]
+    },
+    {
+      "id": "SU-02",
+      "category": "slot-update",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "主力模型",
+          "object": "llama-sage-q8",
+          "slot": "本地主力模型",
+          "validFrom": "2026-11-10T00:00:00Z"
+        },
+        {
+          "subject": "博士",
+          "predicate": "主力模型",
+          "object": "llama-qwen4-35b",
+          "slot": "本地主力模型",
+          "supersedeSlot": true,
+          "validFrom": "2026-12-04T00:00:00Z"
+        }
+      ],
+      "query": "本地主力模型",
+      "expectContains": [
+        "llama-qwen4-35b"
+      ],
+      "expectNotTop1": [
+        "llama-sage-q8"
+      ]
+    },
+    {
+      "id": "SU-03",
+      "category": "slot-update",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "采用",
+          "object": "Zemax 内部插件（Add-in）",
+          "slot": "插件架构",
+          "validFrom": "2026-11-01T00:00:00Z"
+        },
+        {
+          "subject": "博士",
+          "predicate": "采用",
+          "object": "外部控制工具（Standalone）",
+          "slot": "插件架构",
+          "supersedeSlot": true,
+          "validFrom": "2026-11-20T00:00:00Z"
+        }
+      ],
+      "query": "插件架构",
+      "expectContains": [
+        "外部控制工具"
+      ],
+      "expectNotTop1": [
+        "Add-in"
+      ]
+    },
+    {
+      "id": "SU-04",
+      "category": "slot-update",
+      "facts": [
+        {
+          "subject": "实验台",
+          "predicate": "目标波段",
+          "object": "532nm 绿光",
+          "slot": "目标波段",
+          "validFrom": "2026-10-15T00:00:00Z"
+        },
+        {
+          "subject": "实验台",
+          "predicate": "目标波段",
+          "object": "1064nm 近红外",
+          "slot": "目标波段",
+          "supersedeSlot": true,
+          "validFrom": "2026-11-28T00:00:00Z"
+        }
+      ],
+      "query": "目标波段",
+      "expectContains": [
+        "1064nm"
+      ],
+      "expectNotTop1": [
+        "532nm"
+      ]
+    },
+    {
+      "id": "TA-01",
+      "category": "temporal-anchor",
+      "turns": [
+        {
+          "sessionId": "s-ta-1",
+          "turnIndex": 0,
+          "occurredAt": "2026-11-18T10:00:00Z",
+          "text": "11月18日完成了三片式库克物镜初版公差分析"
+        },
+        {
+          "sessionId": "s-ta-2",
+          "turnIndex": 0,
+          "occurredAt": "2026-11-29T14:00:00Z",
+          "text": "11月29日完成了双高斯物镜的色差优化"
+        }
+      ],
+      "query": "库克物镜 公差分析",
+      "expectContains": [
+        "11月18日",
+        "库克物镜"
+      ]
+    },
+    {
+      "id": "TA-02",
+      "category": "temporal-anchor",
+      "turns": [
+        {
+          "sessionId": "s-ta-3",
+          "turnIndex": 0,
+          "occurredAt": "2026-11-05T09:00:00Z",
+          "text": "光学镀膜厂家通知交付延期到 2026-12-15"
+        }
+      ],
+      "query": "镀膜 交付日期",
+      "expectContains": [
+        "2026-12-15"
+      ]
+    },
+    {
+      "id": "TA-03",
+      "category": "temporal-anchor",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "提交",
+          "object": "中期汇报 PPT 终稿",
+          "slot": "中期汇报",
+          "validFrom": "2026-11-22T00:00:00Z"
+        }
+      ],
+      "query": "中期汇报 PPT",
+      "expectContains": [
+        "中期汇报 PPT 终稿"
+      ]
+    },
+    {
+      "id": "TA-04",
+      "category": "temporal-anchor",
+      "turns": [
+        {
+          "sessionId": "s-ta-4",
+          "turnIndex": 0,
+          "occurredAt": "2026-12-01T16:00:00Z",
+          "text": "12月1日实验室气浮平台完成水平重新校准，残余倾斜小于 0.02 毫弧度"
+        }
+      ],
+      "query": "气浮平台 水平校准 毫弧度",
+      "expectContains": [
+        "0.02 毫弧度"
+      ]
+    },
+    {
+      "id": "PC-01",
+      "category": "preference-continuity",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "偏好",
+          "object": "光学设计报告必须同时提供 RMS 点列图半径与 MTF 曲线",
+          "slot": "光学报告格式",
+          "provenance": "stated",
+          "confirmationBasis": "owner-stated"
+        }
+      ],
+      "query": "光学设计报告 格式 偏好",
+      "expectContains": [
+        "RMS",
+        "MTF"
+      ]
+    },
+    {
+      "id": "PC-02",
+      "category": "preference-continuity",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "偏好",
+          "object": "学习光学教材时按章节顺序逐章推进并配合 Zemax 实操验证",
+          "slot": "教材学习方式",
+          "provenance": "stated",
+          "confirmationBasis": "owner-stated"
+        }
+      ],
+      "query": "光学教材 学习方式",
+      "expectContains": [
+        "逐章推进",
+        "Zemax"
+      ]
+    },
+    {
+      "id": "PC-03",
+      "category": "preference-continuity",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "约束",
+          "object": "所有生产记忆测试必须落在 os.tmpdir()，严禁写入 C:\\\\prts-data",
+          "slot": "测试隔离红线",
+          "provenance": "stated",
+          "confirmationBasis": "owner-stated"
+        }
+      ],
+      "query": "记忆测试 隔离红线",
+      "expectContains": [
+        "os.tmpdir()",
+        "prts-data"
+      ]
+    },
+    {
+      "id": "PC-04",
+      "category": "preference-continuity",
+      "facts": [
+        {
+          "subject": "博士",
+          "predicate": "偏好",
+          "object": "技术方案给出单一明确推荐，不堆砌平行选项",
+          "slot": "汇报风格",
+          "provenance": "stated",
+          "confirmationBasis": "owner-stated"
+        }
+      ],
+      "query": "技术方案 汇报风格",
+      "expectContains": [
+        "单一明确推荐"
+      ]
+    },
+    {
+      "id": "LM-01",
+      "category": "long-session-and-multi-hop",
+      "turns": [
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 0,
+          "text": "常规迭代讨论记录第 0 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 1,
+          "text": "常规迭代讨论记录第 1 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 2,
+          "text": "常规迭代讨论记录第 2 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 3,
+          "text": "常规迭代讨论记录第 3 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 4,
+          "text": "常规迭代讨论记录第 4 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 5,
+          "text": "常规迭代讨论记录第 5 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 6,
+          "text": "常规迭代讨论记录第 6 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 7,
+          "text": "常规迭代讨论记录第 7 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 8,
+          "text": "常规迭代讨论记录第 8 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 9,
+          "text": "常规迭代讨论记录第 9 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 10,
+          "text": "常规迭代讨论记录第 10 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 11,
+          "text": "常规迭代讨论记录第 11 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 12,
+          "text": "常规迭代讨论记录第 12 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 13,
+          "text": "常规迭代讨论记录第 13 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 14,
+          "text": "常规迭代讨论记录第 14 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 15,
+          "text": "常规迭代讨论记录第 15 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 16,
+          "text": "常规迭代讨论记录第 16 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 17,
+          "text": "常规迭代讨论记录第 17 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 18,
+          "text": "常规迭代讨论记录第 18 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 19,
+          "text": "常规迭代讨论记录第 19 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 20,
+          "text": "常规迭代讨论记录第 20 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 21,
+          "text": "常规迭代讨论记录第 21 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 22,
+          "text": "常规迭代讨论记录第 22 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 23,
+          "text": "常规迭代讨论记录第 23 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 24,
+          "text": "常规迭代讨论记录第 24 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 25,
+          "text": "常规迭代讨论记录第 25 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 26,
+          "text": "常规迭代讨论记录第 26 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 27,
+          "text": "常规迭代讨论记录第 27 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 28,
+          "text": "常规迭代讨论记录第 28 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 29,
+          "text": "常规迭代讨论记录第 29 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 30,
+          "text": "常规迭代讨论记录第 30 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 31,
+          "text": "常规迭代讨论记录第 31 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 32,
+          "text": "常规迭代讨论记录第 32 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 33,
+          "text": "常规迭代讨论记录第 33 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 34,
+          "text": "常规迭代讨论记录第 34 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 35,
+          "text": "常规迭代讨论记录第 35 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 36,
+          "text": "常规迭代讨论记录第 36 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 37,
+          "text": "常规迭代讨论记录第 37 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 38,
+          "text": "常规迭代讨论记录第 38 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 39,
+          "text": "常规迭代讨论记录第 39 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 40,
+          "text": "常规迭代讨论记录第 40 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 41,
+          "text": "常规迭代讨论记录第 41 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 42,
+          "text": "常规迭代讨论记录第 42 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 43,
+          "text": "常规迭代讨论记录第 43 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 44,
+          "text": "常规迭代讨论记录第 44 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 45,
+          "text": "常规迭代讨论记录第 45 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 46,
+          "text": "常规迭代讨论记录第 46 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 47,
+          "text": "常规迭代讨论记录第 47 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 48,
+          "text": "常规迭代讨论记录第 48 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 49,
+          "text": "常规迭代讨论记录第 49 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 50,
+          "text": "常规迭代讨论记录第 50 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 51,
+          "text": "常规迭代讨论记录第 51 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 52,
+          "text": "第52轮最终定案：非球面系数 k 锁定为 -0.742，口径 25.4mm"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 53,
+          "text": "常规迭代讨论记录第 53 轮，调整曲率半径与厚度参数"
+        },
+        {
+          "sessionId": "s-long-1",
+          "turnIndex": 54,
+          "text": "常规迭代讨论记录第 54 轮，调整曲率半径与厚度参数"
+        }
+      ],
+      "query": "非球面系数 定案 口径",
+      "expectContains": [
+        "-0.742",
+        "25.4mm"
+      ]
+    },
+    {
+      "id": "LM-02",
+      "category": "long-session-and-multi-hop",
+      "turns": [
+        {
+          "sessionId": "s-mh-a",
+          "turnIndex": 0,
+          "text": "项目代号「镜海计划」的核心负责人是林工，主攻红外镜头"
+        },
+        {
+          "sessionId": "s-mh-b",
+          "turnIndex": 0,
+          "text": "林工昨天确认红外镜头锗镜片已送去增透膜加工"
+        }
+      ],
+      "query": "镜海计划 林工 锗镜片",
+      "expectContains": [
+        "林工",
+        "增透膜"
+      ]
+    },
+    {
+      "id": "LM-03",
+      "category": "long-session-and-multi-hop",
+      "turns": [
+        {
+          "sessionId": "s-mh-c",
+          "turnIndex": 0,
+          "text": "服务器 node-02 的 SSH 隧道映射到本地 18080 端口"
+        },
+        {
+          "sessionId": "s-mh-d",
+          "turnIndex": 0,
+          "text": "node-02 昨晚更换了新的 4TB NVMe 缓存盘，挂载在 /mnt/nvme-cache"
+        }
+      ],
+      "query": "node-02 缓存盘 挂载点",
+      "expectContains": [
+        "/mnt/nvme-cache"
+      ]
+    },
+    {
+      "id": "LM-04",
+      "category": "long-session-and-multi-hop",
+      "turns": [
+        {
+          "sessionId": "s-mh-e",
+          "turnIndex": 0,
+          "text": "PRTS 记忆基线门禁要求 479 题 any@8 不低于 45.09%"
+        },
+        {
+          "sessionId": "s-mh-f",
+          "turnIndex": 0,
+          "text": "qa-60 冻结基线 T1-a 当前为 61.7%（37/60）"
+        }
+      ],
+      "query": "qa-60 冻结基线 T1-a",
+      "expectContains": [
+        "61.7%",
+        "37/60"
+      ]
+    }
+  ]
+}

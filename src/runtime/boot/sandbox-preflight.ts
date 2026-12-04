@@ -5,9 +5,9 @@
  * - DSH `bootPatches` 组装与缺失插件静态检查；
  * - 模型后端探活与装配窗口收敛（`DSH_CONTEXT_WINDOW`）。
  */
-import { mkdirSync, readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { appContainerProfileName } from '../../sandbox/provider.ts'
 import {
@@ -109,7 +109,40 @@ export function unrunnablePlugins(configPath: string): string[] {
   return missing
 }
 
+function normalizeForPrefixCheck(targetPath: string): string {
+  let resolved = resolve(targetPath)
+  try {
+    resolved = realpathSync(resolved)
+  } catch { /* 目录尚未创建时使用逻辑 resolve 路径 */ }
+  const cleaned = resolved.replace(/[\\/]+$/, '')
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned
+}
+
+/**
+ * M0 防污硬闸：测试上下文（`NODE_TEST_CONTEXT` 或 `PRTS_TEST_GUARD=1`）禁止指向生产数据根目录
+ * （默认 `C:\prts-data`，可由 `PRTS_PROD_DATA_ROOT` 覆盖）或其任意子路径；除非显式设置
+ * `PRTS_ALLOW_PROD_DATA_IN_TEST=1`。
+ */
+export function assertSafeDataRoot(
+  dataRoot: string,
+  opts: { env?: NodeJS.ProcessEnv } = {},
+): void {
+  const env = opts.env ?? process.env
+  const inTestContext = env.NODE_TEST_CONTEXT !== undefined || env.PRTS_TEST_GUARD === '1'
+  if (!inTestContext || env.PRTS_ALLOW_PROD_DATA_IN_TEST === '1') return
+  const prodRoot = env.PRTS_PROD_DATA_ROOT?.trim() || 'C:\\prts-data'
+  const normProd = normalizeForPrefixCheck(prodRoot)
+  const normTarget = normalizeForPrefixCheck(dataRoot)
+  if (normTarget === normProd || normTarget.startsWith(`${normProd}${sep}`)) {
+    throw new Error(
+      `[prts] 拒绝在测试上下文中写入生产数据目录：dataRoot="${dataRoot}" 命中受保护生产根 "${prodRoot}"。`
+      + '请改用 os.tmpdir() 独立临时目录，或显式设置 PRTS_ALLOW_PROD_DATA_IN_TEST=1。',
+    )
+  }
+}
+
 export async function runBootPreflight(o: BootPreflightOptions): Promise<BootPreflightResult> {
+  assertSafeDataRoot(o.dataRoot)
   const backend = process.env.PRTS_SANDBOX_BACKEND === 'appcontainer' ? 'appcontainer' : 'local'
   const readIsolationNotice = readIsolationWarning(backend, o.dataRoot)
   if (readIsolationNotice !== undefined) console.warn(readIsolationNotice)
