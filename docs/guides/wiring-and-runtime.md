@@ -6,7 +6,7 @@
 
 ## 一、工具面与账本接线（D2 / D5）
 
-- **注册与回执**：模型可见 `prts_*` 工具以 `startRuntime().toolNames` 为权威回执（当前 44 个，回归 `test/runtime/tool-surface.test.ts`）。**每个新增工具集都必须汇入 `toolNames`**，否则工具面审计会静默失真。其余基础工具来自 DSH 插件（`config/prts.yml`：`read` / `read_image` / `write` / `edit`、`glob` / `grep`、`working_directory`、`pwsh` / `bash`）。
+- **注册与回执**：模型可见 `prts_*` 工具以 `startRuntime().toolNames` 为权威回执（当前 45 个，回归 `test/runtime/tool-surface.test.ts`）。**每个新增工具集都必须汇入 `toolNames`**，否则工具面审计会静默失真。其余基础工具来自 DSH 插件（`config/prts.yml`：`read` / `read_image` / `write` / `edit`、`glob` / `grep`、`working_directory`、`pwsh` / `bash`）。
 - **actor 固定与双层闸门**：
   - 工具层 `execute` 内写死 `{ kind: 'model', sessionId }`；`verify / ownerAccept / ownerReject / setBudget / stopByOwner / resumeFromStop / chargeUsage / recoverOnStartup` 在工具面无封装。
   - 库层 `MODEL_OPS`（`src/ledger/ledger.ts`）是 model actor 白名单，已删掉 `bindSession`（模型永不绑定在工具面与库层两侧成立，回归 `test/ledger/task-binding.test.ts`）。`perm()` 对 model 只放白名单 op、对 `system` 一律 `FORBIDDEN`。
@@ -90,3 +90,7 @@
   - **F5 会话 ID 前缀**：探索分支与后台作业统一复用 `planSubtask` 生成 `subtask-` 前缀，避免误触发主会话沉默预算、GPU 锁或 `/sessions` 统计。
   - **F7 哨兵分桶**：`closure-sentinel.ts` 按 `primary` / `subagent` 分桶计算 `cache-hit-drop`，剔除子会话首步冷启动样本防误杀 `canary`。
   - **瞬态注入与污点**：共享黑板通过 `ephemeral-tail.ts` 的 `explore-board-` 瞬态链注入（不写入 `session.v4.jsonl`），且 `external` 污点单调传染。
+- **异构并发路由、轻量扇出与 RSI 飞轮接线（2026-12-04）**：
+  - **4 角色蓝图与异构路由（`src/runtime/worker-profiles.ts` / `src/runtime/worker-routing.ts`）**：固化 `researcher`（只读工具集 `RESEARCHER_ALLOWED_TOOLS`）、`coder`、`analyst`、`verifier` 四角色。`createWorkerRouteResolver` 按 `PolicyBundle.workerRouting`（`auto | local | cloud`）与 `cloudMaxConcurrent`（`1..5`）路由：单分支只读侦察优先走本机 `\$0`（`llama-sage-q4`），并行扇出（`>= 2`）、编码/分析/Clean-Room 盲验在有云端 Key 且未触月顶 `\$5.00` 时走云端 DeepSeek（绕过 `LocalGpuMutex`），否则确定性回落本机。`route-controller.ts` 按子会话登记路由实现精确分账。
+  - **主会话扇出与修复/竞速编排（`src/runtime/fanout-tools.ts` / `src/exploration/orchestrator.ts`）**：`prts_fanout`（第 45 个 `prts_*` 工具，位于 `PRIMARY_ONLY_TOOLS`）在 Chat/Task/Exploration 主会话可用，硬锁深度 = 1，含工作区路径收敛、`parallel/race`、去重、父任务预算归集、污点回传与 `verificationGap` 提示。`adjudicate.ts` 与 `runner.ts` 支持 `autoRepairRounds: 0 | 1`（Clean-Room 失败后最多 1 轮定向修复复验）与 `strategy: 'race'`（首个高置信通过分支剪枝其余兄弟）。
+  - **RSI 实样本飞轮（`src/runtime/boot/evolution-wiring.ts` / `src/runtime/rsi-reflector.ts` / `src/runtime/skill-meta-bridge.ts`）**：`episode-recorder.ts` 对齐 `pwsh` 非零退出码并采集显著未绑定回合（`toolCalls >= 3 || toolErrors > 0`）为 `private`；`episode-sanitize.ts` 的 `listPrivateCaptureCandidates` 提供白名单零泄漏预览，经所有者 `evolution.capture` 转 `synthetic`；`rsi-reflector.ts`（`src/evolve/llm-reflector.ts` 纯 re-export 保无环）含多分支反事实对照与 `enableCritique` 过拟合过滤；`evolutionScheduler` 默认开启（`PRTS_EVOLVE_SCHEDULER=off` 可关，仅消费非私有样本）；`owner-query.ts` / `owner-mutate.ts` 暴露 `what: 'evolution'` 与 `evolution.capture | reflect | sync-skills`。

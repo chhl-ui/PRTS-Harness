@@ -100,6 +100,13 @@ UI 三仓判定（均为 PRTS/明日方舟同人皮肤仓，蒸馏产物在 `C:\
 
 上下文装配（§5.3 后半段）与人格情感（§5.1）两块的对账在 `docs/context-and-persona-landscape.md`，两块都判「借鉴设计」，无一处可复用。最值得拿的三条：DSH 的工具结果卸载（spill）、宿主装配的前缀冻结、Tianshu-harness 的全域共享白名单（16 个 `toolWhitelist` 实测去重后只剩 1 种、692 字符）。情感状态量本地零实现，且本轮论文证据只到搜索摘要级（代理 fake-IP 拦截），不能作为动工依据。
 
+多 Agent 编排与异构路由对账（2026-12-04，服务 PRTS 深度=1 星形多专家扇出与并发控制）：
+
+| 目录 | commit | 四选一 | 理由 |
+|---|---|---|---|
+| `Tianshu-harness` | `2d0b22e0` | 借鉴设计 | 借鉴 `profile-registry.ts` 单源角色蓝图、`delegate-batch.ts` 批量扇出硬限幅与去重、以及 `aggregation.ts` `detectVerificationGap` 缺失盲验提示；拒绝其进程级全局 `AsyncLocalStorage` 状态，保留 PRTS 显式 SQLite 账本与 `Authority` 守卫 |
+| `deer-flow` | `e64bc8a3b` | 借鉴设计 | 借鉴 `batch_acceptance.py` 逐项验收与 `finally` 确定性租约清理语义；Python 运行时与 PRTS 纯 TS + DSH 不兼容，不移植代码 |
+
 ## 引用纪律
 
 - 引用外部结论前，用 grep / read_file 独立核实该断言在当前代码库里成立
