@@ -237,6 +237,7 @@ handleMutate = createOwnerMutate({
   ...(app.episodeRecorder === undefined ? {} : { episodeRecorder: app.episodeRecorder }),
   ...(app.episodes === undefined ? {} : { episodes: app.episodes }),
   ...(app.runEvolutionReflect === undefined ? {} : { runEvolutionReflect: app.runEvolutionReflect }),
+  ...(app.runL3Draft === undefined ? {} : { runL3Draft: app.runL3Draft }),
   routeController: app.routeController,
   workspace,
   dataRoot,

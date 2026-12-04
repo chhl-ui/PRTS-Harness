@@ -8,6 +8,7 @@ import { openCostStore } from '../../src/cost/index.ts'
 import { EpisodeStore } from '../../src/runtime/episode-recorder.ts'
 import { createOwnerMutate } from '../../src/runtime/owner-mutate.ts'
 import { createOwnerQuery } from '../../src/runtime/owner-query.ts'
+import { runL3PluginFactory } from '../../src/runtime/l3-plugin-factory.ts'
 import { MetaAssetGraph, SkillStore } from '../../src/skills/index.ts'
 import { makeTmp } from '../support/tmp.ts'
 
@@ -174,6 +175,94 @@ test('OE2 owner/mutate evolution.capture 脱敏入池、evolution.sync-skills �
     assert.equal(refRes.ok, true)
     assert.equal(reflectCalled, true)
     assert.equal(patches.filter((p) => p.domain === 'skills').length, 3)
+  } finally {
+    t.cleanup(auditLog, skills, metaAssets, episodes)
+  }
+})
+
+test('OE3 owner/query(evolution).l3Plugins + l3.draft / l3.approve / l3.disable 全流程', async () => {
+  const t = makeTmp('prts-oe-3-')
+  const episodes = EpisodeStore.open(t.db('episodes.sqlite'))
+  const metaAssets = MetaAssetGraph.open(t.db('meta-assets.sqlite'))
+  const skills = SkillStore.open(t.db('skills.sqlite'))
+  const auditLog = AuditLog.open(t.db('audit.sqlite'))
+
+  try {
+    const q = createOwnerQuery({
+      sessionsRoot: t.dir,
+      dataRoot: t.dir,
+      currentSessionId: () => 'primary-1',
+      episodes,
+      metaAssets,
+      skills,
+    })
+    const mutate = createOwnerMutate({
+      dataRoot: t.dir,
+      episodes,
+      metaAssets,
+      skills,
+      auditLog,
+      currentSessionId: () => 'primary-1',
+      runL3Draft: (req) => runL3PluginFactory({
+        dataRoot: t.dir,
+        metaAssets,
+        request: req,
+        generator: {
+          model: 'mock-coder',
+          async generateBundle() {
+            return {
+              manifestJson: JSON.stringify({
+                id: req.pluginId,
+                name: req.title,
+                version: '1.0.0',
+                description: req.specification,
+                entryPoint: 'index.ts',
+                toolName: `prts_ext_${req.pluginId.replace(/-/g, '_')}`,
+                capabilities: ['fs.read:workspace'],
+              }, null, 2),
+              indexTs: "export function createPluginTool() { return { name: 'prts_ext_hello_ext', description: 'hi', parameters: {}, execute: () => ({ ok: true }) } }",
+              indexTestTs: "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { createPluginTool } from './index.ts'\ntest('ok', () => { assert.equal(createPluginTool().execute({}).ok, true) })",
+            }
+          },
+        },
+      }),
+    })
+
+    const draftRes = await mutate({
+      type: 'owner/mutate',
+      id: 'l3-m1',
+      op: 'l3.draft',
+      args: { pluginId: 'hello-ext', title: 'Hello 扩展', specification: '返回 ok' },
+    })
+    assert.equal(draftRes.ok, true)
+
+    const q1 = await q({ type: 'query', id: 'q-l3-1', what: 'evolution' })
+    assert.equal(q1.ok, true)
+    if (q1.ok) {
+      const l3 = (q1.data as any).l3Plugins
+      assert.equal(l3.pending.length, 1)
+      assert.equal(l3.pending[0].toolName, 'prts_ext_hello_ext')
+      assert.ok(l3.pending[0].sourcePreview.includes('createPluginTool'))
+    }
+
+    const pendingAsset = metaAssets.list({ kind: 'cordis-plugin', phase: 'candidate' })[0]!
+    const appRes = await mutate({
+      type: 'owner/mutate',
+      id: 'l3-m2',
+      op: 'l3.approve',
+      args: { assetId: pendingAsset.id, expectedRevision: pendingAsset.revision },
+    })
+    assert.equal(appRes.ok, true)
+    assert.equal(metaAssets.get(pendingAsset.id)!.phase, 'active')
+
+    const disRes = await mutate({
+      type: 'owner/mutate',
+      id: 'l3-m3',
+      op: 'l3.disable',
+      args: { assetId: pendingAsset.id, expectedRevision: metaAssets.get(pendingAsset.id)!.revision },
+    })
+    assert.equal(disRes.ok, true)
+    assert.equal(metaAssets.get(pendingAsset.id)!.phase, 'retired')
   } finally {
     t.cleanup(auditLog, skills, metaAssets, episodes)
   }

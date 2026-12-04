@@ -167,6 +167,7 @@ import {
   setupMemoryScheduler,
 } from './boot/memory-runtime.ts'
 import { setupEvolutionRuntime, type EvolutionRuntimeResult } from './boot/evolution-wiring.ts'
+import { loadManagedL3Plugins } from './boot/l3-plugins.ts'
 import { wireWakeClock } from './boot/wake-clock-wiring.ts'
 
 export interface StartRuntimeOptions {
@@ -205,12 +206,14 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   approvalBridge: ApprovalBridge
   egressFirewall: EgressFirewall
   toolNames: readonly string[]
+  pluginToolNames: readonly string[]
   draftTaskForSession(sessionId: string): TaskId | undefined
   memoryScheduler?: MemoryScheduler
   hybridRouter: HybridRouter
   routeController: RouteController
   evolutionScheduler?: EvolutionScheduler
   runEvolutionReflect?: EvolutionRuntimeResult['runEvolutionReflect']
+  runL3Draft?: EvolutionRuntimeResult['runL3Draft']
   clock?: WakeClock
   cost?: CostStore
   costCap: CostCapConfig
@@ -815,6 +818,15 @@ async function wireBootedRuntime(params: {
   fanoutToolsRef = fanoutTools
   disposables.add('hooks', () => fanoutTools.dispose(), 'fanoutTools')
 
+  const l3Plugins = await loadManagedL3Plugins(tools, {
+    dataRoot: o.dataRoot,
+    workspace: o.workspace,
+    authority,
+    ...(metaAssets === undefined ? {} : { metaAssets }),
+    onWarning: (msg) => console.error(`[prts] ${msg}`),
+  })
+  disposables.add('hooks', () => l3Plugins.dispose(), 'l3Plugins')
+
   const skillInjection = skills === undefined ? undefined : attachSkillInjection(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -1248,7 +1260,8 @@ async function wireBootedRuntime(params: {
   routeControllerRef = routeController
   disposables.add('hooks', () => routeController.dispose(), 'routeController')
 
-  const { evolutionScheduler, runEvolutionReflect } = setupEvolutionRuntime({
+  const { evolutionScheduler, runEvolutionReflect, runL3Draft } = setupEvolutionRuntime({
+    dataRoot: o.dataRoot,
     metaAssets,
     episodes,
     explorationStore,
@@ -1408,12 +1421,14 @@ async function wireBootedRuntime(params: {
       ...fanoutTools.names,
       ...(explorationTools?.names ?? []),
     ],
+    pluginToolNames: l3Plugins.names,
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
     memoryScheduler,
     hybridRouter,
     routeController,
     evolutionScheduler,
     runEvolutionReflect,
+    runL3Draft,
     clock,
     cost,
     costCap: costGateConfig,

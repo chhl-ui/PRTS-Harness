@@ -30,6 +30,12 @@ import type { EvolutionRuntimeResult } from './boot/evolution-wiring.ts'
 import type { EpisodeRecorder, EpisodeStore } from './episode-recorder.ts'
 import { captureSanitizedPrivateEpisodes } from './episode-sanitize.ts'
 import { findPromotableSkills, proposeSkillPromotion } from './skill-meta-bridge.ts'
+import {
+  approveL3PluginAsset,
+  disableL3PluginAsset,
+  type L3DraftRequest,
+  type L3FactoryResult,
+} from './l3-plugin-factory.ts'
 import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import type { RouteController, RouteMode } from './route-controller.ts'
 import type { PersonaChannelSwitchResult } from './persona-channels.ts'
@@ -92,6 +98,7 @@ export interface OwnerMutateDeps {
   episodeRecorder?: Pick<EpisodeRecorder, 'finalizeTaskOutcome'>
   episodes?: EpisodeStore
   runEvolutionReflect?: EvolutionRuntimeResult['runEvolutionReflect']
+  runL3Draft?: (req: L3DraftRequest) => Promise<L3FactoryResult>
   routeController?: Pick<RouteController, 'setMode' | 'snapshot' | 'maybeFallback'>
   workspace?: string
   dataRoot?: string
@@ -449,6 +456,62 @@ export function createOwnerMutate(
           }
           const receipt = `已将 ${promoted.length} 条活跃技能升级为演进资产候选（等待门禁评估）`
           return commit(req, 'skills', { promoted }, { promoted }, receipt)
+        }
+        case 'l3.draft': {
+          if (deps.runL3Draft === undefined) {
+            throw mutateError('unavailable', 'L3 插件工厂未配置')
+          }
+          const pluginId = requireStr(args, 'pluginId')
+          const title = requireStr(args, 'title')
+          const specification = requireStr(args, 'specification')
+          const capabilities = Array.isArray(args.capabilities)
+            ? args.capabilities.map((c) => String(c).trim()).filter(Boolean)
+            : undefined
+          const result = await deps.runL3Draft({
+            pluginId,
+            title,
+            specification,
+            ...(capabilities === undefined || capabilities.length === 0 ? {} : { capabilities }),
+          })
+          if (!result.ok) {
+            throw mutateError('bad-request', `L3 插件草案生成失败（修复 ${result.repairRoundsUsed} 轮）：${result.error}`)
+          }
+          const receipt = `L3 插件草案「${result.manifest.name}」(${result.manifest.toolName}) 已通过红线扫描与沙箱单测，等待博士批准后重启生效`
+          return commit(req, 'skills', { l3Draft: result }, { result }, receipt)
+        }
+        case 'l3.approve': {
+          if (deps.metaAssets === undefined || deps.dataRoot === undefined || deps.dataRoot.trim() === '') {
+            throw mutateError('unavailable', '演进资产图谱或数据根未配置')
+          }
+          const assetId = requireStr(args, 'assetId')
+          const basis = optionalStr(args, 'basis')
+          const expectedRevision = args.expectedRevision === undefined ? undefined : resolveRevision(args, 0)
+          const res = approveL3PluginAsset({
+            dataRoot: deps.dataRoot,
+            metaAssets: deps.metaAssets,
+            assetId,
+            ...(expectedRevision === undefined ? {} : { expectedRevision }),
+            ...(basis === undefined ? {} : { basis }),
+          })
+          const receipt = `已批准 L3 插件「${res.asset.title}」(${res.asset.id}) 落盘受管目录，重启后加载生效`
+          return commit(req, 'skills', { asset: res.asset, needsRestart: true }, { asset: res.asset, managedDir: res.managedDir, needsRestart: true }, receipt)
+        }
+        case 'l3.disable': {
+          if (deps.metaAssets === undefined || deps.dataRoot === undefined || deps.dataRoot.trim() === '') {
+            throw mutateError('unavailable', '演进资产图谱或数据根未配置')
+          }
+          const assetId = requireStr(args, 'assetId')
+          const reason = optionalStr(args, 'reason')
+          const expectedRevision = args.expectedRevision === undefined ? undefined : resolveRevision(args, 0)
+          const res = disableL3PluginAsset({
+            dataRoot: deps.dataRoot,
+            metaAssets: deps.metaAssets,
+            assetId,
+            ...(expectedRevision === undefined ? {} : { expectedRevision }),
+            ...(reason === undefined ? {} : { reason }),
+          })
+          const receipt = `已停用 L3 插件「${res.asset.title}」(${res.asset.id}) 并移出受管目录，重启后生效`
+          return commit(req, 'skills', { asset: res.asset, needsRestart: true }, { asset: res.asset, needsRestart: true }, receipt)
         }
         case 'device.confirm': {
           if (deps.devices === undefined) throw mutateError('unavailable', '设备 Digital Twin 未配置')

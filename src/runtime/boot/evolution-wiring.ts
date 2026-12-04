@@ -23,9 +23,16 @@ import type { LocalGpuMutex } from '../gpu-mutex.ts'
 import { startOfLocalMonth } from '../hybrid-router.ts'
 import { resolvePriceForProvider, type RouteEndpoints } from '../route-providers.ts'
 import { proposeDiagnosisAssets } from '../rsi-diagnosis.ts'
+import {
+  createOpenAiL3CodeGenerator,
+  runL3PluginFactory,
+  type L3DraftRequest,
+  type L3FactoryResult,
+} from '../l3-plugin-factory.ts'
 import { reflectEpisodesWithLlm, type LlmReflectResult } from '../rsi-reflector.ts'
 
 export interface SetupEvolutionRuntimeDeps {
+  dataRoot?: string
   metaAssets?: MetaAssetGraph
   episodes?: EpisodeStore
   explorationStore?: ExplorationStore
@@ -52,6 +59,7 @@ export interface EvolutionRuntimeResult {
     abortedByBudget: boolean
     abortReason?: string
   }>
+  runL3Draft?: (req: L3DraftRequest) => Promise<L3FactoryResult>
 }
 
 function listRecentExplorationLinks(store: ExplorationStore | undefined, episodes: readonly EpisodeRecord[]): ExplorationEpisodeLink[] {
@@ -174,8 +182,21 @@ export function setupEvolutionRuntime(deps: SetupEvolutionRuntimeDeps): Evolutio
     }
   }
 
+  const runL3Draft = deps.dataRoot === undefined
+    ? undefined
+    : async (req: L3DraftRequest): Promise<L3FactoryResult> => {
+        const { generator } = createReflectGenerator()
+        return runL3PluginFactory({
+          dataRoot: deps.dataRoot!,
+          metaAssets,
+          generator: createOpenAiL3CodeGenerator(generator),
+          request: req,
+        })
+      }
+
   return {
     ...(evolutionScheduler === undefined ? {} : { evolutionScheduler }),
     runEvolutionReflect,
+    ...(runL3Draft === undefined ? {} : { runL3Draft }),
   }
 }

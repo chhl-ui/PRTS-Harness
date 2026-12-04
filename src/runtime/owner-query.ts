@@ -49,6 +49,7 @@ import { DEFAULT_EVOLUTION_MONTHLY_CAP_USD, type EvolutionScheduler } from './ev
 import { startOfLocalMonth } from './hybrid-router.ts'
 import { auditMetaAssetImpact } from './rsi-diagnosis.ts'
 import { findPromotableSkills } from './skill-meta-bridge.ts'
+import { listL3PluginViews } from './l3-plugin-factory.ts'
 import { buildTrialReport } from './trial-report.ts'
 import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
 import type { RouteController } from './route-controller.ts'
@@ -445,6 +446,9 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
               syntheticEpisodes: deps.episodes.count({ privacyTiers: ['synthetic'] }),
               benchmarkEpisodes: deps.episodes.count({ privacyTiers: ['benchmark'] }),
             }
+        const l3Plugins = deps.metaAssets !== undefined && deps.dataRoot !== undefined
+          ? listL3PluginViews(deps.dataRoot, deps.metaAssets)
+          : { pending: [], active: [], retired: [] }
         return Promise.resolve(queryResultPush(id, req.what, {
           scheduler: deps.evolutionScheduler?.stats() ?? null,
           monthlySpentUsd,
@@ -453,6 +457,7 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           impactAudit,
           promotableSkills,
           counts,
+          l3Plugins,
         }))
       }
       case 'devices': {
