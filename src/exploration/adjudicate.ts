@@ -22,7 +22,9 @@ import {
   type CleanRoomVerifyResult,
 } from '../runtime/clean-room-verifier.ts'
 import type { MetaAssetInjection } from '../runtime/meta-asset-inject.ts'
+import type { WorkerRouteResolver } from '../runtime/worker-routing.ts'
 import type { ExplorationBlackboard } from './blackboard.ts'
+import { clampAutoRepairRounds, shouldTriggerAutoRepair } from './orchestrator.ts'
 import type { ExplorationStore } from './store.ts'
 import type { ExplorationBranch, ExplorationRole } from './types.ts'
 
@@ -44,6 +46,8 @@ export interface AdjudicateRunInput {
   lowerIsBetter?: boolean
   postToBoard?: boolean
   parentSessionId?: string
+  /** 宿主托管自纠轮数（L0 裁剪为 0 | 1，默认 0）。 */
+  autoRepairRounds?: number
 }
 
 export interface AdjudicationArtifactCheck {
@@ -80,6 +84,9 @@ export interface AdjudicationMatrix {
   recommendedBranchId?: string
   tie: boolean
   summaryMarkdown: string
+  repairAttempted?: boolean
+  repairBranchId?: string
+  repairOutcome?: 'pass' | 'fail' | 'skipped'
 }
 
 export interface AdjudicateRunDeps {
@@ -92,6 +99,8 @@ export interface AdjudicateRunDeps {
   dataRoot: string
   provider: string
   model: string
+  resolveWorkerRoute?: WorkerRouteResolver
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome'>
   /**
    * 单候选 Clean-Room verifier 超时上限（ms）。整合阶段父会话阻塞在本调用内，
@@ -104,6 +113,12 @@ export interface AdjudicateRunDeps {
   verifyConcurrency?: number
   summaryWaitMs?: number
   verifyFn?: typeof runCleanRoomVerification
+  repairBranch?: (
+    runId: string,
+    branchId: string,
+    feedback: string,
+    timeoutMs: number,
+  ) => Promise<{ ok: boolean; summary: string; artifactPaths?: string[] }>
 }
 
 const VERIFIABLE_EXTS = new Set(['.xlsx', '.docx', '.md', '.markdown', '.json', '.csv', '.png', '.pdf'])
@@ -406,6 +421,9 @@ export async function adjudicateExplorationRun(
         continue
       }
       try {
+        const verifierRoute = deps.resolveWorkerRoute !== undefined
+          ? deps.resolveWorkerRoute({ profile: 'verifier', role: 'verify' })
+          : undefined
         const verifyRes: CleanRoomVerifyResult = await verify(
           {
             ctx: deps.ctx,
@@ -414,8 +432,10 @@ export async function adjudicateExplorationRun(
             workspace: deps.workspace,
             dataRoot: deps.dataRoot,
             parentSessionId,
-            provider: deps.provider,
-            model: deps.model,
+            provider: verifierRoute?.provider ?? deps.provider,
+            model: verifierRoute?.model ?? deps.model,
+            ...(verifierRoute?.reasoningEffort === undefined ? {} : { reasoningEffort: verifierRoute.reasoningEffort }),
+            ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
             timeoutMs: verifierTimeoutMs,
             ...(deps.summaryWaitMs === undefined ? {} : { summaryWaitMs: deps.summaryWaitMs }),
           },
@@ -478,6 +498,85 @@ export async function adjudicateExplorationRun(
     rows[i]!.rank = i + 1
   }
 
+  let repairAttempted = false
+  let repairBranchId: string | undefined
+  let repairOutcome: 'pass' | 'fail' | 'skipped' | undefined
+  const repairRounds = clampAutoRepairRounds(input.autoRepairRounds)
+  const hasPassingRow = rows.some((r) => r.cleanRoomVerdict === 'pass' && r.allArtifactsOk)
+  const repairTargetRow = rows.find((r) => r.allArtifactsOk && r.cleanRoomVerdict === 'fail')
+  const remAfterFirstPass = run.createdAtMs + run.budget.maxWallMs - Date.now()
+  if (
+    deps.repairBranch !== undefined
+    && shouldTriggerAutoRepair({
+      autoRepairRounds: repairRounds,
+      hasPassingRow,
+      remainingWallMs: remAfterFirstPass,
+      ...(repairTargetRow === undefined
+        ? {}
+        : {
+            repairableCandidate: {
+              branchId: repairTargetRow.branchId,
+              feedback: repairTargetRow.cleanRoomSummary,
+              artifactPaths: repairTargetRow.artifactPaths,
+            },
+          }),
+    })
+    && repairTargetRow !== undefined
+  ) {
+    repairAttempted = true
+    repairBranchId = repairTargetRow.branchId
+    try {
+      const repairBudgetMs = Math.min(verifierTimeoutMs, Math.max(15_000, Math.floor(remAfterFirstPass / 2)))
+      const repRes = await deps.repairBranch(
+        run.runId,
+        repairTargetRow.branchId,
+        repairTargetRow.cleanRoomSummary,
+        repairBudgetMs,
+      )
+      if (!repRes.ok) {
+        repairOutcome = 'fail'
+      } else {
+        const nextArtifacts = (repRes.artifactPaths !== undefined && repRes.artifactPaths.length > 0)
+          ? repRes.artifactPaths
+          : repairTargetRow.artifactPaths
+        const prep = prepared.find((p) => p.branch.branchId === repairTargetRow.branchId)
+        const reVerifyRes = await verify(
+          {
+            ctx: deps.ctx,
+            authority: deps.authority,
+            ledger: deps.ledger,
+            workspace: deps.workspace,
+            dataRoot: deps.dataRoot,
+            parentSessionId,
+            provider: deps.provider,
+            model: deps.model,
+            timeoutMs: verifierTimeoutMs,
+            ...(deps.summaryWaitMs === undefined ? {} : { summaryWaitMs: deps.summaryWaitMs }),
+          },
+          {
+            taskId: run.taskId,
+            problemSpec: input.problemSpec,
+            artifactPaths: nextArtifacts,
+            ...(input.benchmarkPaths === undefined ? {} : { benchmarkPaths: input.benchmarkPaths }),
+            workerSourcePaths: prep?.workerSourcePaths ?? [],
+            ...(input.tolerance === undefined ? {} : { tolerance: input.tolerance }),
+            requireReproCapsule: input.requireReproCapsule === true,
+            verifierJobId: `verify-${run.runId}-${repairTargetRow.branchId}-r1`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64),
+          },
+        )
+        repairTargetRow.artifactPaths = nextArtifacts
+        repairTargetRow.cleanRoomVerdict = reVerifyRes.verdict
+        repairTargetRow.cleanRoomSummary = reVerifyRes.summary
+        repairTargetRow.verifierSessionId = reVerifyRes.sessionId
+        repairOutcome = reVerifyRes.verdict === 'pass' ? 'pass' : 'fail'
+        rows.sort((a, b) => compareRows(a, b, lowerIsBetter))
+        for (let i = 0; i < rows.length; i += 1) rows[i]!.rank = i + 1
+      }
+    } catch {
+      repairOutcome = 'fail'
+    }
+  }
+
   const top = rows[0]
   const recommendedBranchId = top !== undefined && top.cleanRoomVerdict === 'pass' && top.allArtifactsOk
     ? top.branchId
@@ -519,5 +618,6 @@ export async function adjudicateExplorationRun(
     ...(recommendedBranchId === undefined ? {} : { recommendedBranchId }),
     tie,
     summaryMarkdown,
+    ...(repairAttempted ? { repairAttempted: true, repairBranchId, repairOutcome } : {}),
   }
 }

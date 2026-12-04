@@ -83,6 +83,8 @@ export interface RouteControllerDeps {
 export interface RouteController {
   /** 获取指定会话（或默认全局）的实时路由快照。 */
   snapshot(sessionId?: string): RouteSessionSnapshot
+  /** 为子会话/探索分支登记精确路由，供 `priceForSession` 与 `isLocalForSession` 分账。 */
+  registerSessionRoute(sessionId: string, provider: string, model: string): void
   /** 手动热切路由模式（`auto` / `local` / `cloud`），传入 live agent 时立即生效。 */
   setMode(
     sessionId: string,
@@ -304,6 +306,20 @@ export function attachRouteController(deps: RouteControllerDeps): RouteControlle
 
   return {
     snapshot: buildSnapshot,
+
+    registerSessionRoute(sessionId, provider, model) {
+      if (sessionId === '') return
+      const isLocal = isLocalProviderRoute(provider, endpoints.primaryIsLocal)
+      states.set(sessionId, {
+        mode: isLocal ? 'local' : 'cloud',
+        target: isLocal ? 'local' : 'cloud',
+        provider,
+        model,
+        escalated: false,
+        escalatedForTaskId: null,
+        lastReason: isLocal ? 'worker-local' : 'worker-cloud',
+      })
+    },
 
     setMode(sessionId, mode, agent, opts) {
       const st = stateOf(sessionId)

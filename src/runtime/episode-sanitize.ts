@@ -25,6 +25,7 @@ const SAFE_TAG_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/
 const SAFE_TOOL_NAME_RE = /^[a-zA-Z0-9_.:-]{1,64}$/
 const SAFE_ASSET_ID_RE = /^[a-zA-Z0-9_:-]{1,80}$/
+const SAFE_ERROR_SUMMARY_RE = /^[A-Za-z0-9_.:,;!?@#%^&*()\-+=/<>[\]{}\s]{1,120}$/
 const TERMINAL_VERDICTS = new Set(['pass', 'fail', 'cancelled'])
 
 export const DEFAULT_CAPTURED_DOMAIN = 'owner-captured'
@@ -77,11 +78,14 @@ function sanitizeToolTraces(traces: readonly EpisodeToolTrace[]): EpisodeToolTra
     const errorCode = typeof t.errorCode === 'string' && SAFE_ERROR_CODE_RE.test(t.errorCode.trim())
       ? t.errorCode.trim()
       : undefined
+    const rawSum = typeof t.errorSummary === 'string' ? t.errorSummary.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120) : ''
+    const errorSummary = rawSum !== '' && SAFE_ERROR_SUMMARY_RE.test(rawSum) ? rawSum : undefined
     return {
       seq: Number.isFinite(t.seq) && t.seq > 0 ? Math.floor(t.seq) : idx + 1,
       toolName,
       ok: Boolean(t.ok),
       ...(errorCode === undefined ? {} : { errorCode }),
+      ...(errorSummary === undefined ? {} : { errorSummary }),
       durationMs: Number.isFinite(t.durationMs) && t.durationMs >= 0 ? Math.round(t.durationMs) : 0,
       ...(t.isSubtask === true ? { isSubtask: true } : {}),
     }
@@ -269,4 +273,62 @@ export function captureSanitizedPrivateEpisodes(opts: CapturePrivateOptions): Ca
     dryRun,
     captured,
   }
+}
+
+export interface PrivateCapturePreviewItem {
+  rawEpisodeId: string
+  sanitizedId: string
+  domain: string
+  outcomeVerdict: string
+  structuralTags: string[]
+  failureSignatures: string[]
+  toolCalls: number
+  toolErrors: number
+  reworkCount: number
+  wallMs: number
+  compactTrace: string
+  isRepairChain: boolean
+  alreadyCaptured: boolean
+  createdAtMs: number
+}
+
+/**
+ * 面向桌面玻璃盒的严格白名单脱敏预览：仅筛选有诊断价值的私有轨迹
+ * （修复链 / >=3 工具步 / 有工具报错），绝不返回任何对话正文、路径或参数。
+ */
+export function listPrivateCaptureCandidates(opts: {
+  source: Pick<EpisodeStore, 'list'>
+  target?: Pick<EpisodeStore, 'get'>
+  limit?: number
+}): PrivateCapturePreviewItem[] {
+  const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 30)))
+  const rawList = opts.source.list({ privacyTiers: ['private'], limit: Math.max(limit * 4, 120) })
+  const out: PrivateCapturePreviewItem[] = []
+  for (const ep of rawList) {
+    const isRepairChain = ep.supersedesEpisodeId !== undefined
+    const isSignificant = isRepairChain || ep.toolCalls >= 3 || ep.toolErrors > 0
+    if (!isSignificant) continue
+    const san = sanitizePrivateEpisode(ep)
+    const traces = (san.toolTraces ?? []).slice(0, 8).map((t) => `${t.toolName}(${t.ok ? 'ok' : (t.errorCode ?? 'err')})`)
+    const compactTrace = traces.length === 0 ? '(no tools)' : traces.join(' -> ')
+    const alreadyCaptured = opts.target?.get(san.episodeId!) !== undefined
+    out.push({
+      rawEpisodeId: ep.episodeId,
+      sanitizedId: san.episodeId!,
+      domain: san.domain,
+      outcomeVerdict: san.outcomeVerdict,
+      structuralTags: [...(san.structuralTags ?? [])],
+      failureSignatures: [...(san.failureSignatures ?? [])],
+      toolCalls: san.toolCalls,
+      toolErrors: san.toolErrors,
+      reworkCount: san.reworkCount,
+      wallMs: san.wallMs,
+      compactTrace,
+      isRepairChain,
+      alreadyCaptured,
+      createdAtMs: ep.createdAtMs,
+    })
+    if (out.length >= limit) break
+  }
+  return out
 }

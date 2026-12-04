@@ -17,6 +17,7 @@ import { isAbsolute } from 'node:path'
 import { resolveTurnTimeoutMs } from '../runtime/agent-turn.ts'
 import { realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import type { KbStore } from '../kb/index.ts'
+import type { WorkerRouteResolver } from '../runtime/worker-routing.ts'
 import type { Ledger, ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { runCleanRoomVerification } from '../runtime/clean-room-verifier.ts'
 import type { MetaAssetInjection } from '../runtime/meta-asset-inject.ts'
@@ -46,6 +47,8 @@ export interface ExplorationToolsDeps {
   dataRoot?: string
   provider?: string
   model?: string
+  resolveWorkerRoute?: WorkerRouteResolver
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   adjudicateVerifyFn?: typeof runCleanRoomVerification
 }
 
@@ -169,6 +172,7 @@ export function createExplorationTools(
         taskId: { type: 'string', description: '可选：active 任务 ID（缺省取绑定任务）' },
         runId: { type: 'string', description: '可选：向已有 runId 追加分支' },
         phase: { type: 'string', enum: ['scout', 'deep'], description: '可选：探索阶段' },
+        strategy: { type: 'string', enum: ['funnel', 'race'], description: 'funnel=漏斗收敛（默认）；race=竞速，首个有效候选完成即剪枝其余兄弟分支' },
         branches: {
           type: 'array',
           description: '分支列表（含 role/angle/falsificationCriterion/prompt）',
@@ -214,6 +218,7 @@ export function createExplorationTools(
         taskId?: unknown
         runId?: unknown
         phase?: unknown
+        strategy?: unknown
         branches?: unknown
         budget?: unknown
         wait?: unknown
@@ -248,11 +253,13 @@ export function createExplorationTools(
         resolvedTaskId = bound.id
       }
       const phase = a.phase === 'scout' || a.phase === 'deep' ? a.phase : undefined
+      const strategy = a.strategy === 'race' || a.strategy === 'funnel' ? a.strategy : undefined
       const res = deps.runner.startRun({
         taskId: resolvedTaskId,
         parentSessionId: sessionId,
         goal,
         ...(phase === undefined ? {} : { phase }),
+        ...(strategy === undefined ? {} : { strategy }),
         branches,
         ...(a.budget !== undefined && typeof a.budget === 'object' ? { budget: a.budget as Partial<ExplorationBudgetEnvelope> } : {}),
       })
@@ -438,6 +445,7 @@ export function createExplorationTools(
         requireReproCapsule: { type: 'boolean' },
         lowerIsBetter: { type: 'boolean' },
         postToBoard: { type: 'boolean' },
+        autoRepairRounds: { type: 'number', description: '宿主托管自纠轮数（0=不自纠，1=初验失败后定向修复1轮并复验）' },
       },
       required: ['runId', 'problemSpec'],
       additionalProperties: false,
@@ -457,6 +465,7 @@ export function createExplorationTools(
         requireReproCapsule?: unknown
         lowerIsBetter?: unknown
         postToBoard?: unknown
+        autoRepairRounds?: unknown
       }
       const candidates = Array.isArray(a.candidates) ? a.candidates as BranchCandidateInput[] : undefined
       const benchmarkPaths = Array.isArray(a.benchmarkPaths)
@@ -477,8 +486,11 @@ export function createExplorationTools(
           dataRoot: deps.dataRoot ?? deps.workspace,
           provider: deps.provider ?? 'deepseek-official',
           model: deps.model ?? 'deepseek-chat',
+          ...(deps.resolveWorkerRoute === undefined ? {} : { resolveWorkerRoute: deps.resolveWorkerRoute }),
+          ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
           ...(deps.metaAssetInjection === undefined ? {} : { metaAssetInjection: deps.metaAssetInjection }),
           ...(deps.adjudicateVerifyFn === undefined ? {} : { verifyFn: deps.adjudicateVerifyFn }),
+          repairBranch: (r, b, fb, ms) => deps.runner.repairBranch(r, b, fb, ms),
         },
         {
           runId: requireNonEmptyStr(a.runId, 'runId'),
@@ -490,6 +502,7 @@ export function createExplorationTools(
           ...(a.requireReproCapsule === true ? { requireReproCapsule: true } : {}),
           ...(a.lowerIsBetter === false ? { lowerIsBetter: false } : {}),
           ...(a.postToBoard === false ? { postToBoard: false } : {}),
+          ...(typeof a.autoRepairRounds === 'number' ? { autoRepairRounds: a.autoRepairRounds } : {}),
           parentSessionId: sessionId,
         },
       )

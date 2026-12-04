@@ -299,3 +299,77 @@ test('LR5 OpenAIGenerator disableThinking=false 不发 chat_template_kwargs 且�
   assert.equal(rCloud.usage?.outputTokens, 100)
   assert.equal(rCloud.usage?.cacheReadTokens, 320)
 })
+
+test('LR6 explorationLinks 反事实段落、errorSummary 注入与 enableCritique 过拟合过滤', async () => {
+  const prompts: string[] = []
+  let callIdx = 0
+  const gen: ReflectGenerator = {
+    model: 'deepseek-chat',
+    async generateWithUsage(prompt) {
+      prompts.push(prompt)
+      callIdx += 1
+      if (callIdx === 1) {
+        return {
+          text: JSON.stringify([
+            {
+              kind: 'methodology',
+              title: '先核验文件头再做批量解析',
+              summary: '批量解析未知文件前先读取前 16 行确认编码与分隔符',
+              structuralTags: ['data-pipeline'],
+              sourceDomains: ['pilot-research'],
+              steps: ['先读前 16 行', '再写解析脚本'],
+              antipatterns: ['直接盲猜 UTF-8'],
+              sourceRefs: ['ep-win-1', 'ep-lose-1'],
+            },
+            {
+              kind: 'antipattern',
+              title: '单题特例硬编码数值 42.195',
+              summary: '针对某次特定文件名的硬编码规则',
+              structuralTags: ['data-pipeline'],
+              sourceDomains: ['pilot-research'],
+              steps: ['不要硬编码'],
+              sourceRefs: ['ep-lose-1'],
+            },
+          ]),
+          usage: { inputTokens: 800, outputTokens: 200 },
+        }
+      }
+      return {
+        text: JSON.stringify([{ index: 0, keep: true }, { index: 1, keep: false }]),
+        usage: { inputTokens: 300, outputTokens: 50 },
+      }
+    },
+  }
+
+  const epWin = mkEp({
+    episodeId: 'ep-win-1',
+    domain: 'pilot-research',
+    privacyTier: 'synthetic',
+    outcomeVerdict: 'pass',
+  })
+  const epLose = mkEp({
+    episodeId: 'ep-lose-1',
+    domain: 'pilot-research',
+    privacyTier: 'synthetic',
+    outcomeVerdict: 'fail',
+    toolErrors: 1,
+    toolTraces: [{ seq: 1, toolName: 'pwsh', ok: false, errorCode: 'NONZERO_EXIT', errorSummary: 'UnicodeDecodeError', durationMs: 40 }],
+  })
+
+  const res = await reflectEpisodesWithLlm({
+    episodes: [epWin, epLose],
+    generator: gen,
+    enableCritique: true,
+    explorationLinks: [
+      { episodeId: 'ep-win-1', runId: 'exp-1', branchId: 'b1', branchRole: 'deep', branchOutcome: 'winner', createdAtMs: 100 },
+      { episodeId: 'ep-lose-1', runId: 'exp-1', branchId: 'b2', branchRole: 'deep', branchOutcome: 'loser', contrastWinnerEpisodeId: 'ep-win-1', createdAtMs: 101 },
+    ],
+  })
+
+  assert.equal(callIdx, 2)
+  assert.match(prompts[0]!, /多分支探索反事实对照/)
+  assert.match(prompts[0]!, /UnicodeDecodeError/)
+  assert.equal(res.critiqueDroppedCount, 1)
+  assert.equal(res.proposals.length, 1)
+  assert.equal(res.proposals[0]?.title, '先核验文件头再做批量解析')
+})

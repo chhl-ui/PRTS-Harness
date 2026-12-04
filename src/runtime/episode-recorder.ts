@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { extractStructuralQueryTags } from './meta-asset-inject.ts'
+import { isToolCallError } from './pwsh-error-guard.ts'
 
 export type EpisodePrivacyTier = 'benchmark' | 'synthetic' | 'private'
 export type EpisodeOutcomeVerdict = 'pass' | 'fail' | 'partial' | 'cancelled'
@@ -21,6 +22,7 @@ export interface EpisodeToolTrace {
   toolName: string
   ok: boolean
   errorCode?: string
+  errorSummary?: string
   durationMs: number
   isSubtask?: boolean
 }
@@ -340,6 +342,20 @@ export function extractErrorCode(text: string): string | undefined {
   return m === null ? undefined : m[1]
 }
 
+/** 剥离绝对路径、UUID、长 token/密钥与换行，生成 ≤120 字符的脱敏错误摘要。 */
+export function sanitizeErrorSummary(raw: string): string {
+  return raw
+    .replace(/[A-Za-z]:\\[^\s"'`]+/g, '<path>')
+    .replace(/\/(?:Users|home|tmp|var|etc|opt|mnt|c)\/[^\s"'`]+/g, '<path>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    .replace(/\b(?:sk-|key-|token=)[A-Za-z0-9._-]{8,}\b/gi, '<secret>')
+    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, '<token>')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+}
+
 export interface EpisodeRecorderDeps {
   ctx: { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void }
   events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
@@ -350,9 +366,15 @@ export interface EpisodeRecorderDeps {
   taskForSession?: (sessionId: string) => { id: string; title?: string; phase?: string } | undefined
   /** 用量 → 美元；缺省 0。 */
   priceUsd?: (usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }) => number
+  /** 按会话路由精确计费（优先于 `priceUsd`）。 */
+  priceForSession?: (sessionId: string, usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }) => number
   getInjectedAssetIds?: (sessionId: string) => readonly string[]
   /** true 时无绑定任务的回合也落盘（domain = 'unbound'）。默认 false。 */
   recordUnboundTurns?: boolean
+  /** true 时无绑定任务但达到显著多步/出错门槛的回合落盘为 `private / unbound-work`。 */
+  recordUnboundSignificantTurns?: boolean
+  /** 显著无绑定回合的最少工具步数（默认 3）。 */
+  significantMinToolCalls?: number
   now?: () => number
 }
 
@@ -417,21 +439,25 @@ export function attachEpisodeRecorder(deps: EpisodeRecorderDeps): EpisodeRecorde
       const started = st.calls.get(key) ?? now()
       st.calls.delete(key)
       const res = result as { isError?: boolean; content?: unknown } | undefined
-      const isErr = res?.isError === true
       const name = String(exec.name ?? 'unknown')
+      const isErr = isToolCallError(name, res)
       let errorCode: string | undefined
+      let errorSummary: string | undefined
       if (isErr) {
         const text = Array.isArray(res?.content)
           ? (res!.content as Array<{ text?: unknown }>).map((b) => String(b?.text ?? '')).join(' ')
           : String(res?.content ?? '')
         errorCode = extractErrorCode(text.slice(0, 400))
         if (errorCode !== undefined) st.errorCodes.add(errorCode)
+        const cleaned = sanitizeErrorSummary(text.slice(0, 400))
+        if (cleaned !== '') errorSummary = cleaned
       }
       st.traces.push({
         seq: st.traces.length + 1,
         toolName: name,
         ok: !isErr,
         ...(errorCode === undefined ? {} : { errorCode }),
+        ...(errorSummary === undefined ? {} : { errorSummary }),
         durationMs: Math.max(0, now() - started),
         ...(name === 'prts_subtask' ? { isSubtask: true } : {}),
       })
@@ -451,13 +477,16 @@ export function attachEpisodeRecorder(deps: EpisodeRecorderDeps): EpisodeRecorde
       st.inputTokens += u.inputTokens ?? 0
       st.outputTokens += u.outputTokens ?? 0
       st.cacheReadTokens += u.cacheReadTokens ?? 0
-      if (deps.priceUsd !== undefined) {
-        st.costUsd += deps.priceUsd({
-          inputTokens: u.inputTokens ?? 0,
-          outputTokens: u.outputTokens ?? 0,
-          ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
-          ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
-        })
+      const usageObj = {
+        inputTokens: u.inputTokens ?? 0,
+        outputTokens: u.outputTokens ?? 0,
+        ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
+        ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
+      }
+      if (deps.priceForSession !== undefined) {
+        st.costUsd += deps.priceForSession(sid, usageObj)
+      } else if (deps.priceUsd !== undefined) {
+        st.costUsd += deps.priceUsd(usageObj)
       }
     } catch { /* 观测失败静默 */ }
   }) as never)
@@ -475,18 +504,21 @@ export function attachEpisodeRecorder(deps: EpisodeRecorderDeps): EpisodeRecorde
       turns.delete(sid)
       if (st === undefined) return
       const task = deps.taskForSession?.(sid)
-      if (task === undefined && deps.recordUnboundTurns !== true) return
+      const errors = st.traces.filter((t) => !t.ok).length
+      const minSigCalls = deps.significantMinToolCalls ?? 3
+      const allowSignificantUnbound = deps.recordUnboundSignificantTurns === true
+        && (st.traces.length >= minSigCalls || errors > 0)
+      if (task === undefined && deps.recordUnboundTurns !== true && !allowSignificantUnbound) return
       if (st.traces.length === 0 && task === undefined) return
       const phase = task?.phase
       const verdict: EpisodeOutcomeVerdict = phase === 'done'
         ? 'pass'
         : phase === 'failed' ? 'fail' : phase === 'cancelled' ? 'cancelled' : 'partial'
-      const errors = st.traces.filter((t) => !t.ok).length
       const prev = task === undefined ? undefined : lastByTask.get(task.id)
       const rec = deps.store.record({
         sessionId: sid,
         ...(task === undefined ? {} : { taskId: task.id }),
-        domain: task === undefined ? 'unbound' : 'task',
+        domain: task === undefined ? (allowSignificantUnbound ? 'unbound-work' : 'unbound') : 'task',
         structuralTags: extractStructuralQueryTags('', task, [...st.errorCodes]),
         privacyTier: tier,
         ...(prev === undefined ? {} : { supersedesEpisodeId: prev }),

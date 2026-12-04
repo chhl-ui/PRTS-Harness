@@ -80,3 +80,10 @@ export {
   type AdjudicationRow,
   type BranchCandidateInput,
 } from './adjudicate.ts'
+export {
+  buildRepairInstruction,
+  clampAutoRepairRounds,
+  listRaceSiblingsToPrune,
+  shouldTriggerAutoRepair,
+  type RepairCandidatePick,
+} from './orchestrator.ts'

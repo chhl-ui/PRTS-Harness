@@ -67,6 +67,8 @@ export interface CleanRoomVerifierDeps {
   parentSessionId: string
   provider: string
   model: string
+  reasoningEffort?: string
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   /** 等待验证子会话回合收敛上限（ms），默认 120s。 */
   timeoutMs?: number
   /** 收敛后读盘摘要等待上限（ms），默认 30s。 */
@@ -263,6 +265,9 @@ export async function runCleanRoomVerification(
       model: deps.model,
       allowedTools: VERIFIER_ALLOWED_TOOLS,
       role: 'verify',
+      profile: 'verifier',
+      ...(deps.reasoningEffort === undefined ? {} : { reasoningEffort: deps.reasoningEffort }),
+      ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)

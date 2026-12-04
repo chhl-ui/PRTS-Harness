@@ -26,7 +26,10 @@ import {
   type ExplorationStore,
 } from '../exploration/index.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
-import type { EpisodeRecorder } from './episode-recorder.ts'
+import type { EvolutionRuntimeResult } from './boot/evolution-wiring.ts'
+import type { EpisodeRecorder, EpisodeStore } from './episode-recorder.ts'
+import { captureSanitizedPrivateEpisodes } from './episode-sanitize.ts'
+import { findPromotableSkills, proposeSkillPromotion } from './skill-meta-bridge.ts'
 import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import type { RouteController, RouteMode } from './route-controller.ts'
 import type { PersonaChannelSwitchResult } from './persona-channels.ts'
@@ -87,6 +90,8 @@ export interface OwnerMutateDeps {
   explorationStore?: ExplorationStore
   metaAssetInjection?: Pick<MetaAssetInjection, 'recordBranchOutcome' | 'recordTaskOutcome'>
   episodeRecorder?: Pick<EpisodeRecorder, 'finalizeTaskOutcome'>
+  episodes?: EpisodeStore
+  runEvolutionReflect?: EvolutionRuntimeResult['runEvolutionReflect']
   routeController?: Pick<RouteController, 'setMode' | 'snapshot' | 'maybeFallback'>
   workspace?: string
   dataRoot?: string
@@ -396,6 +401,54 @@ export function createOwnerMutate(
             ? `演进资产代谢预演（dry-run）：待处理 ${sweep.entries.length} 项`
             : `演进资产代谢完成：共检查 ${sweep.entries.length} 项，已执行 ${appliedCount} 项`
           return commit(req, 'skills', { sweep }, { sweep }, receipt)
+        }
+        case 'evolution.capture': {
+          if (deps.episodes === undefined) throw mutateError('unavailable', 'EpisodeStore 未配置')
+          const episodeIds = Array.isArray(args.episodeIds)
+            ? args.episodeIds.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map((v) => v.trim())
+            : undefined
+          const domain = optionalStr(args, 'domain')
+          const result = captureSanitizedPrivateEpisodes({
+            source: deps.episodes,
+            target: deps.episodes,
+            ...(episodeIds !== undefined && episodeIds.length > 0 ? { episodeIds } : {}),
+            ...(domain === undefined ? {} : { domain }),
+            onlyRepairChains: episodeIds === undefined || episodeIds.length === 0,
+          })
+          const receipt = `已脱敏采收 ${result.writtenCount} 条真实经验入进化池（跳过已存在 ${result.skippedExisting} 条，零私有原文泄露）`
+          return commit(req, 'skills', { capture: { writtenCount: result.writtenCount, skippedExisting: result.skippedExisting } }, { result }, receipt)
+        }
+        case 'evolution.reflect': {
+          if (deps.runEvolutionReflect === undefined) throw mutateError('unavailable', '异步反事实反思器未配置')
+          const maxProposals = typeof args.maxProposals === 'number' && Number.isFinite(args.maxProposals)
+            ? Math.max(1, Math.min(6, Math.floor(args.maxProposals)))
+            : undefined
+          const maxBudgetUsd = typeof args.maxBudgetUsd === 'number' && Number.isFinite(args.maxBudgetUsd) && args.maxBudgetUsd > 0
+            ? args.maxBudgetUsd
+            : undefined
+          const reflect = await deps.runEvolutionReflect({
+            ...(maxProposals === undefined ? {} : { maxProposals }),
+            ...(maxBudgetUsd === undefined ? {} : { maxBudgetUsd }),
+          })
+          const receipt = reflect.llmCalled
+            ? `反事实反思完成（${reflect.model}）：分析 ${reflect.analyzedEpisodes} 条非私有样本，生成 ${reflect.proposalsCreated} 条候选（Critique 筛除 ${reflect.critiqueDroppedCount} 条，花费 \$${reflect.spentUsd.toFixed(4)}）`
+            : `未调用模型（非私有可用样本 ${reflect.analyzedEpisodes} 条，或受预算限制：${reflect.abortReason ?? '无显著对照/瓶颈'}）`
+          return commit(req, 'skills', { reflect }, { reflect }, receipt)
+        }
+        case 'evolution.sync-skills': {
+          if (deps.skills === undefined || deps.metaAssets === undefined) {
+            throw mutateError('unavailable', '技能库或演进资产图谱未配置')
+          }
+          const skillId = optionalStr(args, 'skillId')
+          const targets = skillId !== undefined
+            ? [skillId]
+            : findPromotableSkills(deps.skills, deps.metaAssets).map((s) => s.id)
+          const promoted = []
+          for (const id of targets) {
+            promoted.push(proposeSkillPromotion(deps.skills, deps.metaAssets, id, OWNER))
+          }
+          const receipt = `已将 ${promoted.length} 条活跃技能升级为演进资产候选（等待门禁评估）`
+          return commit(req, 'skills', { promoted }, { promoted }, receipt)
         }
         case 'device.confirm': {
           if (deps.devices === undefined) throw mutateError('unavailable', '设备 Digital Twin 未配置')

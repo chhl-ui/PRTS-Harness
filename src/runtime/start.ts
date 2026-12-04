@@ -34,6 +34,7 @@ import {
 } from './ephemeral-tail.ts'
 import { buildTier1SnapshotFromMemory } from './tier1-snapshot.ts'
 import { attachSkillInjection } from './skill-inject.ts'
+import { supersededSkillIdsFromMetaAssets } from './skill-meta-bridge.ts'
 import { attachEmotionInjection } from './emotion-inject.ts'
 import { attachSessionRecall } from './session-recall.ts'
 import { attachProactiveRecall } from './proactive-recall.ts'
@@ -41,6 +42,7 @@ import { attachTaskReminder } from './task-reminder.ts'
 import { attachTaskWorkbenchInjection } from './task-workbench-inject.ts'
 import { attachLoopHintInjection } from './loop-hint-inject.ts'
 import { createSubtaskTool } from './subtask.ts'
+import { createFanoutTools, type FanoutTools } from './fanout-tools.ts'
 import { createBackgroundActorPool, type BackgroundActorPool } from './background-actors.ts'
 import {
   attachExploreBoardInjection,
@@ -137,6 +139,7 @@ import {
   resolveCloudApiKey,
   resolveRouteEndpoints,
 } from './route-providers.ts'
+import { createWorkerRouteResolver } from './worker-routing.ts'
 import {
   attachMetaAssetInjection,
   enforceSentinelCanaryRollback,
@@ -163,6 +166,7 @@ import {
   setupMemoryRetrieval,
   setupMemoryScheduler,
 } from './boot/memory-runtime.ts'
+import { setupEvolutionRuntime, type EvolutionRuntimeResult } from './boot/evolution-wiring.ts'
 import { wireWakeClock } from './boot/wake-clock-wiring.ts'
 
 export interface StartRuntimeOptions {
@@ -206,6 +210,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   hybridRouter: HybridRouter
   routeController: RouteController
   evolutionScheduler?: EvolutionScheduler
+  runEvolutionReflect?: EvolutionRuntimeResult['runEvolutionReflect']
   clock?: WakeClock
   cost?: CostStore
   costCap: CostCapConfig
@@ -344,6 +349,16 @@ async function wireBootedRuntime(params: {
   let routeControllerRef: RouteController | undefined
   let ownerUiReceiptsRef: OwnerUiReceiptQueue | undefined
   let episodeRecorder: EpisodeRecorder | undefined
+  let fanoutToolsRef: FanoutTools | undefined
+  const workerRouteResolver = createWorkerRouteResolver({
+    endpoints: routeEndpoints,
+    hasCloudKey: () => getCloudApiKey() !== undefined,
+    ...(cost === undefined ? {} : { cost }),
+    ...(explorationPolicy.workerRouting === undefined ? {} : { policy: explorationPolicy.workerRouting }),
+  })
+  const onWorkerSessionRoute = (sid: string, provider: string, model: string): void => {
+    routeControllerRef?.registerSessionRoute(sid, provider, model)
+  }
 
   const explorationBlackboard = explorationStore === undefined
     ? undefined
@@ -360,6 +375,8 @@ async function wireBootedRuntime(params: {
         dataRoot: o.dataRoot,
         provider: 'deepseek-official',
         model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+        resolveWorkerRoute: workerRouteResolver,
+        onSessionRoute: onWorkerSessionRoute,
         arbiter,
         gpuMutex,
         allowedTools: policyBundle.subtaskAllowedTools,
@@ -381,6 +398,8 @@ async function wireBootedRuntime(params: {
     dataRoot: o.dataRoot,
     provider: 'deepseek-official',
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    resolveWorkerRoute: workerRouteResolver,
+    onSessionRoute: onWorkerSessionRoute,
     arbiter,
     gpuMutex,
     ...(explorationStore === undefined ? {} : { store: explorationStore }),
@@ -393,7 +412,9 @@ async function wireBootedRuntime(params: {
     gpuMutex,
     {
       isBackgroundSession: (sid) =>
-        backgroundActors.isBackgroundSession(sid) || (explorationRunner?.isExplorationSession(sid) ?? false),
+        backgroundActors.isBackgroundSession(sid)
+        || (explorationRunner?.isExplorationSession(sid) ?? false)
+        || (fanoutToolsRef?.isFanoutSession(sid) ?? false),
     },
   )
   disposables.add('hooks', () => foregroundGpuLock.dispose(), 'foregroundGpuLock')
@@ -459,6 +480,8 @@ async function wireBootedRuntime(params: {
     resolveParentTaskId: (sid) => {
       const expTask = explorationRunner?.taskIdForSession(sid)
       if (expTask !== undefined) return expTask
+      const fanTask = fanoutToolsRef?.taskIdForSession(sid)
+      if (fanTask !== undefined) return fanTask
       const bgTask = backgroundActors.taskIdForSession(sid)
       if (bgTask !== undefined) return bgTask
       if (!sid.startsWith('subtask-')) return undefined
@@ -468,9 +491,10 @@ async function wireBootedRuntime(params: {
     onBudgetExceeded: (taskId, snap) => {
       const reason = `task budget exceeded (${snap.blockedReason?.message ?? 'budget-exceeded'})`
       const expCancelled = explorationRunner?.abortTaskRuns(taskId, reason) ?? 0
+      const fanCancelled = fanoutToolsRef?.abortTaskSessions(taskId) ?? 0
       const n = backgroundActors.cancelByTask(taskId, reason)
-      if (n + expCancelled > 0) {
-        console.error(`[prts] budget exceeded for ${taskId}: cancelled ${n} background job(s), ${expCancelled} branch(es)`)
+      if (n + expCancelled + fanCancelled > 0) {
+        console.error(`[prts] budget exceeded for ${taskId}: cancelled ${n} background job(s), ${expCancelled} branch(es), ${fanCancelled} fanout(s)`)
       }
     },
     onLoopSuspected: (ev) => {
@@ -765,16 +789,41 @@ async function wireBootedRuntime(params: {
     dataRoot: o.dataRoot,
     provider: 'deepseek-official',
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    resolveWorkerRoute: workerRouteResolver,
+    onSessionRoute: onWorkerSessionRoute,
     parentTurnStartedAtMs: (sid) => ledgerHooks.turnStartedAtMs(sid),
     allowedTools: policyBundle.subtaskAllowedTools,
   })
   disposables.add('hooks', () => subtaskTool.dispose(), 'subtaskTool')
 
+  const fanoutTools = createFanoutTools(profiledTools, {
+    ctx: ctx as unknown as { get(name: string): unknown },
+    authority,
+    ledger,
+    workspace: o.workspace,
+    dataRoot: o.dataRoot,
+    provider: 'deepseek-official',
+    model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    resolveWorkerRoute: workerRouteResolver,
+    onSessionRoute: onWorkerSessionRoute,
+    arbiter,
+    gpuMutex,
+    allowedTools: policyBundle.subtaskAllowedTools,
+    parentTurnStartedAtMs: (sid) => ledgerHooks.turnStartedAtMs(sid),
+    isLocalBackend: isLocalModel,
+  })
+  fanoutToolsRef = fanoutTools
+  disposables.add('hooks', () => fanoutTools.dispose(), 'fanoutTools')
+
   const skillInjection = skills === undefined ? undefined : attachSkillInjection(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
     },
-    { store: skills, taskForSession: (sid) => ledger.taskForSession(sid) },
+    {
+      store: skills,
+      taskForSession: (sid) => ledger.taskForSession(sid),
+      ...(metaAssets === undefined ? {} : { excludeSkillIds: () => supersededSkillIdsFromMetaAssets(metaAssets) }),
+    },
   )
   if (skillInjection !== undefined) disposables.add('hooks', () => skillInjection.dispose(), 'skillInjection')
 
@@ -828,6 +877,8 @@ async function wireBootedRuntime(params: {
         dataRoot: o.dataRoot,
         provider: 'deepseek-official',
         model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+        resolveWorkerRoute: workerRouteResolver,
+        onSessionRoute: onWorkerSessionRoute,
         ...(metaAssetInjection === undefined ? {} : { metaAssetInjection }),
       })
   if (explorationTools !== undefined) {
@@ -879,7 +930,9 @@ async function wireBootedRuntime(params: {
         if (tid === undefined) return undefined
         try { return ledger.get(tid) } catch { return undefined }
       },
-      priceUsd: (u) => priceOf(u, costPrice),
+      recordUnboundSignificantTurns: true,
+      significantMinToolCalls: 3,
+      priceForSession: (sid, u) => priceOf(u, routeControllerRef?.priceForSession(sid) ?? costPrice),
       getInjectedAssetIds: (sid) => metaAssetInjection?.injectedAssetIdsForSession(sid) ?? [],
     })
   if (episodeRecorder !== undefined) {
@@ -930,6 +983,7 @@ async function wireBootedRuntime(params: {
     ...artifactTools.names,
     ...docInspectTool.names,
     ...subtaskTool.names,
+    ...fanoutTools.names,
     ...(explorationTools?.names ?? []),
   ].length
 
@@ -1194,25 +1248,20 @@ async function wireBootedRuntime(params: {
   routeControllerRef = routeController
   disposables.add('hooks', () => routeController.dispose(), 'routeController')
 
-  const evolutionScheduler = (
-    metaAssets !== undefined
-    && episodes !== undefined
-    && (process.env.PRTS_EVOLVE_SCHEDULER === 'on' || process.env.PRTS_EVOLVE_SCHEDULER === '1')
-  )
-    ? attachEvolutionScheduler({
-        metaAssets,
-        episodes,
-        ...(events === undefined ? {} : { events }),
-        gpuMutex,
-        hasActiveBackgroundWork: () =>
-          backgroundActors.hasActiveWork() || (explorationRunner?.hasActiveRun() ?? false),
-        arbiter,
-        ...(cost === undefined ? {} : { cost }),
-      })
-    : undefined
-  if (evolutionScheduler !== undefined) {
-    disposables.add('schedulers', () => evolutionScheduler.dispose(), 'evolutionScheduler')
-  }
+  const { evolutionScheduler, runEvolutionReflect } = setupEvolutionRuntime({
+    metaAssets,
+    episodes,
+    explorationStore,
+    ...(events === undefined ? {} : { events }),
+    gpuMutex,
+    arbiter,
+    ...(cost === undefined ? {} : { cost }),
+    endpoints: routeEndpoints,
+    getCloudApiKey,
+    hasActiveBackgroundWork: () =>
+      backgroundActors.hasActiveWork() || (explorationRunner?.hasActiveRun() ?? false),
+    disposables,
+  })
 
   const deferLocalColdStartProbe = isLocalModel && !startupProbe.skipped && !startupProbe.ok
   const memorySchedulerSetup = setupMemoryScheduler({
@@ -1356,6 +1405,7 @@ async function wireBootedRuntime(params: {
       ...artifactTools.names,
       ...docInspectTool.names,
       ...subtaskTool.names,
+      ...fanoutTools.names,
       ...(explorationTools?.names ?? []),
     ],
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
@@ -1363,6 +1413,7 @@ async function wireBootedRuntime(params: {
     hybridRouter,
     routeController,
     evolutionScheduler,
+    runEvolutionReflect,
     clock,
     cost,
     costCap: costGateConfig,

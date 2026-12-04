@@ -24,8 +24,11 @@ import type {
   ExplorationPhase,
   ExplorationRole,
   ExplorationRun,
+  ExplorationStrategy,
   SourceTrust,
 } from './types.ts'
+import type { WorkerProfileId } from '../runtime/worker-profiles.ts'
+import type { WorkerRouteRequest } from '../runtime/worker-routing.ts'
 
 export type PersistedBackgroundJobStatus =
   | 'queued'
@@ -76,6 +79,7 @@ interface RunRow {
   parent_session_id: string
   goal: string
   phase: ExplorationPhase
+  strategy: ExplorationStrategy | null
   budget_json: string
   spent_usd: number
   winner_branch_id: string | null
@@ -87,6 +91,11 @@ interface BranchRow {
   branch_id: string
   run_id: string
   role: ExplorationRole
+  profile: WorkerProfileId | null
+  requested_route: WorkerRouteRequest | null
+  route_target: 'local' | 'cloud' | null
+  resolved_model: string | null
+  repair_round: number | null
   session_id: string
   work_dir: string
   worktree_path: string | null
@@ -218,12 +227,21 @@ CREATE INDEX IF NOT EXISTS idx_exploration_episode_links_run ON exploration_epis
 `
 
 function ensureBranchTimingColumns(db: DatabaseSync): void {
+  const runCols = (db.prepare('PRAGMA table_info(exploration_runs)').all() as Array<{ name: string }>).map((c) => c.name)
+  if (!runCols.includes('strategy')) {
+    db.exec('ALTER TABLE exploration_runs ADD COLUMN strategy TEXT')
+  }
   const cols = (db.prepare('PRAGMA table_info(exploration_branches)').all() as Array<{ name: string }>).map((c) => c.name)
   const additions: ReadonlyArray<readonly [string, string]> = [
     ['queue_wait_ms', 'ALTER TABLE exploration_branches ADD COLUMN queue_wait_ms INTEGER'],
     ['resource_wait_ms', 'ALTER TABLE exploration_branches ADD COLUMN resource_wait_ms INTEGER'],
     ['setup_ms', 'ALTER TABLE exploration_branches ADD COLUMN setup_ms INTEGER'],
     ['execution_ms', 'ALTER TABLE exploration_branches ADD COLUMN execution_ms INTEGER'],
+    ['profile', 'ALTER TABLE exploration_branches ADD COLUMN profile TEXT'],
+    ['requested_route', 'ALTER TABLE exploration_branches ADD COLUMN requested_route TEXT'],
+    ['route_target', 'ALTER TABLE exploration_branches ADD COLUMN route_target TEXT'],
+    ['resolved_model', 'ALTER TABLE exploration_branches ADD COLUMN resolved_model TEXT'],
+    ['repair_round', 'ALTER TABLE exploration_branches ADD COLUMN repair_round INTEGER'],
   ]
   for (const [name, sql] of additions) {
     if (!cols.includes(name)) db.exec(sql)
@@ -256,6 +274,7 @@ function toRunRecord(row: RunRow): ExplorationRun {
     parentSessionId: row.parent_session_id,
     goal: row.goal,
     phase: row.phase,
+    ...(row.strategy === null ? {} : { strategy: row.strategy }),
     budget: JSON.parse(row.budget_json) as ExplorationBudgetEnvelope,
     spentUsd: row.spent_usd,
     ...(row.winner_branch_id === null ? {} : { winnerBranchId: row.winner_branch_id }),
@@ -269,6 +288,11 @@ function toBranchRecord(row: BranchRow): ExplorationBranch {
     branchId: row.branch_id,
     runId: row.run_id,
     role: row.role,
+    ...(row.profile === null ? {} : { profile: row.profile }),
+    ...(row.requested_route === null ? {} : { requestedRoute: row.requested_route }),
+    ...(row.route_target === null ? {} : { routeTarget: row.route_target }),
+    ...(row.resolved_model === null ? {} : { resolvedModel: row.resolved_model }),
+    ...(row.repair_round === null ? {} : { repairRound: row.repair_round }),
     sessionId: row.session_id,
     workDir: row.work_dir,
     ...(row.worktree_path === null ? {} : { worktreePath: row.worktree_path }),
@@ -462,14 +486,15 @@ export class ExplorationStore {
   upsertRun(run: ExplorationRun): void {
     this.db.prepare(
       `INSERT INTO exploration_runs (
-        run_id, task_id, parent_session_id, goal, phase, budget_json, spent_usd,
+        run_id, task_id, parent_session_id, goal, phase, strategy, budget_json, spent_usd,
         winner_branch_id, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
         task_id = excluded.task_id,
         parent_session_id = excluded.parent_session_id,
         goal = excluded.goal,
         phase = excluded.phase,
+        strategy = excluded.strategy,
         budget_json = excluded.budget_json,
         spent_usd = excluded.spent_usd,
         winner_branch_id = excluded.winner_branch_id,
@@ -480,6 +505,7 @@ export class ExplorationStore {
       run.parentSessionId,
       run.goal,
       run.phase,
+      run.strategy ?? null,
       JSON.stringify(run.budget),
       run.spentUsd,
       run.winnerBranchId ?? null,
@@ -516,13 +542,19 @@ export class ExplorationStore {
   upsertBranch(b: ExplorationBranch): void {
     this.db.prepare(
       `INSERT INTO exploration_branches (
-        branch_id, run_id, role, session_id, work_dir, worktree_path, angle,
+        branch_id, run_id, role, profile, requested_route, route_target, resolved_model, repair_round,
+        session_id, work_dir, worktree_path, angle,
         falsification_criterion, prompt, context_files_json, status, action_card_json,
         summary, error_code, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms,
         queue_wait_ms, resource_wait_ms, setup_ms, execution_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(branch_id) DO UPDATE SET
         role = excluded.role,
+        profile = excluded.profile,
+        requested_route = excluded.requested_route,
+        route_target = excluded.route_target,
+        resolved_model = excluded.resolved_model,
+        repair_round = excluded.repair_round,
         work_dir = excluded.work_dir,
         worktree_path = excluded.worktree_path,
         angle = excluded.angle,
@@ -544,6 +576,11 @@ export class ExplorationStore {
       b.branchId,
       b.runId,
       b.role,
+      b.profile ?? null,
+      b.requestedRoute ?? null,
+      b.routeTarget ?? null,
+      b.resolvedModel ?? null,
+      b.repairRound ?? null,
       b.sessionId,
       b.workDir,
       b.worktreePath ?? null,

@@ -36,13 +36,19 @@ import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
 import type { PersonaStore } from '../persona/index.ts'
 import type { PriestessNoteStore, SilenceBudget } from '../proactive/index.ts'
-import type { MetaAssetGraph } from '../skills/index.ts'
+import type { MetaAssetGraph, SkillStore } from '../skills/index.ts'
 import type { DeviceTwinRegistry } from '../devices/index.ts'
 import { listSelectableProfiles, readProfile, resolveProfile } from './model-profile.ts'
 import type { ClosureSentinel } from './closure-sentinel.ts'
 import { checkCostGate, startOfLocalDay, type CostCapConfig } from '../cost/gate.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { KbStore } from '../kb/index.ts'
+import type { EpisodeStore } from './episode-recorder.ts'
+import { listPrivateCaptureCandidates } from './episode-sanitize.ts'
+import { DEFAULT_EVOLUTION_MONTHLY_CAP_USD, type EvolutionScheduler } from './evolution-scheduler.ts'
+import { startOfLocalMonth } from './hybrid-router.ts'
+import { auditMetaAssetImpact } from './rsi-diagnosis.ts'
+import { findPromotableSkills } from './skill-meta-bridge.ts'
 import { buildTrialReport } from './trial-report.ts'
 import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
 import type { RouteController } from './route-controller.ts'
@@ -96,6 +102,10 @@ export interface OwnerQueryDeps {
   explorationStore?: Pick<ExplorationStore, 'listBoardEntries'>
   /** S2 云端 / 本地混合路由控制器（只读快照）。 */
   routeController?: Pick<RouteController, 'snapshot'>
+  /** RSI 黑匣子、旧技能库与空闲调度器（只读汇总 `evolution`）。 */
+  episodes?: EpisodeStore
+  skills?: SkillStore
+  evolutionScheduler?: Pick<EvolutionScheduler, 'stats'>
 }
 
 const CONTINUITY_OPEN_PHASES: ReadonlySet<string> = new Set([
@@ -406,6 +416,43 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
         }
         return Promise.resolve(queryResultPush(id, req.what, {
           assets: deps.metaAssets.list(),
+        }))
+      }
+      case 'evolution': {
+        const nowMs = Date.now()
+        let monthlySpentUsd = 0
+        if (deps.cost !== undefined) {
+          try {
+            monthlySpentUsd = deps.cost.summary({
+              sinceMs: startOfLocalMonth(nowMs),
+              capUsd: DEFAULT_EVOLUTION_MONTHLY_CAP_USD,
+            }).totalUsd
+          } catch { monthlySpentUsd = 0 }
+        }
+        const pendingCaptures = deps.episodes === undefined
+          ? []
+          : listPrivateCaptureCandidates({ source: deps.episodes, target: deps.episodes, limit: 30 })
+        const impactAudit = deps.metaAssets !== undefined && deps.episodes !== undefined
+          ? auditMetaAssetImpact(deps.metaAssets.list(), deps.episodes.list({ excludePrivate: true, limit: 500 }))
+          : { totalAssets: 0, totalAnalyzedEpisodes: 0, entries: [] }
+        const promotableSkills = deps.skills !== undefined && deps.metaAssets !== undefined
+          ? findPromotableSkills(deps.skills, deps.metaAssets)
+          : []
+        const counts = deps.episodes === undefined
+          ? { privateEpisodes: 0, syntheticEpisodes: 0, benchmarkEpisodes: 0 }
+          : {
+              privateEpisodes: deps.episodes.count({ privacyTiers: ['private'] }),
+              syntheticEpisodes: deps.episodes.count({ privacyTiers: ['synthetic'] }),
+              benchmarkEpisodes: deps.episodes.count({ privacyTiers: ['benchmark'] }),
+            }
+        return Promise.resolve(queryResultPush(id, req.what, {
+          scheduler: deps.evolutionScheduler?.stats() ?? null,
+          monthlySpentUsd,
+          monthlyCapUsd: DEFAULT_EVOLUTION_MONTHLY_CAP_USD,
+          pendingCaptures,
+          impactAudit,
+          promotableSkills,
+          counts,
         }))
       }
       case 'devices': {

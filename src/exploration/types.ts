@@ -5,8 +5,11 @@
  */
 import type { ReproCapsule, TaskId } from '../ledger/index.ts'
 import type { BackgroundActionCard } from '../runtime/background-actors.ts'
+import type { WorkerProfileId } from '../runtime/worker-profiles.ts'
+import type { WorkerRouteRequest } from '../runtime/worker-routing.ts'
 
 export type ExplorationRole = 'scout' | 'deep' | 'verify'
+export type ExplorationStrategy = 'funnel' | 'race'
 export type ExplorationPhase = 'scout' | 'deep' | 'converge' | 'done' | 'cancelled' | 'interrupted'
 export type BranchStatus = 'queued' | 'running' | 'blocked' | 'interrupted' | 'completed' | 'failed' | 'pruned'
 export type BoardEntryKind = 'hypothesis' | 'finding' | 'dead_end' | 'artifact_candidate' | 'question_for_owner'
@@ -31,6 +34,10 @@ export interface ExplorationBudgetEnvelope {
 export interface BranchSpec {
   branchId?: string
   role: 'scout' | 'deep'
+  /** 可选专才角色蓝图（默认 scout->researcher, deep->analyst）。 */
+  profile?: WorkerProfileId
+  /** 可选路由偏好（auto / local / cloud）。 */
+  route?: WorkerRouteRequest
   /** 互斥探索轴，防止同质化伪发散。 */
   angle: string
   /** 明确证伪条件，满足即写 dead_end 退出。 */
@@ -61,6 +68,7 @@ export interface ExplorationRun {
   parentSessionId: string
   goal: string
   phase: ExplorationPhase
+  strategy?: ExplorationStrategy
   budget: ExplorationBudgetEnvelope
   spentUsd: number
   winnerBranchId?: string
@@ -72,6 +80,11 @@ export interface ExplorationBranch {
   branchId: string
   runId: string
   role: ExplorationRole
+  profile?: WorkerProfileId
+  requestedRoute?: WorkerRouteRequest
+  routeTarget?: 'local' | 'cloud'
+  resolvedModel?: string
+  repairRound?: number
   sessionId: string
   workDir: string
   worktreePath?: string

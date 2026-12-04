@@ -22,6 +22,7 @@ import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from './agent-turn.
 import { prematerializeLocalWriteGrant } from '../sandbox/workspace-acl.ts'
 import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
 import { createWorkerAgent, type WorkerAgentsService } from './worker-agent.ts'
+import type { WorkerRouteResolver } from './worker-routing.ts'
 
 export interface SubtaskPlan {
   /** 规范化后的 taskId（已过白名单）。 */
@@ -155,6 +156,8 @@ export interface SpawnSubtaskDeps {
   parentSessionId: string
   provider: string
   model: string
+  resolveWorkerRoute?: WorkerRouteResolver
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   /** 等子会话收敛的上限，默认由 `resolveSubtaskTimeoutMs` 计算。 */
   timeoutMs?: number
   /** 读取父会话当前回合起点，用于按剩余预算裁剪子任务超时。 */
@@ -307,15 +310,22 @@ export async function spawnSubtask(
   }
   let handle: AgentHandleLike
   try {
+    const resolvedRoute = deps.resolveWorkerRoute?.({
+      profile: mode === 'verify' ? 'verifier' : 'analyst',
+      role: mode === 'verify' ? 'verify' : 'general',
+    })
     handle = await createWorkerAgent({
       agents,
       sessionId: plan.sessionId,
       cwd: plan.dir,
       parentSessionId: deps.parentSessionId,
-      provider: deps.provider,
-      model: deps.model,
+      provider: resolvedRoute?.provider ?? deps.provider,
+      model: resolvedRoute?.model ?? deps.model,
       allowedTools: deps.allowedTools,
       role: mode === 'verify' ? 'verify' : 'general',
+      profile: mode === 'verify' ? 'verifier' : 'analyst',
+      ...(resolvedRoute?.reasoningEffort === undefined ? {} : { reasoningEffort: resolvedRoute.reasoningEffort }),
+      ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
     })
   } catch (error) {
     deps.authority.releaseSession(plan.sessionId)

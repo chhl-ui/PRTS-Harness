@@ -8,6 +8,13 @@
 import type { MetaAssetGraph, MetaAssetProposal } from './meta-graph.ts'
 
 export type ExplorationTriggerMode = 'manual' | 'on-stuck' | 'adaptive'
+export type WorkerRoutePolicyChoice = 'auto' | 'local' | 'cloud'
+
+export interface WorkerRoutingPolicyConfig {
+  scout: WorkerRoutePolicyChoice
+  deep: WorkerRoutePolicyChoice
+  verifier: WorkerRoutePolicyChoice
+}
 
 export interface ExplorationPolicyConfig {
   triggerMode: ExplorationTriggerMode
@@ -17,11 +24,15 @@ export interface ExplorationPolicyConfig {
   maxDeepBranches: number
   /** L0 硬边界：1..2（保护单卡显存） */
   localMaxConcurrent: number
+  /** L0 硬边界：1..5（云端 API 并发上限） */
+  cloudMaxConcurrent?: number
   /** L0 硬边界：64..1024，且 <= localThinkingBudget.explore */
   scoutThinkingBudget: number
   /** L0 硬边界：100..800 */
   boardInjectMaxTokens: number
   autoPruneOnLoop: boolean
+  /** 按角色路由策略（auto / local / cloud）。 */
+  workerRouting?: WorkerRoutingPolicyConfig
 }
 
 export interface PolicyBundle {
@@ -84,6 +95,7 @@ export const DEFAULT_EXPLORATION_POLICY: ExplorationPolicyConfig = {
   maxScoutBranches: 3,
   maxDeepBranches: 2,
   localMaxConcurrent: 1,
+  cloudMaxConcurrent: 3,
   scoutThinkingBudget: 384,
   boardInjectMaxTokens: 500,
   autoPruneOnLoop: true,
@@ -219,6 +231,9 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
       const maxScoutBranches = clampInt(re.maxScoutBranches, DEFAULT_EXPLORATION_POLICY.maxScoutBranches, 1, 4, 'exploration.maxScoutBranches', clamped)
       const maxDeepBranches = clampInt(re.maxDeepBranches, DEFAULT_EXPLORATION_POLICY.maxDeepBranches, 1, 3, 'exploration.maxDeepBranches', clamped)
       const localMaxConcurrent = clampInt(re.localMaxConcurrent, DEFAULT_EXPLORATION_POLICY.localMaxConcurrent, 1, 2, 'exploration.localMaxConcurrent', clamped)
+      const cloudMaxConcurrent = re.cloudMaxConcurrent === undefined
+        ? undefined
+        : clampInt(re.cloudMaxConcurrent, DEFAULT_EXPLORATION_POLICY.cloudMaxConcurrent ?? 3, 1, 5, 'exploration.cloudMaxConcurrent', clamped)
       let scoutThinkingBudget = clampInt(re.scoutThinkingBudget, DEFAULT_EXPLORATION_POLICY.scoutThinkingBudget, 64, 1024, 'exploration.scoutThinkingBudget', clamped)
       if (scoutThinkingBudget > explore) {
         clamped.push(`exploration.scoutThinkingBudget:${scoutThinkingBudget}->${explore}(<=explore)`)
@@ -230,14 +245,35 @@ export function validateAndClampPolicyBundle(raw: unknown): { bundle: PolicyBund
         if (typeof re.autoPruneOnLoop === 'boolean') autoPruneOnLoop = re.autoPruneOnLoop
         else clamped.push('exploration.autoPruneOnLoop:invalid->true')
       }
+      let workerRouting: WorkerRoutingPolicyConfig | undefined
+      if (re.workerRouting !== undefined) {
+        if (re.workerRouting === null || typeof re.workerRouting !== 'object' || Array.isArray(re.workerRouting)) {
+          clamped.push('exploration.workerRouting:invalid->auto')
+          workerRouting = { scout: 'auto', deep: 'auto', verifier: 'auto' }
+        } else {
+          const wr = re.workerRouting as Record<string, unknown>
+          const normRoute = (val: unknown, key: string): WorkerRoutePolicyChoice => {
+            if (val === 'auto' || val === 'local' || val === 'cloud') return val
+            if (val !== undefined) clamped.push(`exploration.workerRouting.${key}:${String(val)}->auto`)
+            return 'auto'
+          }
+          workerRouting = {
+            scout: normRoute(wr.scout, 'scout'),
+            deep: normRoute(wr.deep, 'deep'),
+            verifier: normRoute(wr.verifier, 'verifier'),
+          }
+        }
+      }
       exploration = {
         triggerMode,
         maxScoutBranches,
         maxDeepBranches,
         localMaxConcurrent,
+        ...(cloudMaxConcurrent === undefined ? {} : { cloudMaxConcurrent }),
         scoutThinkingBudget,
         boardInjectMaxTokens,
         autoPruneOnLoop,
+        ...(workerRouting === undefined ? {} : { workerRouting }),
       }
     }
   }

@@ -67,6 +67,8 @@ export interface SkillInjectionDeps {
    * 处理：offer 照记（计入提供次数），只是不参与归因，匹配也只用用户消息。
    */
   taskForSession?: (sessionId: string) => SkillTaskContext | undefined
+  /** 已被活跃 `MetaAssetGraph` 资产取代的旧技能 ID（抑制重复注入）。 */
+  excludeSkillIds?: () => ReadonlySet<string>
 }
 
 export interface SkillInjection {
@@ -232,10 +234,11 @@ export function attachSkillInjection(hookCtx: HookContext, deps: SkillInjectionD
       if (queryTokens.size === 0) return decision
       const dedupKey = `${sessionId}\u0000${taskId ?? ''}`
       const seen = injected.get(dedupKey) ?? new Set<string>()
+      const excluded = deps.excludeSkillIds?.() ?? new Set<string>()
       const ranked = deps.store
         .list({ phase: 'active' })
         .map((s) => ({ s, score: score(queryTokens, s) }))
-        .filter((x) => x.score >= minScore && !seen.has(x.s.id))
+        .filter((x) => x.score >= minScore && !seen.has(x.s.id) && !excluded.has(x.s.id))
         .sort((a, b) => b.score - a.score)
         .slice(0, limit)
         .map((x) => x.s)

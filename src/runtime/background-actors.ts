@@ -32,6 +32,7 @@ import {
   type WorkerAgentHandle,
   type WorkerAgentsService,
 } from './worker-agent.ts'
+import type { WorkerRouteResolver } from './worker-routing.ts'
 
 export type BackgroundActionCard = Omit<ActionCardPush, 'type'>
 
@@ -93,6 +94,8 @@ export interface BackgroundActorPoolDeps {
   dataRoot: string
   provider: string
   model: string
+  resolveWorkerRoute?: WorkerRouteResolver
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   /** 最大并发后台 Actor 数，默认 2。 */
   maxConcurrent?: number
   arbiter?: CostArbiter
@@ -328,8 +331,18 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
         return
       }
 
+      const resolvedRoute = deps.resolveWorkerRoute?.({
+        profile: 'analyst',
+        role: 'background',
+      }) ?? {
+        target: 'local' as const,
+        provider: deps.provider,
+        model: deps.model,
+        isLocal: true,
+        reason: 'background-default',
+      }
       const resourceResult = await acquireWorkerResources({
-        ...(deps.gpuMutex === undefined ? {} : { gpuMutex: deps.gpuMutex }),
+        ...(resolvedRoute.isLocal && deps.gpuMutex !== undefined ? { gpuMutex: deps.gpuMutex } : {}),
         ...(deps.arbiter === undefined ? {} : { arbiter: deps.arbiter }),
         lane: 'background-task',
         label: entry.jobId,
@@ -381,10 +394,13 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
         handle = await resumeWorkerAgent({
           agents,
           sessionId: entry.sessionId,
-          provider: deps.provider,
-          model: deps.model,
+          provider: resolvedRoute.provider,
+          model: resolvedRoute.model,
           allowedTools: deps.allowedTools,
           role: 'background',
+          profile: 'analyst',
+          ...(resolvedRoute.reasoningEffort === undefined ? {} : { reasoningEffort: resolvedRoute.reasoningEffort }),
+          ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
         })
       } else {
         handle = await createWorkerAgent({
@@ -392,10 +408,13 @@ export function createBackgroundActorPool(deps: BackgroundActorPoolDeps): Backgr
           sessionId: entry.sessionId,
           cwd: plan.dir,
           parentSessionId: entry.parentSessionId,
-          provider: deps.provider,
-          model: deps.model,
+          provider: resolvedRoute.provider,
+          model: resolvedRoute.model,
           allowedTools: deps.allowedTools,
           role: 'background',
+          profile: 'analyst',
+          ...(resolvedRoute.reasoningEffort === undefined ? {} : { reasoningEffort: resolvedRoute.reasoningEffort }),
+          ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
         })
       }
 

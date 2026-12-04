@@ -93,6 +93,7 @@ export type QueryWhat =
   | 'runs'
   | 'continuity'
   | 'transcript'
+  | 'evolution'
 
 export interface QueryArgs {
   /** `what='memory'` 必填、`what='kb'` 可选：检索词。 */
@@ -130,6 +131,9 @@ export type OwnerMutateOp =
   | 'asset.approve'
   | 'asset.rollback'
   | 'asset.sweep'
+  | 'evolution.capture'
+  | 'evolution.reflect'
+  | 'evolution.sync-skills'
   | 'device.confirm'
   | 'device.safe-reset'
   | 'model.select'

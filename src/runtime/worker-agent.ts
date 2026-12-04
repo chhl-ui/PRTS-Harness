@@ -7,6 +7,7 @@
  * - `origin: 'subagent'` 与 `delegationDepth: 1`
  */
 import { applySubtaskToolPolicy, resolveSubtaskReasoningEffort } from './subtask.ts'
+import type { WorkerProfileId } from './worker-profiles.ts'
 
 export type WorkerRole = 'general' | 'verify' | 'background' | 'scout' | 'deep'
 
@@ -36,8 +37,10 @@ export interface CreateWorkerAgentOptions {
   model: string
   allowedTools?: readonly string[]
   role?: WorkerRole
+  profile?: WorkerProfileId
   reasoningEffort?: string
   env?: NodeJS.ProcessEnv
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
 }
 
 export interface ResumeWorkerAgentOptions {
@@ -47,16 +50,22 @@ export interface ResumeWorkerAgentOptions {
   model: string
   allowedTools?: readonly string[]
   role?: WorkerRole
+  profile?: WorkerProfileId
   reasoningEffort?: string
   env?: NodeJS.ProcessEnv
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
 }
 
 function resolveWorkerEffort(
-  _role: WorkerRole | undefined,
+  role: WorkerRole | undefined,
+  profile: WorkerProfileId | undefined,
   explicit: string | undefined,
   env: NodeJS.ProcessEnv | undefined,
 ): string | undefined {
   if (explicit !== undefined) return explicit
+  if (profile === 'researcher' || role === 'scout') {
+    return resolveSubtaskReasoningEffort(env)
+  }
   return resolveSubtaskReasoningEffort(env)
 }
 
@@ -71,8 +80,9 @@ function buildWorkerSetup(
 }
 
 export async function createWorkerAgent(opts: CreateWorkerAgentOptions): Promise<WorkerAgentHandle> {
-  const effort = resolveWorkerEffort(opts.role, opts.reasoningEffort, opts.env)
+  const effort = resolveWorkerEffort(opts.role, opts.profile, opts.reasoningEffort, opts.env)
   const setup = buildWorkerSetup(opts.allowedTools, opts.env)
+  opts.onSessionRoute?.(opts.sessionId, opts.provider, opts.model)
   return opts.agents.create({
     sessionId: opts.sessionId,
     meta: {
@@ -94,8 +104,9 @@ export async function resumeWorkerAgent(opts: ResumeWorkerAgentOptions): Promise
   if (typeof opts.agents.resume !== 'function') {
     throw new Error('worker-agent: agents.resume is unavailable')
   }
-  const effort = resolveWorkerEffort(opts.role, opts.reasoningEffort, opts.env)
+  const effort = resolveWorkerEffort(opts.role, opts.profile, opts.reasoningEffort, opts.env)
   const setup = buildWorkerSetup(opts.allowedTools, opts.env)
+  opts.onSessionRoute?.(opts.sessionId, opts.provider, opts.model)
   return opts.agents.resume({
     resumeSessionId: opts.sessionId,
     agentOptions: {

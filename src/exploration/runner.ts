@@ -27,6 +27,9 @@ import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { ensureSubtaskDir, planSubtask, TASK_ID } from '../runtime/subtask.ts'
 import type { SuspectEvent } from '../runtime/tool-loop-guard.ts'
 import { createWorkerAgent, type WorkerAgentHandle, type WorkerAgentsService } from '../runtime/worker-agent.ts'
+import { resolveProfileAllowedTools, resolveWorkerProfile } from '../runtime/worker-profiles.ts'
+import type { WorkerRouteResolver } from '../runtime/worker-routing.ts'
+import { buildRepairInstruction, listRaceSiblingsToPrune } from './orchestrator.ts'
 import { L0_SAFE_SUBTASK_TOOLS, type ExplorationPolicyConfig } from '../skills/policy-bundle.ts'
 import type { ExplorationBlackboard } from './blackboard.ts'
 import type { ExplorationStore } from './store.ts'
@@ -60,6 +63,7 @@ export interface StartExplorationRunInput {
   parentSessionId: string
   goal: string
   phase?: 'scout' | 'deep'
+  strategy?: 'funnel' | 'race'
   branches: readonly BranchSpec[]
   budget?: Partial<ExplorationBudgetEnvelope>
   runId?: string
@@ -150,6 +154,8 @@ export interface ExplorationRunnerDeps {
   dataRoot: string
   provider: string
   model: string
+  resolveWorkerRoute?: WorkerRouteResolver
+  onSessionRoute?: (sessionId: string, provider: string, model: string) => void
   arbiter?: CostArbiter
   gpuMutex?: LocalGpuMutex
   /** Deep 分支基础工具集（会与 L0_SAFE_SUBTASK_TOOLS 取交集并追加黑板工具）。 */
@@ -185,6 +191,12 @@ export interface ExplorationRunner {
   addBranches(runId: string, branches: readonly BranchSpec[], nextPhase?: 'scout' | 'deep'): ExplorationBranch[]
   steerBranch(runId: string, branchId: string, instruction: string, opts?: { actor?: 'owner' | 'lead' }): SteerBranchResult
   pruneBranch(runId: string, branchId: string, reason?: string): ExplorationBranch
+  repairBranch(
+    runId: string,
+    branchId: string,
+    feedback: string,
+    timeoutMs?: number,
+  ): Promise<{ ok: boolean; summary: string; artifactPaths?: string[] }>
   cleanupBranchWorktree(runId: string, branchId: string): { removed: boolean; diff?: WorktreeDiffSnapshot }
   abortTaskRuns(taskId: TaskId, reason?: string): number
   waitForRun(runId: string, opts?: { timeoutMs?: number }): Promise<RunStatusSnapshot>
@@ -888,8 +900,32 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       }
 
       live.branch.queueWaitMs = Math.max(0, admittedAtMs - branch.createdAtMs)
+      const activeOrQueuedCount = Math.max(
+        1,
+        deps.store.listBranches(run.runId).filter((b) => b.status === 'queued' || b.status === 'running').length,
+      )
+      const resolvedRoute = deps.resolveWorkerRoute !== undefined
+        ? deps.resolveWorkerRoute({
+            profile: branch.profile,
+            role: branch.role === 'scout' ? 'scout' : 'deep',
+            requestedRoute: branch.requestedRoute,
+            concurrencyHint: activeOrQueuedCount,
+          })
+        : {
+            target: (deps.isLocalBackend === true ? 'local' : 'cloud') as 'local' | 'cloud',
+            provider: deps.provider,
+            model: deps.model,
+            isLocal: deps.isLocalBackend === true,
+            reason: 'runner-default',
+          }
+      live.branch.routeTarget = resolvedRoute.target
+      live.branch.resolvedModel = resolvedRoute.model
+
+      const shouldUseGpuMutex = deps.resolveWorkerRoute !== undefined
+        ? (resolvedRoute.isLocal && deps.gpuMutex !== undefined)
+        : (deps.gpuMutex !== undefined)
       const resourceResult = await acquireWorkerResources({
-        ...(deps.gpuMutex === undefined ? {} : { gpuMutex: deps.gpuMutex }),
+        ...(shouldUseGpuMutex ? { gpuMutex: deps.gpuMutex } : {}),
         ...(deps.arbiter === undefined ? {} : { arbiter: deps.arbiter }),
         lane: 'background-task',
         label: `exp:${branch.branchId}`,
@@ -965,19 +1001,28 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         deps.authority.registerSessionRoots(branch.sessionId, [branch.workDir], run.parentSessionId)
       }
 
-      const allowedTools = branch.role === 'scout'
+      const workerProfile = resolveWorkerProfile({
+        profile: branch.profile,
+        role: branch.role === 'scout' ? 'scout' : 'deep',
+      })
+      const allowedTools = branch.role === 'scout' && branch.profile === undefined
         ? [...SCOUT_ALLOWED_TOOLS]
-        : resolveDeepAllowedTools()
+        : branch.profile !== undefined
+          ? resolveProfileAllowedTools(workerProfile, deps.allowedTools)
+          : resolveDeepAllowedTools()
 
       handle = await createWorkerAgent({
         agents,
         sessionId: branch.sessionId,
         cwd: branch.role === 'scout' ? deps.workspace : branch.workDir,
         parentSessionId: run.parentSessionId,
-        provider: deps.provider,
-        model: deps.model,
+        provider: resolvedRoute.provider,
+        model: resolvedRoute.model,
         allowedTools,
         role: branch.role === 'scout' ? 'scout' : 'deep',
+        profile: workerProfile.id,
+        ...(resolvedRoute.reasoningEffort === undefined ? {} : { reasoningEffort: resolvedRoute.reasoningEffort }),
+        ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
       })
       live.handle = handle
       live.branch.setupMs = Math.max(0, Date.now() - setupStartedAtMs)
@@ -1084,6 +1129,38 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       live.branch.status = 'completed'
       live.branch.finishedAtMs = Date.now()
       live.branch.updatedAtMs = live.branch.finishedAtMs
+      if (run.strategy === 'race' && live.branch.role === 'deep') {
+        const hasDeliverable = deps.store.listBoardEntries(run.runId, { limit: 200 }).some(
+          (e) => e.branchId === live.branch.branchId
+            && (e.kind === 'artifact_candidate' || (e.kind === 'finding' && e.evidenceRefs.length > 0)),
+        )
+        if (hasDeliverable) {
+          for (const sibling of listRaceSiblingsToPrune(deps.store, run.runId, live.branch.branchId)) {
+            const sibLive = liveBranches.get(sibling.sessionId)
+            const nowPrune = Date.now()
+            if (sibLive !== undefined) {
+              sibLive.stoppedEarly = true
+              sibLive.branch.status = 'pruned'
+              sibLive.branch.errorCode = `race-winner-settled:${live.branch.branchId}`
+              sibLive.branch.finishedAtMs = nowPrune
+              sibLive.branch.updatedAtMs = nowPrune
+              try { sibLive.handle?.agent.cancel?.({ kind: 'system' }) } catch { /* ignore */ }
+              sibLive.abortController.abort(new Error(`race-winner-settled:${live.branch.branchId}`))
+              sibLive.signalStop?.()
+              deps.store.upsertBranch(sibLive.branch)
+            } else {
+              deps.store.upsertBranch({
+                ...sibling,
+                status: 'pruned',
+                errorCode: `race-winner-settled:${live.branch.branchId}`,
+                finishedAtMs: nowPrune,
+                updatedAtMs: nowPrune,
+              })
+            }
+          }
+          emitProgress(run.runId, true)
+        }
+      }
     } catch (error) {
       if (live.branch.status !== 'blocked' && live.branch.status !== 'pruned' && live.branch.status !== 'failed') {
         live.branch.status = 'failed'
@@ -1211,6 +1288,8 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         branchId,
         runId: run.runId,
         role: spec.role,
+        ...(spec.profile === undefined ? {} : { profile: spec.profile }),
+        ...(spec.route === undefined ? {} : { requestedRoute: spec.route }),
         sessionId: plan.sessionId,
         workDir: plan.dir,
         ...(worktreePath === undefined ? {} : { worktreePath }),
@@ -1250,12 +1329,26 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       }
 
       const rawBudget = input.budget ?? {}
+      const anyCloudBranch = deps.resolveWorkerRoute !== undefined && input.branches.some((b) => {
+        const r = deps.resolveWorkerRoute!({
+          profile: b.profile,
+          role: b.role,
+          requestedRoute: b.route,
+          concurrencyHint: input.branches.length,
+        })
+        return !r.isLocal
+      })
       const effectiveBudgetInput: Partial<ExplorationBudgetEnvelope> =
-        deps.isLocalBackend === true && rawBudget.maxConcurrent === undefined && deps.policy !== undefined
-          ? { ...rawBudget, maxConcurrent: deps.policy.localMaxConcurrent }
+        rawBudget.maxConcurrent === undefined && deps.policy !== undefined
+          ? {
+              ...rawBudget,
+              maxConcurrent: anyCloudBranch
+                ? (deps.policy.cloudMaxConcurrent ?? 3)
+                : (deps.isLocalBackend === true ? deps.policy.localMaxConcurrent : 3),
+            }
           : rawBudget
       const budget = clampExplorationBudget(effectiveBudgetInput, {
-        isLocal: deps.isLocalBackend,
+        isLocal: deps.isLocalBackend && !anyCloudBranch,
         maxTaskBudgetUsd: task.budget.maxCostUsd,
       })
       if (rawBudget.branchTimeoutMs === undefined && deps.timeoutMs !== undefined) {
@@ -1272,6 +1365,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         parentSessionId: input.parentSessionId,
         goal: input.goal.trim(),
         phase: input.phase ?? (input.branches.every((b) => b.role === 'scout') ? 'scout' : 'deep'),
+        ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
         budget,
         spentUsd: 0,
         createdAtMs: nowMs,
@@ -1365,6 +1459,129 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       }
 
       throw new Error(`exploration-runner: branch ${branchId} is '${branch.status}' with no live handle`)
+    },
+
+    async repairBranch(
+      runId: string,
+      branchId: string,
+      feedback: string,
+      timeoutMs?: number,
+    ): Promise<{ ok: boolean; summary: string; artifactPaths?: string[] }> {
+      if (disposed) throw new Error('exploration-runner: disposed')
+      const run = deps.store.getRun(runId)
+      if (run === undefined) throw new Error(`exploration-runner: unknown run ${runId}`)
+      const branch = deps.store.getBranch(branchId)
+      if (branch === undefined || branch.runId !== runId) {
+        throw new Error(`exploration-runner: branch ${branchId} not found in run ${runId}`)
+      }
+      const agents = deps.ctx.get('agents') as WorkerAgentsService | undefined
+      if (agents === undefined) {
+        throw new Error('exploration-runner: agents service unavailable')
+      }
+      const repairRound = (branch.repairRound ?? 0) + 1
+      const repairSessionId = `${branch.sessionId}-r${repairRound}`
+      const wallDeadlineMs = Math.min(
+        run.createdAtMs + run.budget.maxWallMs,
+        Date.now() + (timeoutMs ?? defaultBranchTimeoutMs),
+      )
+      const resolvedRoute = deps.resolveWorkerRoute !== undefined
+        ? deps.resolveWorkerRoute({
+            profile: branch.profile,
+            role: branch.role === 'scout' ? 'scout' : 'deep',
+            requestedRoute: branch.requestedRoute,
+          })
+        : {
+            target: (deps.isLocalBackend === true ? 'local' : 'cloud') as 'local' | 'cloud',
+            provider: deps.provider,
+            model: deps.model,
+            isLocal: deps.isLocalBackend === true,
+            reason: 'repair-default',
+          }
+      const shouldUseGpuMutex = deps.resolveWorkerRoute !== undefined
+        ? (resolvedRoute.isLocal && deps.gpuMutex !== undefined)
+        : (deps.gpuMutex !== undefined)
+      const resAcq = await acquireWorkerResources({
+        ...(shouldUseGpuMutex ? { gpuMutex: deps.gpuMutex } : {}),
+        ...(deps.arbiter === undefined ? {} : { arbiter: deps.arbiter }),
+        lane: 'background-task',
+        label: `exp-repair:${branchId}`,
+        wallDeadlineMs,
+      })
+      if (!resAcq.ok) {
+        return { ok: false, summary: resAcq.message }
+      }
+      const lease = resAcq.lease
+      let handle: WorkerAgentHandle | undefined
+      try {
+        if (!deps.authority.hasSessionScope(repairSessionId)) {
+          deps.authority.registerSessionRoots(repairSessionId, [branch.workDir], run.parentSessionId)
+        }
+        const workerProfile = resolveWorkerProfile({
+          profile: branch.profile,
+          role: branch.role === 'scout' ? 'scout' : 'deep',
+        })
+        const allowedTools = branch.role === 'scout' && branch.profile === undefined
+          ? [...SCOUT_ALLOWED_TOOLS]
+          : branch.profile !== undefined
+            ? resolveProfileAllowedTools(workerProfile, deps.allowedTools)
+            : resolveDeepAllowedTools()
+
+        sessionToBranchId.set(repairSessionId, branch.branchId)
+        sessionToRunId.set(repairSessionId, run.runId)
+        sessionToTaskId.set(repairSessionId, run.taskId)
+
+        handle = await createWorkerAgent({
+          agents,
+          sessionId: repairSessionId,
+          cwd: branch.workDir,
+          parentSessionId: run.parentSessionId,
+          provider: resolvedRoute.provider,
+          model: resolvedRoute.model,
+          allowedTools,
+          role: branch.role === 'scout' ? 'scout' : 'deep',
+          profile: workerProfile.id,
+          ...(resolvedRoute.reasoningEffort === undefined ? {} : { reasoningEffort: resolvedRoute.reasoningEffort }),
+          ...(deps.onSessionRoute === undefined ? {} : { onSessionRoute: deps.onSessionRoute }),
+        })
+
+        const repairPrompt = buildRepairInstruction(branch, feedback)
+        await Promise.resolve(handle.agent.followup(createUserMessage({
+          content: [{ type: 'text', text: repairPrompt }],
+          source: { kind: 'user' },
+        })))
+
+        const settled = await waitIdle(handle.agent, Math.max(5_000, wallDeadlineMs - Date.now()))
+        const summary = settled ? await readSummaryBestEffort(repairSessionId, new AbortController().signal) : 'repair timeout'
+        const updated: ExplorationBranch = {
+          ...branch,
+          repairRound,
+          summary: summary || branch.summary,
+          updatedAtMs: Date.now(),
+        }
+        deps.store.upsertBranch(updated)
+        const epId = deps.lastEpisodeIdForSession?.(repairSessionId)
+        if (epId !== undefined && epId.trim() !== '') {
+          const prevEpId = deps.lastEpisodeIdForSession?.(branch.sessionId)
+          try {
+            deps.store.linkEpisode({
+              episodeId: epId,
+              runId: run.runId,
+              branchId: branch.branchId,
+              branchRole: branch.role,
+              branchOutcome: settled ? 'completed' : 'failed',
+              ...(prevEpId === undefined ? {} : { contrastWinnerEpisodeId: prevEpId }),
+              createdAtMs: Date.now(),
+            })
+          } catch { /* ignore */ }
+        }
+        return { ok: settled, summary }
+      } finally {
+        if (handle !== undefined) {
+          try { await handle.dispose() } catch { /* ignore */ }
+        }
+        safeReleaseSession(repairSessionId)
+        lease.release()
+      }
     },
 
     pruneBranch(runId: string, branchId: string, reason = 'pruned-by-owner-or-lead'): ExplorationBranch {

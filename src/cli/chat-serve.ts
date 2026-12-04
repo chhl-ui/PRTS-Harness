@@ -212,6 +212,9 @@ handleQuery = createOwnerQuery({
   backgroundActors: app.backgroundActors,
   ...(app.explorationRunner === undefined ? {} : { explorationRunner: app.explorationRunner }),
   ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
+  ...(app.episodes === undefined ? {} : { episodes: app.episodes }),
+  ...(app.skills === undefined ? {} : { skills: app.skills }),
+  ...(app.evolutionScheduler === undefined ? {} : { evolutionScheduler: app.evolutionScheduler }),
   routeController: app.routeController,
 })
 handleMutate = createOwnerMutate({
@@ -232,6 +235,8 @@ handleMutate = createOwnerMutate({
   ...(app.explorationStore === undefined ? {} : { explorationStore: app.explorationStore }),
   ...(app.metaAssetInjection === undefined ? {} : { metaAssetInjection: app.metaAssetInjection }),
   ...(app.episodeRecorder === undefined ? {} : { episodeRecorder: app.episodeRecorder }),
+  ...(app.episodes === undefined ? {} : { episodes: app.episodes }),
+  ...(app.runEvolutionReflect === undefined ? {} : { runEvolutionReflect: app.runEvolutionReflect }),
   routeController: app.routeController,
   workspace,
   dataRoot,

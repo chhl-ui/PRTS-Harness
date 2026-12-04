@@ -96,7 +96,7 @@ test('TP2 createProfiledToolRegistry 包装行为与 full 逃生开关', () => {
   assert.equal(registered[1]!.when!({}), true)
 })
 
-test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 动态切换且 toolNames 维持 44', { skip: !WIN, timeout: 180000 }, async () => {
+test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 动态切换且 toolNames 维持 45', { skip: !WIN, timeout: 180000 }, async () => {
   const t = makeTmp('prts-tp3-')
   const dataRoot = join(t.dir, 'data')
   const ws = join(t.dir, 'ws')
@@ -115,7 +115,7 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
       mode: 'normal',
       patches: [{ id: 'llm-deepseek', disabled: true }],
     })
-    assert.equal(app.toolNames.filter((n) => n.startsWith('prts_')).length, 44, '全局已注册 toolNames 仍须为 44')
+    assert.equal(app.toolNames.filter((n) => n.startsWith('prts_')).length, 45, '全局已注册 toolNames 仍须为 45')
 
     const toolsSvc = app.ctx.get('tools') as {
       resolve(ctx: { agent: unknown; modelSelection: unknown; signal: AbortSignal }): Promise<{ dispose(): void }>
@@ -141,8 +141,9 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
 
     // 1) Chat 档
     const chat = await resolvePrts()
-    assert.equal(chat.names.length, 24, `Chat 档应可见 24 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
+    assert.equal(chat.names.length, 25, `Chat 档应可见 25 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
     assert.ok(chat.names.includes('prts_academic_search'), 'Chat 档应可直接调用免 Key 学术检索')
+    assert.ok(chat.names.includes('prts_fanout'), 'Chat 档应可直接调用轻量并行扇出 prts_fanout')
     assert.ok(!chat.names.includes('prts_task_claim_done'))
     assert.ok(!chat.names.includes('prts_explore_start'))
     assert.ok(chat.names.includes('prts_task_create'))
@@ -158,7 +159,7 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
     app.ledger.activate(owner, { id: bound.id, revision: bound.revision })
 
     const task = await resolvePrts()
-    assert.equal(task.names.length, 36, `Task 档应可见 36 个 prts_* 工具，实得 ${task.names.length}`)
+    assert.equal(task.names.length, 37, `Task 档应可见 37 个 prts_* 工具，实得 ${task.names.length}`)
     assert.ok(task.names.includes('prts_task_claim_done'))
     assert.ok(task.names.includes('prts_explore_start'))
     assert.ok(!task.names.includes('prts_explore_adjudicate'))
@@ -178,7 +179,7 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
       updatedAtMs: now,
     })
     const exp = await resolvePrts()
-    assert.equal(exp.names.length, 44, `Exploration 档应可见全部 44 个 prts_* 工具，实得 ${exp.names.length}`)
+    assert.equal(exp.names.length, 45, `Exploration 档应可见全部 45 个 prts_* 工具，实得 ${exp.names.length}`)
     assert.ok(exp.names.includes('prts_explore_adjudicate'))
 
     // 确认真实 schema 字符减重显著（Chat 档至少比 Exploration 档少 40%）

@@ -54,19 +54,31 @@ export const EXPLORATION_ACTIVE_TOOLS: readonly string[] = [
   'prts_board_read',
 ]
 
+/** 仅主会话可见（Chat/Task/Exploration 全档可用，子会话隐藏以守住深度=1）。 */
+export const PRIMARY_ONLY_TOOLS: readonly string[] = [
+  'prts_fanout',
+]
+
 const TASK_EXEC_SET: ReadonlySet<string> = new Set(TASK_EXECUTION_TOOLS)
 const EXP_START_SET: ReadonlySet<string> = new Set(EXPLORATION_START_TOOLS)
 const EXP_ACTIVE_SET: ReadonlySet<string> = new Set(EXPLORATION_ACTIVE_TOOLS)
+const PRIMARY_ONLY_SET: ReadonlySet<string> = new Set(PRIMARY_ONLY_TOOLS)
 
 export function resolveToolProfileMode(raw: string | undefined = process.env.PRTS_TOOL_PROFILE): ToolProfileMode {
   return (raw ?? '').trim().toLowerCase() === 'full' ? 'full' : 'adaptive'
 }
 
 export function isToolGatedByProfile(toolName: string): boolean {
-  return TASK_EXEC_SET.has(toolName) || EXP_START_SET.has(toolName) || EXP_ACTIVE_SET.has(toolName)
+  return TASK_EXEC_SET.has(toolName)
+    || EXP_START_SET.has(toolName)
+    || EXP_ACTIVE_SET.has(toolName)
+    || PRIMARY_ONLY_SET.has(toolName)
 }
 
 export function isToolVisibleInProfile(toolName: string, state: SessionToolProfileState): boolean {
+  if (PRIMARY_ONLY_SET.has(toolName)) {
+    return !state.isSubagent
+  }
   if (TASK_EXEC_SET.has(toolName)) {
     return state.hasBoundTask
   }
