@@ -90,7 +90,7 @@ export function resolveHybridRouteConfig(opts: {
     enabled,
     escalateAfterErrors,
     monthlyCapUsd,
-    localModel: env.PRTS_LOCAL_MODEL ?? 'sage-a1.5-q4',
+    localModel: env.PRTS_LOCAL_MODEL ?? 'qwen4-35b-a3b',
     cloudModel: env.PRTS_CLOUD_MODEL ?? 'deepseek-chat',
   }
 }

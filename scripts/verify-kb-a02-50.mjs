@@ -28,7 +28,7 @@ const USE_MODEL = !argv.includes('--no-model')
 const BACKEND = argOf('--backend', 'deepseek') // 'deepseek' | 'local'
 const KEY_FILE = 'C:/prts-data/secrets/deepseek.key'
 const LOCAL_BASE = process.env.KB_A02_LOCAL_BASE ?? 'http://127.0.0.1:18080/v1'
-const LOCAL_MODEL = process.env.KB_A02_LOCAL_MODEL ?? 'sage-a1.5-q4'
+const LOCAL_MODEL = process.env.KB_A02_LOCAL_MODEL ?? 'qwen4-35b-a3b'
 const DEEPSEEK_MODEL = process.env.KB_A02_MODEL ?? 'deepseek-chat'
 
 const norm = (s) => s.replace(/\s+/g, ' ').trim()

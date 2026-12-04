@@ -132,13 +132,13 @@ export function configureE2EEnvironment(opts: {
     return { credentials: { DEEPSEEK_API_KEY: loaded.key }, modelLabel: label, profileId: 'deepseek' }
   }
   if (opts.backend === 'local') {
-    const profile = resolveProfile('llama-sage-q4')
+    const profile = resolveProfile('llama-qwen4-35b')
     const pEnv = profileEnv(profile)
     if (pEnv.DEEPSEEK_BASE_URL !== undefined) process.env.DEEPSEEK_BASE_URL = pEnv.DEEPSEEK_BASE_URL
     if (pEnv.DSH_CONTEXT_WINDOW !== undefined) process.env.DSH_CONTEXT_WINDOW = pEnv.DSH_CONTEXT_WINDOW
-    const label = process.env.E2E_MODEL ?? pEnv.PRTS_LLM_MODEL ?? 'sage-a1.5-q4'
+    const label = process.env.E2E_MODEL ?? pEnv.PRTS_LLM_MODEL ?? 'qwen4-35b-a3b'
     process.env.PRTS_LLM_MODEL = label
-    return { credentials: { DEEPSEEK_API_KEY: profile.placeholderKey || 'llama-local' }, modelLabel: label, profileId: 'llama-sage-q4' }
+    return { credentials: { DEEPSEEK_API_KEY: profile.placeholderKey || 'llama-local' }, modelLabel: label, profileId: 'llama-qwen4-35b' }
   }
   return { credentials: {}, modelLabel: 'scripted', profileId: 'scripted' }
 }

@@ -189,7 +189,7 @@ test('GM1: 前台流式与 ephemeral-tail 任一注册顺序均不双重加锁�
 })
 
 test('GM2: acquireBackground 在前台退出后按顺序恢复，wake-clock 尊重前台忙闸门与 AbortSignal', async () => {
-  const gpuMutex = createLocalGpuMutex({ enabled: true })
+  const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 1 })
   const fgRel = gpuMutex.acquireForeground('fg-turn')
   assert.equal(gpuMutex.isForegroundBusy(), true)
 
@@ -324,7 +324,7 @@ test('GM4: backgroundSlots=2 允许两个后台租约并发，前台仍阻断新
   assert.equal(gpuMutex.stats().backgroundActive, false)
 })
 
-test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBackgroundSlots 默认 1 且最大钳到 2', () => {
+test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBackgroundSlots 默认 2 且最大钳到 2', () => {
   const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 2 })
   const r1 = gpuMutex.tryAcquireBackground('try1')
   const r2 = gpuMutex.tryAcquireBackground('try2')
@@ -340,15 +340,16 @@ test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBack
   r2?.()
   r4?.()
 
-  assert.equal(resolveLocalGpuBackgroundSlots({}), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({}), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1' }), 1)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '2' }), 2)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: ' 2 ' }), 2)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '3' }), 2, '超出本地实测上限必须钳到 2')
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '0' }), 1, '0 不是关闭后台的合法语义')
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '-1' }), 1)
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: 'abc' }), 1)
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1.5' }), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '0' }), 2, '0 不是关闭后台的合法语义，回落默认 2')
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '-1' }), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: 'abc' }), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1.5' }), 2)
 
   const defaulted = createLocalGpuMutex({ enabled: true })
-  assert.equal(defaulted.stats().backgroundSlots, 1, '默认必须保持原有单后台互斥语义')
+  assert.equal(defaulted.stats().backgroundSlots, 2, '默认匹配本地 2 路并发甜点')
 })

@@ -116,11 +116,11 @@ if (BACKEND === 'deepseek') {
   activeModelLabel = process.env.E2E_MODEL ?? 'deepseek-chat'
   process.env.PRTS_LLM_MODEL = activeModelLabel
 } else if (BACKEND === 'local') {
-  const profile = resolveProfile('llama-sage-q4')
+  const profile = resolveProfile('llama-qwen4-35b')
   const pEnv = profileEnv(profile)
   if (pEnv.DEEPSEEK_BASE_URL !== undefined) process.env.DEEPSEEK_BASE_URL = pEnv.DEEPSEEK_BASE_URL
   if (pEnv.DSH_CONTEXT_WINDOW !== undefined) process.env.DSH_CONTEXT_WINDOW = pEnv.DSH_CONTEXT_WINDOW
-  activeModelLabel = process.env.E2E_MODEL ?? pEnv.PRTS_LLM_MODEL ?? 'sage-a1.5-q4'
+  activeModelLabel = process.env.E2E_MODEL ?? pEnv.PRTS_LLM_MODEL ?? 'qwen4-35b-a3b'
   process.env.PRTS_LLM_MODEL = activeModelLabel
   runtimeCredentials = { DEEPSEEK_API_KEY: profile.placeholderKey || 'llama-local' }
 }

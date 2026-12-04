@@ -1384,7 +1384,7 @@ async function wireBootedRuntime(params: {
     const target = resolveConsolidateOpenAiTarget(process.env)
     const generator = new OpenAIGenerator({
       baseUrl: target.baseUrl,
-      model: target.model ?? 'sage-a1.5-q4',
+      model: target.model ?? 'qwen4-35b-a3b',
       timeoutMs: Number(process.env.PRTS_DISTILL_TIMEOUT_MS ?? '30000'),
       maxTokens: 640,
     })

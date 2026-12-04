@@ -10,7 +10,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export type ModelProfileId = 'deepseek' | 'strata' | 'llama-sage-q4' | 'llama-sage-q8'
+export type ModelProfileId = 'deepseek' | 'strata' | 'llama-qwen4-35b' | 'llama-sage-q4' | 'llama-sage-q8'
 
 export interface ModelProfile {
   id: ModelProfileId
@@ -33,8 +33,10 @@ export interface ModelProfile {
  *   （`--max-context` 与 `/health` 的 `max_context` 同值），但本机多轮在 66K 级 prompt 上
  *   停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
  *   44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
- * - **llama-sage-q4 / llama-sage-q8**：本机 `llama.cpp b12626 (CUDA 13.5)` + `Sage-A1.5`
- *   混合专家 CPU/GPU 卸载预设（对应 `C:\local-llm\start-llama-sage-{q4,q8}.cmd`，默认 `18080` 端口）。
+ * - **llama-qwen4-35b**：本机 `llama.cpp b12977 (CUDA 13.5)` + `Qwen4-35B-A3B UD-Q4_K_XL`
+ *   混合专家 + PLE 查表卸载预设（对应 `C:\local-llm\start-llama-qwen4-35b.cmd`，默认 `18080` 端口，256K + `q8_0` KV 主力档）。
+ * - **llama-sage-q4 / llama-sage-q8**：本机 `llama.cpp` + `Sage-A1.5`
+ *   混合专家 CPU/GPU 卸载预设（对应 `C:\local-llm\start-llama-sage-{q4,q8}.cmd`，默认 `18080` 端口，保留作回退）。
  *
  * 它不是引擎上限：引擎上限由启动探针从 `/models` 的 `meta.n_ctx` 读取并 clamp
  * （`docs/strata-local-integration-2026-11-14.md`）；profile 文件仍可覆盖，以实测为准。
@@ -57,6 +59,15 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'strata-local',
+  },
+  {
+    id: 'llama-qwen4-35b',
+    label: '本地 llama.cpp · Qwen4-35B-A3B UD-Q4_K_XL（256K 主力档）',
+    baseUrl: 'http://127.0.0.1:18080',
+    model: 'qwen4-35b-a3b',
+    contextWindow: 262_144,
+    keyFile: '',
+    placeholderKey: 'llama-local',
   },
   {
     id: 'llama-sage-q4',
@@ -93,8 +104,8 @@ export interface LocalFallbackConfig {
 
 export const DEFAULT_LOCAL_FALLBACK: Readonly<LocalFallbackConfig> = {
   enabled: false,
-  targetProfile: 'llama-sage-q4',
-  safeContextWindow: 65_536,
+  targetProfile: 'llama-qwen4-35b',
+  safeContextWindow: 131_072,
   disableDualLoop: true,
   enforceGpuMutex: true,
 }

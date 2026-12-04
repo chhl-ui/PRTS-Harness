@@ -26,7 +26,7 @@ const USE_LOCAL = process.env.A04_LOCAL === '1'
 const BASE_URL = (
   process.env.A04_BASE_URL ?? (USE_LOCAL ? 'http://127.0.0.1:18080/v1' : 'https://api.deepseek.com/v1')
 ).replace(/\/+$/, '')
-const MODEL = process.env.A04_MODEL ?? (USE_LOCAL ? 'sage-a1.5-q4' : 'deepseek-chat')
+const MODEL = process.env.A04_MODEL ?? (USE_LOCAL ? 'qwen4-35b-a3b' : 'deepseek-chat')
 const API_KEY = USE_LOCAL
   ? 'llama-local'
   : (loadApiKey({

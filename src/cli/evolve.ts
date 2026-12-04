@@ -183,7 +183,7 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
         const model = opt(args, '--model')
           ?? (backend === 'deepseek'
             ? 'deepseek-chat'
-            : (process.env.PRTS_SUMMARY_MODEL ?? 'sage-a1.5-q4'))
+            : (process.env.PRTS_SUMMARY_MODEL ?? 'qwen4-35b-a3b'))
         const generator = new OpenAIGenerator({
           baseUrl,
           model,

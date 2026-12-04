@@ -315,7 +315,7 @@ export function setupMemoryScheduler(input: {
         ? meterGeneration(consolidateBackend === 'openai'
           ? new OpenAIGenerator({
             baseUrl: consolidateOpenAi.baseUrl,
-            model: consolidateOpenAi.model ?? 'sage-a1.5-q4',
+            model: consolidateOpenAi.model ?? 'qwen4-35b-a3b',
             timeoutMs: envNum('PRTS_CONSOLIDATE_TIMEOUT_MS', 60_000),
           })
           : new OllamaGenerator({

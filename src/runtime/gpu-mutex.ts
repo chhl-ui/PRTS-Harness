@@ -56,7 +56,7 @@ interface QueuedWaiter {
   cleanupAbort?: () => void
 }
 
-export const DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS = 1
+export const DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS = 2
 export const MAX_LOCAL_GPU_BACKGROUND_SLOTS = 2
 
 function normalizeBackgroundSlots(raw: unknown): number {
@@ -67,8 +67,9 @@ function normalizeBackgroundSlots(raw: unknown): number {
 }
 
 /**
- * 解析本机后台 GPU 并发槽位。默认 1 保持旧硬互斥；`PRTS_GPU_BACKGROUND_SLOTS`
- * 只接受正整数并钳到本机已验证上限 2，0/非法值回落 1（关闭互斥请用 `PRTS_GPU_MUTEX=off`）。
+ * 解析本机后台 GPU 并发槽位。默认 2（匹配 Qwen4-35B-A3B 实测 2 路并发甜点，前台仍绝对优先）；
+ * `PRTS_GPU_BACKGROUND_SLOTS` 接受正整数并钳到本机已验证上限 2（可显式设 1 退回单后台），
+ * 0/非法值回落默认 2（关闭互斥请用 `PRTS_GPU_MUTEX=off`）。
  */
 export function resolveLocalGpuBackgroundSlots(
   env: Record<string, string | undefined> = process.env,

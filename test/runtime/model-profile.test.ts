@@ -106,10 +106,10 @@ test('MP7 profileEnv：官方清空本地专属变量，本地设齐四个', () 
   } finally { t.cleanup() }
 })
 
-test('MP8 预设清单稳定（四个，id 不重复）', () => {
+test('MP8 预设清单稳定（五个，id 不重复）', () => {
   const ids = listProfiles().map((p) => p.id)
-  assert.deepEqual(ids, ['deepseek', 'strata', 'llama-sage-q4', 'llama-sage-q8'])
-  assert.equal(MODEL_PROFILES.length, 4)
+  assert.deepEqual(ids, ['deepseek', 'strata', 'llama-qwen4-35b', 'llama-sage-q4', 'llama-sage-q8'])
+  assert.equal(MODEL_PROFILES.length, 5)
 })
 
 test('MP9 readProfileIfPresent：文件不存在返回 undefined（不接管 env）', () => {
@@ -158,11 +158,25 @@ test('MP10 llama-sage-q4 / llama-sage-q8 读写、env 映射与 localFallback ta
   } finally { t.cleanup() }
 })
 
-test('MP11 DEFAULT_LOCAL_FALLBACK 默认目标预设不得指向已退役的 strata，应指向可选本地预设 llama-sage-q4', () => {
+test('MP11 DEFAULT_LOCAL_FALLBACK 默认目标预设不得指向已退役的 strata，应指向可选本地主力 llama-qwen4-35b', () => {
   const selectableIds = listSelectableProfiles().map((p) => p.id)
-  assert.equal(DEFAULT_LOCAL_FALLBACK.targetProfile, 'llama-sage-q4')
+  assert.equal(DEFAULT_LOCAL_FALLBACK.targetProfile, 'llama-qwen4-35b')
   assert.ok(
     selectableIds.includes(DEFAULT_LOCAL_FALLBACK.targetProfile),
     '默认本地降级预设必须在可选预设列表中',
   )
+
+  const t = makeTmp('prts-model-profile-')
+  try {
+    const qwen = writeProfile(t.dir, 'llama-qwen4-35b')
+    assert.equal(qwen.id, 'llama-qwen4-35b')
+    assert.equal(qwen.model, 'qwen4-35b-a3b')
+    assert.equal(qwen.contextWindow, 262_144)
+    assert.equal(readProfile(t.dir).id, 'llama-qwen4-35b')
+    const env = profileEnv(qwen)
+    assert.equal(env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:18080')
+    assert.equal(env.PRTS_LLM_MODEL, 'qwen4-35b-a3b')
+    assert.equal(env.DSH_CONTEXT_WINDOW, '262144')
+    assert.equal(env.DEEPSEEK_API_KEY, 'llama-local')
+  } finally { t.cleanup() }
 })

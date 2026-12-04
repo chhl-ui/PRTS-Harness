@@ -196,7 +196,7 @@ export async function memoryExtractFacts(args: string[]): Promise<number> {
  * 蒸馏（隐式偏好 + 状态变更），而不是按 turn 抽事实；卡写进事实层（复用 `distillSessions`）。
  *
  * 选会话：`--session a,b` 指定；否则取 `sessionsWithTurns(limit)` 的最近会话。
- * 端点/模型：`--base` > `PRTS_DISTILL_BASE` > 本机 llama；`--model` 默认 `sage-a1.5-q4`。
+ * 端点/模型：`--base` > `PRTS_DISTILL_BASE` > 本机 llama；`--model` 默认 `qwen4-35b-a3b`。
  * 不在 `memoryCommand` 的同步 switch 里——它要 await 模型，由 `prts.ts` 按子命令名分流。
  */
 export async function memoryDistillCards(args: string[]): Promise<number> {
@@ -208,7 +208,7 @@ export async function memoryDistillCards(args: string[]): Promise<number> {
   const apply = args.includes('--apply')
   const limit = numArg(args, '--limit') ?? 20
   const sessionArg = arg(args, '--session')
-  const model = arg(args, '--model') ?? 'sage-a1.5-q4'
+  const model = arg(args, '--model') ?? 'qwen4-35b-a3b'
   const baseUrl = arg(args, '--base') ?? process.env.PRTS_DISTILL_BASE ?? 'http://127.0.0.1:18080/v1'
 
   let store: MemoryStore | undefined

@@ -83,7 +83,7 @@ test('CP6 openai 后端默认指向 18080 (llama-sage-q4)，跟随本地 DEEPSEE
     PRTS_CONSOLIDATE_MODEL: 'qwen3.8-flash-next-iq3_xxs',
   })
   assert.equal(target1.baseUrl, 'http://127.0.0.1:18080/v1')
-  assert.equal(target1.model, 'sage-a1.5-q4')
+  assert.equal(target1.model, 'qwen4-35b-a3b')
   assert.equal(target1.migratedFromStrata, true)
 
   // 2) 主对话切到本地预设（如 llama-sage-q8 @ 18080），巩固自动跟随 PRTS_LLM_MODEL
@@ -108,10 +108,10 @@ test('CP6 openai 后端默认指向 18080 (llama-sage-q4)，跟随本地 DEEPSEE
   assert.equal(legacyExplicit.migratedFromStrata, false)
 })
 
-test('CP7 摘要生成器 resolveSummaryOpenAiTarget 跟随本地预设并默认 18080 + sage-a1.5-q4', () => {
+test('CP7 摘要生成器 resolveSummaryOpenAiTarget 跟随本地预设并默认 18080 + qwen4-35b-a3b', () => {
   assert.deepEqual(resolveSummaryOpenAiTarget({}), {
     baseUrl: 'http://127.0.0.1:18080/v1',
-    model: 'sage-a1.5-q4',
+    model: 'qwen4-35b-a3b',
   })
   assert.deepEqual(
     resolveSummaryOpenAiTarget({

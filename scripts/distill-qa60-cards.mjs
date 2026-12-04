@@ -25,7 +25,7 @@ const LIMIT = Number(argOf('--limit', '0'))
 const stamp = new Date().toISOString().slice(0, 10)
 const RUN_DIR = resolve(argOf('--run-dir', `C:/prts-benchmark/qa60-cards-${stamp}`))
 const BASE = argOf('--base', 'http://127.0.0.1:18080/v1')
-const MODEL = argOf('--model', 'sage-a1.5-q4')
+const MODEL = argOf('--model', 'qwen4-35b-a3b')
 // qa-60 是多个虚构用户共用一库：加 --isolate 后状态卡 slot 以题号做前缀，
 // 避免 `project-status` 这类同名 slot 跨题互相退役（2026-11-24 实测 11 组冲突）。
 const ISOLATE = argv.includes('--isolate')

@@ -95,7 +95,7 @@ export function resolveRouteEndpoints(opts: {
 } = {}): RouteEndpoints {
   const env = opts.env ?? process.env
   const primaryIsLocal = opts.primaryIsLocal ?? isLocalLoopbackBaseUrl(env.DEEPSEEK_BASE_URL)
-  const localProfile = resolveProfile('llama-sage-q4')
+  const localProfile = resolveProfile('llama-qwen4-35b')
   const cloudProfile = resolveProfile('deepseek')
   const localBaseUrl = (
     env.PRTS_LOCAL_BASE_URL?.trim()

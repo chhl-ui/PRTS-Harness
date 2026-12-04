@@ -162,7 +162,7 @@ export class OpenAIGenerator implements TextGenerator {
 
   constructor(opts: OpenAIGeneratorOptions = {}) {
     // 不用参数属性：项目只允许可擦除语法（AGENTS.md「语法约束」）。
-    this.model = opts.model ?? 'sage-a1.5-q4'
+    this.model = opts.model ?? 'qwen4-35b-a3b'
     this.baseUrl = (opts.baseUrl ?? 'http://127.0.0.1:18080/v1').replace(/\/+$/, '')
     this.timeoutMs = opts.timeoutMs ?? 300_000
     this.fetchImpl = opts.fetchImpl ?? fetch

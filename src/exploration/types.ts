@@ -188,7 +188,7 @@ export function clampExplorationBudget(
   opts?: { isLocal?: boolean; maxTaskBudgetUsd?: number },
 ): ExplorationBudgetEnvelope {
   const maxConcCap = opts?.isLocal === true ? 2 : 5
-  const defaultConc = opts?.isLocal === true ? 1 : 2
+  const defaultConc = 2
   let maxTotalCostUsd = clampFloat(raw?.maxTotalCostUsd, 0.5, 0.01, 5.0)
   if (
     opts?.maxTaskBudgetUsd !== undefined

@@ -65,7 +65,7 @@ let API_BASE = (
 ).replace(/\/+$/, '')
 const EXPLICIT_CHAT_MODEL = process.env.CHAT_MODEL
 const EXPLICIT_JUDGE_MODEL = process.env.JUDGE_MODEL
-let CHAT_MODEL = EXPLICIT_CHAT_MODEL ?? (LOCAL_LLM ? 'sage-a1.5-q4' : 'deepseek-chat')
+let CHAT_MODEL = EXPLICIT_CHAT_MODEL ?? (LOCAL_LLM ? 'qwen4-35b-a3b' : 'deepseek-chat')
 let JUDGE_MODEL = EXPLICIT_JUDGE_MODEL ?? (LOCAL_LLM ? CHAT_MODEL : 'deepseek-reasoner')
 
 let API_KEY = process.env.LOCAL_API_KEY ?? 'llama-local'

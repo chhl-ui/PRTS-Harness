@@ -372,7 +372,7 @@ export interface ConsolidateBackendProbe {
 }
 
 export const DEFAULT_LOCAL_OPENAI_BASE = 'http://127.0.0.1:18080/v1'
-export const DEFAULT_LOCAL_OPENAI_MODEL = 'sage-a1.5-q4'
+export const DEFAULT_LOCAL_OPENAI_MODEL = 'qwen4-35b-a3b'
 export const LEGACY_STRATA_MODEL = 'qwen3.8-flash-next-iq3_xxs'
 
 function isLocalHttpUrl(raw: string | undefined): raw is string {
