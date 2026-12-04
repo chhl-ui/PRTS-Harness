@@ -24,6 +24,15 @@ export {
   type ExtractedFact, type FactPromptTurn,
 } from './consolidate-facts.ts'
 export {
+  buildObserverPrompt, parseObserverOutput, runObserver, sanitizeFactSlot,
+  type ObservationPriority, type ObserverTurn, type ObservedFact,
+  type ObservedPreference, type ObservedNote, type ObserverOutput,
+} from './observer.ts'
+export {
+  DEFAULT_TIER1_OBS_BUDGET, runReflector,
+  type RunReflectorOptions, type RunReflectorResult,
+} from './reflector.ts'
+export {
   buildSessionCardsPrompt, parseSessionCards, applySessionCards, distillSessions, distillSessionOnEnd,
   type ParsedSessionCards, type SessionPreference, type SessionState,
   type ApplyCardsResult, type SessionDistillRow, type SessionDistillTotals,
@@ -46,8 +55,12 @@ export type {
   MemoryEventRow,
   MemoryHit,
   MemoryQuery,
+  ObservationRow,
+  ObservationTier,
   Origin,
+  PersonaScope,
   PinnedFactView,
+  RecordObservationInput,
   Provenance,
   RecallPath,
   RecentSummary,

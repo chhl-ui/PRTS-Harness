@@ -334,6 +334,30 @@ CREATE TABLE IF NOT EXISTS mem_world_states (
 );
 CREATE INDEX IF NOT EXISTS idx_world_states_slot ON mem_world_states(scope, origin, subject, slot_key, status, deleted_at_ms);
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts_world_states USING fts5(body, tokenize='trigram');
+
+-- ---- M2 热层观察账本（Observational Memory）：链外派生投影 + FTS5 trigram ----
+CREATE TABLE IF NOT EXISTS mem_observations (
+  obs_id            TEXT PRIMARY KEY,
+  scope             TEXT NOT NULL DEFAULT 'prts',
+  origin            TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live','benchmark')),
+  persona_scope     TEXT NOT NULL DEFAULT 'shared' CHECK (persona_scope IN ('shared','prts','priestess')),
+  tier              TEXT NOT NULL DEFAULT 'active' CHECK (tier IN ('active','reflected','archived')),
+  priority          TEXT NOT NULL DEFAULT 'P1' CHECK (priority IN ('P0','P1','P2')),
+  entity_key        TEXT NOT NULL,
+  summary           TEXT NOT NULL,
+  event_date_ms     INTEGER,
+  event_date_raw    TEXT,
+  observed_at_ms    INTEGER NOT NULL,
+  source_trust      TEXT NOT NULL DEFAULT 'local' CHECK (source_trust IN ('owner','local','external')),
+  source_turn_ids   TEXT NOT NULL,
+  source_fact_ids   TEXT NOT NULL DEFAULT '[]',
+  supersedes_obs_id TEXT,
+  updated_at_ms     INTEGER NOT NULL,
+  deleted_at_ms     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_obs_hot
+  ON mem_observations(scope, origin, persona_scope, tier, deleted_at_ms, event_date_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts_observations USING fts5(body, tokenize='trigram');
 `
 
 /** 打开（或创建）记忆库。`secure_delete` 是设计稿 §八 第 15 条的硬要求。 */

@@ -32,6 +32,7 @@ export type RecallPath =
   | 'policy-expand'
   | 'timeline-expand'
   | 'world-state-expand'
+  | 'observation'
 
 export interface AssertFactInput {
   actor: ActorKind
@@ -219,15 +220,10 @@ export interface MemoryQuery {
    * 还是「挤出效应」——归因彻底失效。
    */
   factQuota?: number
-  /**
-   * 画像（归纳层）的独立名额，默认 0（关闭）。
-   *
-   * Wave 0 实测：单题生成 37–43 条画像全塞进 fact 池，而 top-8 里 fact 只有 4 个名额，
-   * 无关画像（"已婚"、"社区剧院"）靠字面匹配挤掉相关画像。闸门两条：身份独立
-   * （`mem_profiles` 独立表 + 独立 FTS）+ 名额独立（本字段）。
-   * 默认 0 保证不开画像路时现有基线一字不变。
-   */
+  /** 画像（归纳层）的独立名额，默认 0（关闭）。 */
   profileQuota?: number
+  /** M2：温层归档观察（`mem_observations.tier='archived'`）的独立名额，默认 0（保 479 题基线不变）。 */
+  obsQuota?: number
   /**
    * 阶段一（v2.12）：先按 session 级索引取多少个会话，默认 10。
    *
@@ -299,7 +295,7 @@ export interface MemoryQuery {
 }
 
 export interface MemoryHit {
-  kind: 'turn' | 'fact' | 'summary' | 'profile'
+  kind: 'turn' | 'fact' | 'summary' | 'profile' | 'observation'
   id: string
   score: number
   /** 仅 fact 有。 */
@@ -535,6 +531,7 @@ export interface ForgetPlan {
   policyRules: string[]
   timelineEvents: string[]
   worldStates: string[]
+  observations: string[]
   vectors: number
   mentions: number
   orphanEntities: number
@@ -635,6 +632,44 @@ export interface WorldStateRow {
   sourceFactIds: string[]
   updatedAtMs: number
   retiredAtMs: number | null
+}
+
+export type ObservationTier = 'active' | 'reflected' | 'archived'
+export type PersonaScope = 'shared' | 'prts' | 'priestess'
+
+export interface ObservationRow {
+  obsId: string
+  scope: string
+  origin: Origin
+  personaScope: PersonaScope
+  tier: ObservationTier
+  priority: 'P0' | 'P1' | 'P2'
+  entityKey: string
+  summary: string
+  eventDateMs: number | null
+  eventDateRaw: string | null
+  observedAtMs: number
+  sourceTrust: SourceTrust
+  sourceTurnIds: string[]
+  sourceFactIds: string[]
+  supersedesObsId: string | null
+  updatedAtMs: number
+}
+
+export interface RecordObservationInput {
+  entityKey: string
+  summary: string
+  priority?: 'P0' | 'P1' | 'P2'
+  tier?: ObservationTier
+  personaScope?: PersonaScope
+  origin?: Origin
+  eventDateMs?: number | null
+  eventDateRaw?: string | null
+  observedAtMs?: number
+  sourceTrust?: SourceTrust
+  sourceTurnIds: string[]
+  sourceFactIds?: string[]
+  supersedesObsId?: string | null
 }
 
 /** 认知编译器单模块产出统计。 */

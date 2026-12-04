@@ -254,6 +254,13 @@ export interface ClockDueSources {
 const DEFAULT_FACT_IDLE_DAYS = 14
 const DEFAULT_FACT_MIN_IMPORTANCE = 0.6
 
+function resolveLonelyFactMinImportance(): number {
+  const raw = process.env.PRTS_LONELY_FACT_MIN_IMPORTANCE
+  if (raw === undefined || raw.trim() === '') return DEFAULT_FACT_MIN_IMPORTANCE
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0.1 && n <= 0.95 ? n : DEFAULT_FACT_MIN_IMPORTANCE
+}
+
 /**
  * 收集「停滞的 blocked/verifying 任务」。
  *
@@ -326,7 +333,7 @@ export function createDueCollector(src: ClockDueSources): (nowMs: number) => Wak
     if (src.lonelyFacts !== undefined) {
       try {
         const idleDays = src.factIdleDays ?? DEFAULT_FACT_IDLE_DAYS
-        const minImportance = src.factMinImportance ?? DEFAULT_FACT_MIN_IMPORTANCE
+        const minImportance = src.factMinImportance ?? resolveLonelyFactMinImportance()
         const picked = src.lonelyFacts({
           nowMs,
           minImportance,

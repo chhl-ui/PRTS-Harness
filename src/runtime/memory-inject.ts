@@ -121,6 +121,8 @@ export interface MemoryInjectionDeps {
   policyQuota?: number
   timelineQuota?: number
   worldStateQuota?: number
+  /** M2：温层归档观察（`mem_observations.tier='archived'`）独立名额，默认 0。 */
+  obsQuota?: number
   policyMinSim?: number
   worldStateMinSim?: number
   /** 在注入消息前拼入相关 PolicyMem / WorldModel / Timeline 紧凑摘要，默认 false。 */
@@ -313,6 +315,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
   const policyQuota = deps.policyQuota ?? 0
   const timelineQuota = deps.timelineQuota ?? 0
   const worldStateQuota = deps.worldStateQuota ?? 0
+  const obsQuota = deps.obsQuota ?? 0
   const policyMinSim = deps.policyMinSim ?? DEFAULT_POLICY_MIN_SIM
   const worldStateMinSim = deps.worldStateMinSim ?? DEFAULT_WORLD_STATE_MIN_SIM
   const includeCognitiveContext = deps.includeCognitiveContext === true
@@ -326,6 +329,8 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
   // 重复注入只是占上下文，没有新信息。进程内状态，重启丢——重启后可能重复注入一次，
   // 可接受。
   const injectedHitIds = new Map<string, Set<string>>()
+  // M1：每会话每 factId 最多强化 1 次，防止长会话内反复注入同一事实虚增 access_count。
+  const reinforcedFactIds = new Map<string, Set<string>>()
   // 已写过装配记录的 step。注入与跳过共用这一个去重集合：`injectedSteps` 只在
   // 注入成功时登记，跳过路径没有它，waterfall 重放会对同一步重复留痕。
   const recordedSteps = new Set<string>()
@@ -411,6 +416,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           ...(policyQuota > 0 ? { policyQuota, policyMinSim } : {}),
           ...(timelineQuota > 0 ? { timelineQuota } : {}),
           ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
+          ...(obsQuota > 0 ? { obsQuota } : {}),
           ...(queryVector === undefined ? {} : { queryVector, semanticTopK: limit * 3, semanticMinSim }),
         })
         .filter((h) => h.kind !== 'turn' || !isSyntheticSessionId(h.sessionId))
@@ -521,8 +527,20 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
         limit,
         outcome: 'injected',
       })
-      // 旁路观测（想起情绪）与跨链去重同步：独立 try/catch——回调抛错不能把已算好的注入丢掉。
+      // 旁路观测（想起情绪）、轻度强化（M1）与跨链去重同步：独立 try/catch——回调抛错不能把已算好的注入丢掉。
       if (hits.length > 0) {
+        const injectedFacts = hits.filter((h) => h.kind === 'fact').map((h) => h.id)
+        if (injectedFacts.length > 0) {
+          try {
+            const reinforced = reinforcedFactIds.get(sessionId) ?? new Set<string>()
+            const fresh = injectedFacts.filter((id) => !reinforced.has(id))
+            if (fresh.length > 0) {
+              for (const id of fresh) reinforced.add(id)
+              reinforcedFactIds.set(sessionId, reinforced)
+              deps.store.reinforceFacts({ actor: 'system', factIds: fresh })
+            }
+          } catch { /* 强化失败不影响注入主路径 */ }
+        }
         try { deps.onInjectedIds?.(sessionId, hits.map((h) => h.id)) } catch { /* 跨链同步失败不影响注入 */ }
         try { deps.onHits?.(hits, { sessionId, nowMs: (deps.now ?? Date.now)() }) } catch { /* 契约上回调自吞，这里是结构性兜底 */ }
       }
@@ -537,6 +555,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
     dispose: () => {
       injectedSteps.clear()
       injectedHitIds.clear()
+      reinforcedFactIds.clear()
       off()
     },
   }

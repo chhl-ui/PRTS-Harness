@@ -670,6 +670,7 @@ async function wireBootedRuntime(params: {
   }
   const personaForSession = (sessionId: string): string | undefined => sessionPersonaBindings.get(sessionId)
 
+  const tier1IncludedBySession = new Map<string, Set<string>>()
   const assembly = attachAssembly(
     ctx as unknown as {
       on(name: string, fn: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void
@@ -723,7 +724,23 @@ async function wireBootedRuntime(params: {
       },
       ...(memory === undefined
         ? {}
-        : { buildTier1: () => buildTier1SnapshotFromMemory(memory, { trustedOnly: true }) }),
+        : {
+            buildTier1: (sid: string) => {
+              const snap = buildTier1SnapshotFromMemory(memory, {
+                includeInferred: true,
+                includeObservations: true,
+              })
+              if (snap?.includedIds !== undefined) {
+                tier1IncludedBySession.set(sid, new Set([
+                  ...snap.includedIds.factIds,
+                  ...snap.includedIds.worldStateIds,
+                  ...snap.includedIds.policyRuleIds,
+                  ...snap.includedIds.obsIds,
+                ]))
+              }
+              return snap
+            },
+          }),
       lastCacheReadTokens: (sid) => lastCacheReadBySession.get(sid),
       ...(memory === undefined
         ? {}
@@ -1019,11 +1036,18 @@ async function wireBootedRuntime(params: {
       budget: { maxTokens: injectBudgetTokens },
       includeOwnSession: (sessionId: string) => compactedSessions.has(sessionId),
       ...cognitiveRecallOpts,
+      obsQuota: 3,
       ...(cognitiveRecall ? { includeCognitiveContext: true } : {}),
       ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
       ...(reranker === undefined ? {} : { reranker }),
       ...(emotion === undefined ? {} : { onHits: createMemoryRecallSignal({ emotion }) }),
-      excludeHitIds: (sid) => stepCoord.proactiveIdsFor(sid),
+      excludeHitIds: (sid) => {
+        const pro = stepCoord.proactiveIdsFor(sid)
+        const t1 = tier1IncludedBySession.get(sid)
+        if (pro === undefined || pro.size === 0) return t1
+        if (t1 === undefined || t1.size === 0) return pro
+        return new Set([...pro, ...t1])
+      },
       onInjectedIds: (sid, ids) => { stepCoord.markMemoryIds(sid, ids) },
     },
   )

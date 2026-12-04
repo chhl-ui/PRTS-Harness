@@ -331,7 +331,8 @@ test('CRW4 start.ts 生产接线锚点守卫：trustedOnly Tier1、认知配额�
   const startSrc = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'runtime', 'start.ts'), 'utf8')
     + '\n'
     + readFileSync(join(import.meta.dirname, '..', '..', 'src', 'runtime', 'boot', 'memory-runtime.ts'), 'utf8')
-  assert.match(startSrc, /buildTier1SnapshotFromMemory\(\s*memory\s*,\s*\{\s*trustedOnly:\s*true\s*\}\s*\)/)
+  assert.match(startSrc, /buildTier1SnapshotFromMemory\(\s*memory\s*,\s*\{[\s\S]*includeInferred:\s*true[\s\S]*includeObservations:\s*true[\s\S]*\}\s*\)/)
+  assert.match(startSrc, /obsQuota:\s*3/)
   assert.match(startSrc, /PRTS_COGNITIVE_COMPILE\s*!==\s*'off'/)
   assert.match(startSrc, /PRTS_COGNITIVE_RECALL\s*!==\s*'off'/)
   assert.match(startSrc, /compileCognitive:\s*retrieval\.cognitiveCompile|compileCognitive:\s*cognitiveCompile/)

@@ -26,7 +26,7 @@
  * 所有失败只写 stderr——巩固是后台事，绝不能影响前台对话。
  */
 import type { CostArbiter } from '../cost/index.ts'
-import type { Embedder, MemoryStore, TextGenerator } from '../memory/index.ts'
+import { runReflector, type Embedder, type MemoryStore, type TextGenerator } from '../memory/index.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
 
 export interface MemorySchedulerDeps {
@@ -249,6 +249,14 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
             stats.factsAdded += r.added
             // 事实层 backlog 还在或遇到并发冲突中止：马上排下一轮，别等下一次对话空闲。
             if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
+            // M2：Observer 完成后按水位线调度后台 Reflector（失败不影响主流程）
+            if (!abort.signal.aborted) {
+              try {
+                await runReflector(deps.store, { generator: activeGen })
+              } catch (e) {
+                log(`[prts] memory reflector failed: ${e instanceof Error ? e.message : String(e)}`)
+              }
+            }
           }
         } else if (rulesBudget) {
           schedule(500)

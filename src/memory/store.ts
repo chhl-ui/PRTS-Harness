@@ -78,12 +78,14 @@ import {
   compileWorldModel,
   findRetiredStateTurnIds,
   getWorldStateHistory,
+  isAdditiveWorldSlot,
   listActiveWorldStates,
   searchActiveWorldStates,
   type CompileWorldModelOptions,
   type ListWorldStatesOptions,
   type SearchWorldStatesOptions,
 } from './world-model.ts'
+import { runObserver, type ObserverTurn } from './observer.ts'
 import type {
   ActorKind, AssertFactInput, CognitiveCompileResult, CompileStageResult, ConfirmationBasis, CreateIntentInput,
   FactMeta, ImportStats, InjectionRecord, IntentRow,
@@ -91,6 +93,7 @@ import type {
   Provenance, RecallPath,
   RecordInjectionInput, RecordTurnInput, RecentSummary, RecentTurn,
   ForgetPlan, ForgetResult,
+  ObservationRow, ObservationTier, PersonaScope, RecordObservationInput,
   SourceTrust, TimelineEventRow, TurnEntityMention, UpdateSpokenOffsetInput, VectorOwnerKind, WorldStateRow,
 } from './types.ts'
 
@@ -454,6 +457,9 @@ export class MemoryStore {
               fact_id: row.fact_id,
               reason: `superseded-by-slot: ${factId}`,
               superseded_by: factId,
+              ...(typeof payload.valid_from_ms === 'number' && Number.isFinite(payload.valid_from_ms)
+                ? { valid_to_ms: payload.valid_from_ms }
+                : {}),
             },
           })
         }
@@ -699,20 +705,43 @@ export class MemoryStore {
     // 去重：同一个 fact 在一次检索里可能被多路召回，重复计数会把强化效果放大
     const unique = [...new Set(input.factIds)]
     const rows = this.db.prepare(
-      `SELECT fact_id, access_count FROM mem_facts
+      `SELECT fact_id, access_count, confirmation_basis, confidence, pinned, proposed_pin FROM mem_facts
         WHERE fact_id IN (${unique.map(() => '?').join(',')}) AND deleted_at_ms IS NULL`,
-    ).all(...unique) as Array<{ fact_id: string; access_count: number }>
+    ).all(...unique) as Array<{
+      fact_id: string
+      access_count: number
+      confirmation_basis: string
+      confidence: number
+      pinned: number
+      proposed_pin: number
+    }>
     if (rows.length === 0) return 0
 
     this.db.exec('BEGIN IMMEDIATE')
     try {
       for (const r of rows) {
+        const nextCount = r.access_count + 1
         this.appendEvent({
           kind: 'fact.reinforced',
           actor,
           recordedAtMs: now,
-          payload: { fact_id: r.fact_id, access_count: r.access_count + 1, last_access_ms: now },
+          payload: { fact_id: r.fact_id, access_count: nextCount, last_access_ms: now },
         })
+        // M1 半自动晋升提案：高置信推断事实跨 >= 3 次强化后提议 pin（绝不越权置 pinned=1）
+        if (
+          nextCount >= 3
+          && r.pinned === 0
+          && r.proposed_pin === 0
+          && r.confirmation_basis === 'model-inferred'
+          && r.confidence >= 0.75
+        ) {
+          this.appendEvent({
+            kind: 'fact.pin-proposed',
+            actor,
+            recordedAtMs: now,
+            payload: { fact_id: r.fact_id, reason: `auto-reinforced-x${nextCount}` },
+          })
+        }
       }
       this.db.exec('COMMIT')
     } catch (e) {
@@ -886,10 +915,11 @@ export class MemoryStore {
           this.setFactCursor(cursor)
           break
         }
-        const promptTurns: FactPromptTurn[] = batch.map((r, k) => ({
+        const promptTurns: ObserverTurn[] = batch.map((r, k) => ({
           index: k,
           speaker: r.speaker,
           text: r.body,
+          occurredAtMs: r.occurred_at_ms,
         }))
         // 已登记 slot 喂给模型：跨批次的更正必须复用同一主题名，
         // 否则它自己造近义词（相机→主力相机），旧值漏退役。
@@ -898,11 +928,14 @@ export class MemoryStore {
              WHERE scope = ? AND deleted_at_ms IS NULL AND retired_at_ms IS NULL
                AND slot IS NOT NULL AND slot <> '' LIMIT 200`,
         ).all(SCOPE) as Array<{ slot: string }>).map(r => r.slot)
-        const parsed = await extractFacts(opts.generator, promptTurns, existingSlots)
+        const parsed = await runObserver(opts.generator, promptTurns, existingSlots)
 
         const scope: WritebackScope = {
           sourceTurnIds: batch.map((r) => r.tid),
-          slots: parsed.facts.map((f) => f.slot).filter((s) => s !== ''),
+          slots: [
+            ...parsed.facts.map((f) => f.slot).filter((s) => s !== ''),
+            ...parsed.preferences.map((p) => p.domain).filter((s) => s !== ''),
+          ],
           subjectPredicates: parsed.facts.map(
             (f) => `${f.subject.trim().toLowerCase()}|${f.predicate.trim().toLowerCase()}`,
           ),
@@ -920,7 +953,7 @@ export class MemoryStore {
         }
 
         skipped += parsed.skipped
-        extracted += parsed.facts.length
+        extracted += parsed.facts.length + parsed.preferences.length
         // 按来源 turn 的发生时刻（occurred_at_ms）查询当时的情绪效价，同批内相同时间戳缓存复用；
         // 若模型未给有效 sourceIndex，回退到本批最后一条带时间戳的 turn（无则为 undefined）。
         // 读失败按「没有情绪」处理——情绪库打不开不该让巩固整批失败。
@@ -946,30 +979,81 @@ export class MemoryStore {
           const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
             ? srcTurn.occurred_at_ms
             : fallbackBatchAtMs
-          const factImportance = importanceForAt(turnAtMs)
+          const baseImp = importanceForAt(turnAtMs)
+          // M1：P0 核心目标/硬约束基准上浮至 0.62（仍钳制在 [0.1, 0.95]），使其可触达 lonelyFacts 门槛
+          const factImportance = f.priority === 'P0' ? Math.min(0.95, Math.max(baseImp, 0.62)) : baseImp
           // ADR-15 单调防洗白：巩固事实的 source_trust 必须取来源 turn（若缺失 sourceIndex 则取整批）与 local 的最小值
           const derivedTrust = srcTurn !== undefined
             ? minSourceTrust([coerceSourceTrust(srcTurn.source_trust), 'local'])
             : minSourceTrust([...batch.map((r) => coerceSourceTrust(r.source_trust)), 'local'])
+          const validFromMs = f.validFromMs ?? turnAtMs
+          const explicitCorrection = srcTurn !== undefined && looksLikeCorrection(srcTurn.body)
+          const allowReplace = explicitCorrection || (f.mode === 'replace' && f.slot !== '' && !isAdditiveWorldSlot(f.slot))
           this.assertFact({
             actor,
             subject: f.subject,
             predicate: f.predicate,
             object: f.object,
             slot: f.slot,
-            // 写入时的情绪决定这条事实有多重（§G2 ②）。负效价下提取的事实更轻，
-            // 平静/正效价下更重——判据见 lifecycle.ts:importanceFromValence。
             importance: factImportance,
-            // 模型抽的不是主人明说的：库里的 CHECK 白名单禁止 stated + model-inferred
+            confidence: f.confidence,
+            provenance: 'inferred',
+            confirmationBasis: 'model-inferred',
+            origin: 'live',
+            ...(derivedTrust === 'local' ? {} : { sourceTrust: derivedTrust }),
+            ...(validFromMs === undefined ? {} : { validFromMs }),
+            ...(f.validFromRaw === null ? {} : { validFromRaw: f.validFromRaw }),
+            ...(f.validToMs === null ? {} : { validToMs: f.validToMs }),
+            ...(f.validToRaw === null ? {} : { validToRaw: f.validToRaw }),
+            ...(srcTurn === undefined ? {} : { sourceTurnIds: [srcTurn.tid] }),
+            ...(allowReplace ? { supersedeSameSlot: true } : {}),
+          })
+        }
+        // M1：统一 Observer 抽取的长期偏好顺手落库为 mem_facts，交由 PolicyMem 投影
+        for (const p of parsed.preferences) {
+          if (hasProtectedSlotOwner(this.db, SCOPE, '博士', p.domain)) continue
+          const srcTurn = p.sourceIndex === null ? undefined : batch[p.sourceIndex]
+          const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
+            ? srcTurn.occurred_at_ms
+            : fallbackBatchAtMs
+          const derivedTrust = srcTurn !== undefined
+            ? minSourceTrust([coerceSourceTrust(srcTurn.source_trust), 'local'])
+            : minSourceTrust([...batch.map((r) => coerceSourceTrust(r.source_trust)), 'local'])
+          const prefObj = p.appliesWhen ? `${p.statement}（适用：${p.appliesWhen}）` : p.statement
+          this.assertFact({
+            actor,
+            subject: '博士',
+            predicate: '偏好',
+            object: prefObj,
+            slot: p.domain,
+            importance: importanceForAt(turnAtMs),
+            confidence: p.confidence,
             provenance: 'inferred',
             confirmationBasis: 'model-inferred',
             origin: 'live',
             ...(derivedTrust === 'local' ? {} : { sourceTrust: derivedTrust }),
             ...(turnAtMs === undefined ? {} : { validFromMs: turnAtMs }),
-            // 只有来源 turn 显式带更正标记才开同槽取代——这是「新值顶替旧值」
-            // 与「同槽并存取值」在字符串层唯一可分的证据（correction.ts 头部）。
             ...(srcTurn === undefined ? {} : { sourceTurnIds: [srcTurn.tid] }),
-            ...(srcTurn !== undefined && looksLikeCorrection(srcTurn.body) ? { supersedeSameSlot: true } : {}),
+          })
+        }
+        // M2：统一 Observer 抽取的观察同步落入热层观察账本 mem_observations
+        for (const obs of parsed.observations) {
+          const srcTurn = obs.sourceIndex === null ? undefined : batch[obs.sourceIndex]
+          const turnAtMs = (typeof srcTurn?.occurred_at_ms === 'number' && Number.isFinite(srcTurn.occurred_at_ms))
+            ? srcTurn.occurred_at_ms
+            : fallbackBatchAtMs
+          const derivedTrust = srcTurn !== undefined
+            ? minSourceTrust([coerceSourceTrust(srcTurn.source_trust), 'local'])
+            : minSourceTrust([...batch.map((r) => coerceSourceTrust(r.source_trust)), 'local'])
+          const sourceTurnIds = srcTurn !== undefined ? [srcTurn.tid] : batch.map((r) => r.tid)
+          this.recordObservation({
+            entityKey: obs.entity,
+            summary: obs.summary,
+            priority: obs.priority,
+            eventDateMs: obs.eventDateMs ?? turnAtMs ?? null,
+            eventDateRaw: obs.eventDateRaw,
+            sourceTrust: derivedTrust,
+            sourceTurnIds,
           })
         }
         turns += batch.length
@@ -1792,7 +1876,11 @@ export class MemoryStore {
       const pairKeys = new Set<string>()
       const pairs: Array<{ subjectNorm: string; slotKey: string }> = []
       for (const st of [...semanticStates, ...matchedStates]) {
-        if (st.pinned || st.confirmationBasis === 'owner-stated') {
+        if (
+          st.pinned
+          || st.confirmationBasis === 'owner-stated'
+          || (st.confirmationBasis === 'model-inferred' && st.sourceTrust !== 'external' && !isAdditiveWorldSlot(st.slotKey))
+        ) {
           const subjectNorm = canonicalizeSubjectNorm(st.subject)
           const pk = `${subjectNorm}\u0000${st.slotKey}`
           if (!pairKeys.has(pk)) {
@@ -2198,7 +2286,26 @@ export class MemoryStore {
     const profiles = scored.filter((h) => h.kind === 'profile').slice(0, profileQuota)
     // 摘要也要独立名额：与 turn 同池竞争时，短文本的命中密度更高，不分名额会把 turn 挤掉
     const summaries = scored.filter((h) => h.kind === 'summary').slice(0, summaryQuota)
-    const reserved = profiles.length + summaries.length
+    // M2：归档观察独立配额（默认 0 保 479 题检索基线不变）
+    const obsQuota = q.obsQuota ?? 0
+    const obsHits: MemoryHit[] = obsQuota <= 0
+      ? []
+      : this.searchObservations({
+        text: q.text,
+        limit: obsQuota,
+        tiers: ['archived'],
+        includeExternal: false,
+      }).map((o, idx) => ({
+        kind: 'observation' as const,
+        id: o.obsId,
+        score: 1 / (60 + idx + 1),
+        origin: o.origin,
+        occurredAtMs: o.eventDateMs,
+        ...(o.eventDateRaw === null ? {} : { occurredRaw: o.eventDateRaw }),
+        text: `[${o.priority} | ${o.entityKey}] ${o.summary}`,
+        recallPath: 'observation' as RecallPath,
+      }))
+    const reserved = profiles.length + summaries.length + obsHits.length
     const factQuota = q.factQuota ?? Math.ceil((limit - reserved) / 2)
     const facts = scored.filter((h) => h.kind === 'fact').slice(0, factQuota)
     const turnQuota = Math.max(0, limit - reserved - facts.length)
@@ -2207,7 +2314,7 @@ export class MemoryStore {
     if (diversityCap > 0) {
       const perSession = new Map<string, number>()
       for (const h of scored) {
-        if (h.kind === 'fact' || h.kind === 'profile' || h.kind === 'summary') continue
+        if (h.kind === 'fact' || h.kind === 'profile' || h.kind === 'summary' || h.kind === 'observation') continue
         if (rest.length >= turnQuota) break
         const sid = h.kind === 'turn' ? (h.sessionId ?? '') : ''
         const used = perSession.get(sid) ?? 0
@@ -2216,12 +2323,295 @@ export class MemoryStore {
         rest.push(h)
       }
     } else {
-      rest.push(...scored.filter((h) => h.kind !== 'fact' && h.kind !== 'profile' && h.kind !== 'summary')
+      rest.push(...scored.filter((h) => h.kind !== 'fact' && h.kind !== 'profile' && h.kind !== 'summary' && h.kind !== 'observation')
         .slice(0, turnQuota))
     }
     // 分组配额决定「谁入选」，组内已按 score 排好；合并后总量已 <= limit，
     // 不能再全局重排后截断——那会把配额保证的小组整体挤掉（实测 profile 被 fact 挤出）。
-    return [...profiles, ...summaries, ...facts, ...rest].slice(0, limit)
+    return [...profiles, ...summaries, ...obsHits, ...facts, ...rest].slice(0, limit)
+  }
+
+  // ---- M2：热层观察账本（mem_observations + mem_fts_observations） ----
+
+  recordObservation(input: RecordObservationInput): string {
+    const obsId = `obs-${randomUUID()}`
+    const now = input.observedAtMs ?? Date.now()
+    const origin = input.origin ?? 'live'
+    const personaScope: PersonaScope = input.personaScope ?? 'shared'
+    const tier: ObservationTier = input.tier ?? 'active'
+    const priority = input.priority ?? 'P1'
+    const sourceTrust = coerceSourceTrust(input.sourceTrust ?? 'local')
+    const entityKey = input.entityKey.trim().slice(0, 60)
+    const summary = input.summary.trim().slice(0, 320)
+    const sourceTurnIds = JSON.stringify([...new Set(input.sourceTurnIds)])
+    const sourceFactIds = JSON.stringify([...new Set(input.sourceFactIds ?? [])])
+
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const info = this.db.prepare(
+        `INSERT INTO mem_observations (
+           obs_id, scope, origin, persona_scope, tier, priority, entity_key, summary,
+           event_date_ms, event_date_raw, observed_at_ms, source_trust,
+           source_turn_ids, source_fact_ids, supersedes_obs_id, updated_at_ms
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        obsId, SCOPE, origin, personaScope, tier, priority, entityKey, summary,
+        input.eventDateMs ?? null, input.eventDateRaw ?? null, now, sourceTrust,
+        sourceTurnIds, sourceFactIds, input.supersedesObsId ?? null, now,
+      )
+      const ftsBody = `${entityKey} ${summary}`
+      this.db.prepare('INSERT INTO mem_fts_observations(rowid, body) VALUES (?, ?)').run(info.lastInsertRowid, ftsBody)
+      this.db.exec('COMMIT')
+      return obsId
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  private mapObservationRow(r: {
+    obs_id: string
+    scope: string
+    origin: Origin
+    persona_scope: PersonaScope
+    tier: ObservationTier
+    priority: 'P0' | 'P1' | 'P2'
+    entity_key: string
+    summary: string
+    event_date_ms: number | null
+    event_date_raw: string | null
+    observed_at_ms: number
+    source_trust: SourceTrust
+    source_turn_ids: string
+    source_fact_ids: string
+    supersedes_obs_id: string | null
+    updated_at_ms: number
+  }): ObservationRow {
+    const parseArr = (raw: string): string[] => {
+      try {
+        const v = JSON.parse(raw)
+        return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+      } catch { return [] }
+    }
+    return {
+      obsId: r.obs_id,
+      scope: r.scope,
+      origin: r.origin,
+      personaScope: r.persona_scope,
+      tier: r.tier,
+      priority: r.priority,
+      entityKey: r.entity_key,
+      summary: r.summary,
+      eventDateMs: r.event_date_ms,
+      eventDateRaw: r.event_date_raw,
+      observedAtMs: r.observed_at_ms,
+      sourceTrust: r.source_trust,
+      sourceTurnIds: parseArr(r.source_turn_ids),
+      sourceFactIds: parseArr(r.source_fact_ids),
+      supersedesObsId: r.supersedes_obs_id,
+      updatedAtMs: r.updated_at_ms,
+    }
+  }
+
+  listHotObservations(opts: {
+    limit?: number
+    personaScope?: PersonaScope
+    includeArchived?: boolean
+    includeExternal?: boolean
+    entity?: string
+    fromMs?: number
+    toMs?: number
+  } = {}): ObservationRow[] {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 60))
+    const tiers = opts.includeArchived ? "('active','reflected','archived')" : "('active','reflected')"
+    const where: string[] = [
+      'scope = ?',
+      "origin = 'live'",
+      'deleted_at_ms IS NULL',
+      `tier IN ${tiers}`,
+    ]
+    const args: Array<string | number> = [SCOPE]
+    if (opts.includeExternal !== true) {
+      where.push("source_trust <> 'external'")
+    }
+    if (opts.personaScope !== undefined) {
+      where.push('persona_scope = ?')
+      args.push(opts.personaScope)
+    }
+    if (opts.entity !== undefined && opts.entity.trim() !== '') {
+      where.push('lower(entity_key) LIKE ?')
+      args.push(`%${opts.entity.trim().toLowerCase()}%`)
+    }
+    if (opts.fromMs !== undefined && Number.isFinite(opts.fromMs)) {
+      where.push('COALESCE(event_date_ms, observed_at_ms) >= ?')
+      args.push(opts.fromMs)
+    }
+    if (opts.toMs !== undefined && Number.isFinite(opts.toMs)) {
+      where.push('COALESCE(event_date_ms, observed_at_ms) <= ?')
+      args.push(opts.toMs)
+    }
+    const rows = this.db.prepare(
+      `SELECT obs_id, scope, origin, persona_scope, tier, priority, entity_key, summary,
+              event_date_ms, event_date_raw, observed_at_ms, source_trust,
+              source_turn_ids, source_fact_ids, supersedes_obs_id, updated_at_ms
+         FROM mem_observations
+        WHERE ${where.join(' AND ')}
+        ORDER BY COALESCE(event_date_ms, observed_at_ms) ASC, observed_at_ms ASC
+        LIMIT ?`,
+    ).all(...args, limit) as unknown as Parameters<MemoryStore['mapObservationRow']>[0][]
+    return rows.map((r) => this.mapObservationRow(r))
+  }
+
+  searchObservations(opts: {
+    text: string
+    limit?: number
+    tiers?: ObservationTier[]
+    entity?: string
+    fromMs?: number
+    toMs?: number
+    includeExternal?: boolean
+  }): ObservationRow[] {
+    const limit = Math.max(1, Math.min(100, opts.limit ?? 10))
+    const tiers = opts.tiers && opts.tiers.length > 0 ? opts.tiers : ['active', 'reflected', 'archived']
+    const tierClause = `o.tier IN (${tiers.map(() => '?').join(',')})`
+    const tokens = tokenize(opts.text).filter((t) => t.length >= 2)
+    const whereBase: string[] = [
+      'o.scope = ?',
+      "o.origin = 'live'",
+      'o.deleted_at_ms IS NULL',
+      tierClause,
+    ]
+    const baseArgs: Array<string | number> = [SCOPE, ...tiers]
+    if (opts.includeExternal !== true) whereBase.push("o.source_trust <> 'external'")
+    if (opts.entity !== undefined && opts.entity.trim() !== '') {
+      whereBase.push('lower(o.entity_key) LIKE ?')
+      baseArgs.push(`%${opts.entity.trim().toLowerCase()}%`)
+    }
+    if (opts.fromMs !== undefined && Number.isFinite(opts.fromMs)) {
+      whereBase.push('COALESCE(o.event_date_ms, o.observed_at_ms) >= ?')
+      baseArgs.push(opts.fromMs)
+    }
+    if (opts.toMs !== undefined && Number.isFinite(opts.toMs)) {
+      whereBase.push('COALESCE(o.event_date_ms, o.observed_at_ms) <= ?')
+      baseArgs.push(opts.toMs)
+    }
+
+    const found = new Map<string, ObservationRow>()
+    // 1) FTS5 trigram（针对 >= 3 字符词）
+    const ftsTokens = tokens.filter((t) => t.length >= 3).slice(0, 8)
+    if (ftsTokens.length > 0) {
+      const matchExpr = ftsTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+      try {
+        const ftsRows = this.db.prepare(
+          `SELECT o.obs_id, o.scope, o.origin, o.persona_scope, o.tier, o.priority, o.entity_key, o.summary,
+                  o.event_date_ms, o.event_date_raw, o.observed_at_ms, o.source_trust,
+                  o.source_turn_ids, o.source_fact_ids, o.supersedes_obs_id, o.updated_at_ms
+             FROM mem_fts_observations f
+             JOIN mem_observations o ON o.rowid = f.rowid
+            WHERE mem_fts_observations MATCH ? AND ${whereBase.join(' AND ')}
+            ORDER BY bm25(mem_fts_observations) ASC
+            LIMIT ?`,
+        ).all(matchExpr, ...baseArgs, limit) as unknown as Parameters<MemoryStore['mapObservationRow']>[0][]
+        for (const r of ftsRows) found.set(r.obs_id, this.mapObservationRow(r))
+      } catch { /* FTS 解析异常时回落 LIKE */ }
+    }
+
+    // 2) LIKE 兜底（覆盖 2 字中文与短词）
+    if (found.size < limit && tokens.length > 0) {
+      const pats = tokens.slice(0, 6).map((t) => `%${escapeLike(t)}%`)
+      const likeConds = pats.map(() => "(o.entity_key LIKE ? ESCAPE '\\' OR o.summary LIKE ? ESCAPE '\\')").join(' OR ')
+      const likeRows = this.db.prepare(
+        `SELECT o.obs_id, o.scope, o.origin, o.persona_scope, o.tier, o.priority, o.entity_key, o.summary,
+                o.event_date_ms, o.event_date_raw, o.observed_at_ms, o.source_trust,
+                o.source_turn_ids, o.source_fact_ids, o.supersedes_obs_id, o.updated_at_ms
+           FROM mem_observations o
+          WHERE ${whereBase.join(' AND ')} AND (${likeConds})
+          ORDER BY COALESCE(o.event_date_ms, o.observed_at_ms) DESC
+          LIMIT ?`,
+      ).all(...baseArgs, ...pats.flatMap((p) => [p, p]), limit) as unknown as Parameters<MemoryStore['mapObservationRow']>[0][]
+      for (const r of likeRows) {
+        if (!found.has(r.obs_id)) found.set(r.obs_id, this.mapObservationRow(r))
+      }
+    }
+
+    // 3) 若查询词为空但给了 entity/日期范围，直接按时间列出
+    if (found.size === 0 && tokens.length === 0) {
+      const rows = this.db.prepare(
+        `SELECT o.obs_id, o.scope, o.origin, o.persona_scope, o.tier, o.priority, o.entity_key, o.summary,
+                o.event_date_ms, o.event_date_raw, o.observed_at_ms, o.source_trust,
+                o.source_turn_ids, o.source_fact_ids, o.supersedes_obs_id, o.updated_at_ms
+           FROM mem_observations o
+          WHERE ${whereBase.join(' AND ')}
+          ORDER BY COALESCE(o.event_date_ms, o.observed_at_ms) DESC
+          LIMIT ?`,
+      ).all(...baseArgs, limit) as unknown as Parameters<MemoryStore['mapObservationRow']>[0][]
+      for (const r of rows) found.set(r.obs_id, this.mapObservationRow(r))
+    }
+
+    return [...found.values()].slice(0, limit)
+  }
+
+  archiveObservations(obsIds: readonly string[]): number {
+    if (obsIds.length === 0) return 0
+    const now = Date.now()
+    const placeholders = obsIds.map(() => '?').join(',')
+    const info = this.db.prepare(
+      `UPDATE mem_observations SET tier = 'archived', updated_at_ms = ?
+        WHERE obs_id IN (${placeholders}) AND deleted_at_ms IS NULL AND tier <> 'archived'`,
+    ).run(now, ...obsIds)
+    return Number(info.changes ?? 0)
+  }
+
+  applyReflectionCommit(opts: {
+    baseSeq: number
+    sourceTurnIds: string[]
+    archiveIds: string[]
+    create: RecordObservationInput[]
+  }): { ok: boolean; conflicted?: boolean } {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const conflicts = this.detectWritebackConflicts(opts.baseSeq, { sourceTurnIds: opts.sourceTurnIds })
+      if (conflicts.length > 0) {
+        this.db.exec('ROLLBACK')
+        return { ok: false, conflicted: true }
+      }
+      const now = Date.now()
+      if (opts.archiveIds.length > 0) {
+        const ph = opts.archiveIds.map(() => '?').join(',')
+        this.db.prepare(
+          `UPDATE mem_observations SET tier = 'archived', updated_at_ms = ?
+            WHERE obs_id IN (${ph}) AND deleted_at_ms IS NULL`,
+        ).run(now, ...opts.archiveIds)
+      }
+      const insertStmt = this.db.prepare(
+        `INSERT INTO mem_observations (
+           obs_id, scope, origin, persona_scope, tier, priority, entity_key, summary,
+           event_date_ms, event_date_raw, observed_at_ms, source_trust,
+           source_turn_ids, source_fact_ids, supersedes_obs_id, updated_at_ms
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      const ftsStmt = this.db.prepare('INSERT INTO mem_fts_observations(rowid, body) VALUES (?, ?)')
+      for (const input of opts.create) {
+        const obsId = `obs-${randomUUID()}`
+        const entityKey = input.entityKey.trim().slice(0, 60)
+        const summary = input.summary.trim().slice(0, 320)
+        const info = insertStmt.run(
+          obsId, SCOPE, input.origin ?? 'live', input.personaScope ?? 'shared',
+          input.tier ?? 'reflected', input.priority ?? 'P1', entityKey, summary,
+          input.eventDateMs ?? null, input.eventDateRaw ?? null, input.observedAtMs ?? now,
+          coerceSourceTrust(input.sourceTrust ?? 'local'),
+          JSON.stringify([...new Set(input.sourceTurnIds)]),
+          JSON.stringify([...new Set(input.sourceFactIds ?? [])]),
+          input.supersedesObsId ?? null, now,
+        )
+        ftsStmt.run(info.lastInsertRowid, `${entityKey} ${summary}`)
+      }
+      this.db.exec('COMMIT')
+      return { ok: true }
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
 
   /**
@@ -2634,6 +3024,7 @@ export class MemoryStore {
    */
   turnsForSession(sessionId: string, opts: { limit?: number } = {}): Array<{
     turnId: string
+    turnIndex: number
     speaker: string
     text: string
     occurredAtMs: number | null
@@ -2641,13 +3032,14 @@ export class MemoryStore {
     spokenOffset: number | null
   }> {
     const rows = this.db.prepare(
-      `SELECT t.turn_id AS turnId, t.speaker AS speaker, t.occurred_at_ms AS occurredAtMs,
+      `SELECT t.turn_id AS turnId, t.turn_index AS turnIndex, t.speaker AS speaker, t.occurred_at_ms AS occurredAtMs,
               t.source_trust AS sourceTrust, t.spoken_offset AS spokenOffset, b.body AS body
          FROM mem_turns t LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.scope = ? AND t.session_id = ? AND t.deleted_at_ms IS NULL
         ORDER BY t.turn_index ASC LIMIT ?`,
     ).all(SCOPE, sessionId, opts.limit ?? 40) as Array<{
       turnId: string
+      turnIndex: number
       speaker: string
       occurredAtMs: number | null
       sourceTrust: string
@@ -2656,6 +3048,7 @@ export class MemoryStore {
     }>
     return rows.map((r) => ({
       turnId: r.turnId,
+      turnIndex: r.turnIndex,
       speaker: r.speaker,
       text: r.body ?? '',
       occurredAtMs: r.occurredAtMs,
@@ -2665,17 +3058,73 @@ export class MemoryStore {
   }
 
   /**
-   * 列出现有会话（按最近活动倒序），每个带轮数与首条消息。
-   *
-   * 供 `prts_session_recall` 使用：模型此前完全不知道历史上有哪些会话，
-   * 只能靠语义检索碰运气。有了这个才能「先看目录、再读某一章」。
+   * M3：按中心轮次取邻域对话窗口 `[centerIndex - radius, centerIndex + radius]`，
+   * 解决长会话（>40 轮）后段原文无法回读的断桥。`radius` 默认 6，上限 20。
    */
-  sessionsWithTurns(limit = 20): Array<{
+  turnsAroundSessionIndex(
+    sessionId: string,
+    centerIndex: number,
+    radius = 6,
+  ): Array<{
+    turnId: string
+    turnIndex: number
+    speaker: string
+    text: string
+    occurredAtMs: number | null
+    sourceTrust: SourceTrust
+  }> {
+    const center = Math.max(0, Math.floor(centerIndex))
+    const r = Math.max(0, Math.min(20, Math.floor(radius)))
+    const lo = Math.max(0, center - r)
+    const hi = center + r
+    const rows = this.db.prepare(
+      `SELECT t.turn_id AS turnId, t.turn_index AS turnIndex, t.speaker AS speaker,
+              t.occurred_at_ms AS occurredAtMs, t.source_trust AS sourceTrust, b.body AS body
+         FROM mem_turns t LEFT JOIN mem_bodies b ON b.body_ref = t.body_ref
+        WHERE t.scope = ? AND t.session_id = ? AND t.deleted_at_ms IS NULL
+          AND t.turn_index >= ? AND t.turn_index <= ?
+        ORDER BY t.turn_index ASC`,
+    ).all(SCOPE, sessionId, lo, hi) as Array<{
+      turnId: string
+      turnIndex: number
+      speaker: string
+      occurredAtMs: number | null
+      sourceTrust: string
+      body: string | null
+    }>
+    return rows.map((row) => ({
+      turnId: row.turnId,
+      turnIndex: row.turnIndex,
+      speaker: row.speaker,
+      text: row.body ?? '',
+      occurredAtMs: row.occurredAtMs,
+      sourceTrust: coerceSourceTrust(row.sourceTrust),
+    }))
+  }
+
+  /**
+   * 列出现有会话（按最近活动倒序），每个带轮数与首条消息；M3 支持可选日期区间过滤。
+   */
+  sessionsWithTurns(
+    limit = 20,
+    opts: { fromMs?: number; toMs?: number } = {},
+  ): Array<{
     sessionId: string
     turnCount: number
     lastAtMs: number | null
     firstText: string
   }> {
+    const having: string[] = []
+    const havingArgs: number[] = []
+    if (opts.fromMs !== undefined && Number.isFinite(opts.fromMs)) {
+      having.push('MAX(t.occurred_at_ms) >= ?')
+      havingArgs.push(opts.fromMs)
+    }
+    if (opts.toMs !== undefined && Number.isFinite(opts.toMs)) {
+      having.push('MAX(t.occurred_at_ms) <= ?')
+      havingArgs.push(opts.toMs)
+    }
+    const havingClause = having.length > 0 ? `HAVING ${having.join(' AND ')}` : ''
     const rows = this.db.prepare(
       `SELECT t.session_id AS sessionId,
               COUNT(*) AS turnCount,
@@ -2688,9 +3137,10 @@ export class MemoryStore {
          FROM mem_turns t
         WHERE t.scope = ? AND t.deleted_at_ms IS NULL
         GROUP BY t.session_id
+        ${havingClause}
         ORDER BY lastAtMs DESC
         LIMIT ?`,
-    ).all(SCOPE, limit) as Array<{
+    ).all(SCOPE, ...havingArgs, limit) as Array<{
       sessionId: string
       turnCount: number
       lastAtMs: number | null
@@ -2815,6 +3265,7 @@ export class MemoryStore {
           policyRules: [],
           timelineEvents: [],
           worldStates: [],
+          observations: [],
           vectors: 0,
           mentions: 0,
           orphanEntities: 0,
