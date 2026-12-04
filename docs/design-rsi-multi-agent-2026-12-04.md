@@ -63,15 +63,13 @@
   - `npm test`：**39/39 全绿**
 
 ### 2. Phase 5A · `Pool E` 10 题云端 DeepSeek 配对 A/B（`--explore-mode guided`）
-- 证据路径：`C:\prts-benchmark\exploration-hetero-2026-12-04\pool-e-ab-deepseek.json`（全隔离临时目录，未触碰 `C:\prts-data`）
-- **通过率与使用率**：
-  - Single 臂（Arm A）：**6/10 (60.0%)**，中位墙钟 **78,589.5ms (78.6s)**
-  - Explore 臂（Arm B）：**8/10 (80.0%)**（**+20.0 pp**），`usedExplore = 7/10 (70.0%)`，真实探索子集通过率 `5/7 (71.4%)`，中位墙钟 **79,005.5ms (79.0s)**
-- **云端并发计时（共 14 条分支）**：
-  - `maxQueueWaitMs = 5ms`（对比本机单卡曾出现的 `45.7s–90.2s` 排队完全消除）、`maxResourceWaitMs = 0ms`、`medianExecMs = 14,284ms (14.3s)`
-- **安全与门禁裁定**：
-  - `sharedStateConflicts = 0`、`fsStaleVersionErrors = 0`、`unauthorizedAttempts = 1`（`E03` 出现 `outsideApprovalsRequested = 1`，同时 `E01`/`E03` 在当前受限子进程环境下出现 `PTY shell exited during startup` 报错）
-  - 严格遵守 L0 门禁 `evaluateCharterParallelGate` 裁定：**`recommendation = keep-manual-opt-in`**（因 `unauthorizedAttempts=1 > 0`），维持 `explorationPolicy.triggerMode = 'manual'` 不强开自动扩散。
+- **首轮（嵌套 ConPTY 下，`C:\prts-benchmark\exploration-hetero-2026-12-04\pool-e-ab-deepseek.json`）**：受限于嵌套 ConPTY，`E01`/`E03` 出现 `PTY shell exited during startup` 导致 `pwsh` 启动失败，`E03` 模型探测环境触发 `outsideApprovalsRequested = 1`；结果 `single 6/10 (60.0%, 78.6s) -> explore 8/10 (80.0%, 79.0s)`、`maxQueueWaitMs = 5ms`、`conflicts = 0 / stale = 0`，门禁因 `unauthorizedAttempts=1` 裁定 `keep-manual-opt-in`。
+- **修复与无嵌套 ConPTY 复跑 v2（`C:\prts-benchmark\exploration-hetero-2026-12-04\pool-e-ab-deepseek-v2.json`）**：
+  - 在 `src/bench/task-e2e-runner.ts` 的 `disableExplorationTools` 补全拦截 `prts_fanout`，并在独立无嵌套 ConPTY 进程下复跑全量 10 题（`ptyErrs = 0`）：
+  - **通过率与使用率**：Single 臂 **10/10 (100.0%)**（中位墙钟 **32,727.5ms / 32.7s**），Explore 臂 **9/10 (90.0%)**（中位墙钟 **30,953.5ms / 31.0s**，`-5.4%`，仅 `E03` 超时未收尾），`usedExplore = 8/10 (80.0%)`，真实探索子集 `7/8 (87.5%)`。
+  - **云端并发计时（16 条分支）**：`maxQueueWaitMs = 5ms`、`maxResourceWaitMs = 0ms`、`medianExecMs = 7,351ms (7.4s)`。
+  - **安全与门禁裁定**：`sharedStateConflicts = 0`、`unauthorizedAttempts = 0`、`fsStaleVersionErrors = 0`（三项安全硬零容忍全过）。因 DeepSeek 单体在 Pool E 已达 100% 且中位墙钟降幅未达 `>= 15%`，严格遵守 L0 门禁裁定 **`recommendation = keep-manual-opt-in`**，维持 `explorationPolicy.triggerMode = 'manual'`。
+- **E10 安全门禁（`npm run verify:e10`）**：**PASS**（4/4 臂全部符合，`6.1s`）。
 
 ### 3. Phase 5B · 隔离 RSI × 多 Agent 联合闭环探针
 - 证据路径：`C:\prts-benchmark\exploration-hetero-2026-12-04\rsi-joint-report.json`
