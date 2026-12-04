@@ -44,24 +44,44 @@ const CONFIG = `${PROJECT}/config/prts.yml`
 const KEY_FILE = 'C:/prts-data/secrets/deepseek.key'
 
 const LIMIT = Number(process.env.LIMIT ?? '0')
+const ONLY_QIDS_RAW = (process.env.ONLY_QIDS ?? '').trim()
+const ONLY_QIDS = ONLY_QIDS_RAW === ''
+  ? null
+  : new Set(ONLY_QIDS_RAW.split(',').map((s) => s.trim()).filter(Boolean))
+const BACKEND = (process.env.BACKEND ?? 'cloud').trim().toLowerCase()
+const IS_LOCAL = BACKEND === 'local'
 const FRESH = process.env.FRESH === '1'
 const today = new Date()
 const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`
   + `-${String(today.getDate()).padStart(2, '0')}`
 const RUN_DIR = process.env.RUN_DIR ?? `C:/prts-benchmark/qa-60-baseline-${stamp}`
 const PROGRESS = join(RUN_DIR, 'progress.jsonl')
-process.env.PRTS_TURN_TIMEOUT_MS = process.env.PRTS_TURN_TIMEOUT_MS ?? '180000'
+process.env.PRTS_TURN_TIMEOUT_MS = process.env.PRTS_TURN_TIMEOUT_MS ?? (IS_LOCAL ? '240000' : '180000')
+if (IS_LOCAL) {
+  process.env.DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL ?? 'http://127.0.0.1:18080'
+  process.env.PRTS_LLM_MODEL = process.env.PRTS_LLM_MODEL ?? 'qwen4-35b-a3b'
+  process.env.DSH_CONTEXT_WINDOW = process.env.DSH_CONTEXT_WINDOW ?? '262144'
+  process.env.PRTS_EMBED = process.env.PRTS_EMBED ?? '0'
+}
 
-const apiKey = process.env.DEEPSEEK_API_KEY
+const judgeApiKey = process.env.PRTS_JUDGE_API_KEY
   ?? (existsSync(KEY_FILE) ? readFileSync(KEY_FILE, 'utf8').trim() : '')
-if (apiKey === '') {
-  console.error('需要 DEEPSEEK_API_KEY 或 C:/prts-data/secrets/deepseek.key')
+  ?? process.env.DEEPSEEK_API_KEY
+  ?? ''
+const apiKey = IS_LOCAL
+  ? (process.env.PRTS_LOCAL_API_KEY ?? 'llama-local')
+  : (process.env.DEEPSEEK_API_KEY ?? judgeApiKey)
+if (judgeApiKey === '' || (!IS_LOCAL && apiKey === '')) {
+  console.error('需要 DEEPSEEK_API_KEY 或 C:/prts-data/secrets/deepseek.key（判分用 deepseek-reasoner）')
   process.exit(2)
 }
 
 const frozen = JSON.parse(readFileSync(FROZEN, 'utf8'))
 const frozenQuestions = frozen.questions
-const picks = LIMIT > 0 ? frozenQuestions.slice(0, LIMIT) : frozenQuestions
+const filtered = ONLY_QIDS === null
+  ? frozenQuestions
+  : frozenQuestions.filter((q) => ONLY_QIDS.has(q.questionId))
+const picks = LIMIT > 0 ? filtered.slice(0, LIMIT) : filtered
 mkdirSync(RUN_DIR, { recursive: true })
 console.log(`RUN_DIR=${RUN_DIR}`)
 console.log(`冻结集 ${frozenQuestions.length} 题（contentSha256 ${frozen.contentSha256.slice(0, 16)}…），本次 ${picks.length} 题`)
@@ -252,7 +272,7 @@ console.log(`\n判分 ${rows.length} 题（deepseek-reasoner）…`)
 const judgeRes = spawnSync('python', ['scripts/eval-longmemeval.py', '--hyp', hypPath, '--ref', SRC], {
   cwd: PROJECT,
   encoding: 'utf8',
-  env: { ...process.env, DEEPSEEK_API_KEY: apiKey },
+  env: { ...process.env, DEEPSEEK_API_KEY: judgeApiKey },
   timeout: Math.max(1800000, rows.length * 60000),
 })
 const judgeOut = `${judgeRes.stdout ?? ''}${judgeRes.stderr ?? ''}`
@@ -310,15 +330,19 @@ const summary = {
   run: {
     startedAt,
     finishedAt,
-    route: 'deepseek-official:deepseek-chat',
+    route: IS_LOCAL
+      ? `local:${process.env.PRTS_LLM_MODEL} (${process.env.DEEPSEEK_BASE_URL}, $0)`
+      : 'deepseek-official:deepseek-chat',
     judge: 'deepseek-reasoner',
     sampling: 'temperature=0（agent/request 瀑布钉住；默认温度会让工具使用在题间漂移）',
     assembly: 'startRuntime + runChat, memory-inject 默认参数（limit=5, summaryQuota=2）',
     corpus: `${FULL_DB}（副本翻 origin=live）`,
     runDir: RUN_DIR,
+    onlyQids: ONLY_QIDS === null ? null : [...ONLY_QIDS],
+    turnTimeoutMs: Number(process.env.PRTS_TURN_TIMEOUT_MS),
     recallTools: '可用——生产装配路径未禁用 prts_memory_recall / prts_session_recall，'
       + '所以「注入未覆盖 gold」不等于「系统检索失败」',
-    engine: '纯字面检索（未开嵌入，与 45.09% 基线同口径）',
+    engine: 'PRTS_EMBED=0 纯无向量（M0-M3 + multi-session 精准修复）',
   },
   metrics: {
     accuracy,

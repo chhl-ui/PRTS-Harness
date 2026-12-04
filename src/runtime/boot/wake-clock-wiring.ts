@@ -101,7 +101,7 @@ export function wireWakeClock(input: {
       }),
       canSpend: () => checkCostGate(cost, costGateConfig).ok
         && arbiter.check('proactive-wake').ok
-        && !gpuMutex.isForegroundBusy(),
+        && !gpuMutex.isForegroundTurnBusy(),
       silenceBudget,
       deliver: async (reason) => {
         const lease = arbiter.acquire('proactive-wake')

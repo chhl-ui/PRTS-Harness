@@ -324,7 +324,7 @@ test('GM4: backgroundSlots=2 允许两个后台租约并发，前台仍阻断新
   assert.equal(gpuMutex.stats().backgroundActive, false)
 })
 
-test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBackgroundSlots 默认 2 且最大钳到 2', () => {
+test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBackgroundSlots 默认 1 且最大钳到 2', () => {
   const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 2 })
   const r1 = gpuMutex.tryAcquireBackground('try1')
   const r2 = gpuMutex.tryAcquireBackground('try2')
@@ -340,16 +340,122 @@ test('GM5: tryAcquireBackground 按 backgroundSlots 占槽，resolveLocalGpuBack
   r2?.()
   r4?.()
 
-  assert.equal(resolveLocalGpuBackgroundSlots({}), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({}), 1)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1' }), 1)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '2' }), 2)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: ' 2 ' }), 2)
   assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '3' }), 2, '超出本地实测上限必须钳到 2')
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '0' }), 2, '0 不是关闭后台的合法语义，回落默认 2')
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '-1' }), 2)
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: 'abc' }), 2)
-  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1.5' }), 2)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '0' }), 1, '0 不是关闭后台的合法语义，回落默认 1')
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '-1' }), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: 'abc' }), 1)
+  assert.equal(resolveLocalGpuBackgroundSlots({ PRTS_GPU_BACKGROUND_SLOTS: '1.5' }), 1)
 
   const defaulted = createLocalGpuMutex({ enabled: true })
-  assert.equal(defaulted.stats().backgroundSlots, 2, '默认匹配本地 2 路并发甜点')
+  assert.equal(defaulted.stats().backgroundSlots, 1, '本地单卡默认严格 1 后台槽位')
+})
+
+test('GM6: 回合级前台锁封堵工具调用步间的后台插队且不死锁派生 worker，memoryScheduler 遇新回合批边界让路', async () => {
+  const t = makeTmp('prts-p1f-gm6-')
+  tmps.push(t)
+  const store = MemoryStore.open(join(t.dir, 'memory.sqlite'))
+  disposers.push(() => store.close())
+  for (let i = 0; i < 4; i++) {
+    store.recordTurn({
+      actor: 'system',
+      sessionId: 's-gm6-hist',
+      turnIndex: i,
+      speaker: 'user',
+      text: `历史记录第 ${i} 条：测试批次让路机制`,
+    })
+  }
+
+  const gpuMutex = createLocalGpuMutex({ enabled: true, backgroundSlots: 1 })
+  const eventMap = new Map<string, Array<(p: unknown) => void>>()
+  const events = {
+    on(name: string, fn: (p: unknown) => void): () => void {
+      const list = eventMap.get(name) ?? []
+      list.push(fn)
+      eventMap.set(name, list)
+      return () => {
+        const cur = eventMap.get(name)
+        if (!cur) return
+        const idx = cur.indexOf(fn)
+        if (idx >= 0) cur.splice(idx, 1)
+      }
+    },
+    emit(name: string, payload: unknown) {
+      for (const fn of [...(eventMap.get(name) ?? [])]) fn(payload)
+    },
+  }
+
+  const pipe = buildStreamPipeline('lock-first', gpuMutex, () => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: 'text-delta', text: 'step1' }
+    },
+  }))
+  // 重新以带 events 的锁测试回合级前台占用
+  pipe.lockCtrl.dispose()
+  const turnLock = attachForegroundGpuLock(
+    {
+      on: (name, fn) => {
+        if (name === 'session/event' || name === 'session/disposed') return () => {}
+        return () => {}
+      },
+    },
+    gpuMutex,
+    { events },
+  )
+
+  // 1. 前台回合开始（agent/inbox/claimed），即使当前未在 llm/stream（工具执行空隙）
+  events.emit('agent/inbox/claimed', { agent: { session: { id: 's-fg-1' } } })
+  assert.equal(gpuMutex.stats().foregroundTurnActive, 1)
+  assert.equal(gpuMutex.isForegroundTurnBusy(), true)
+  assert.equal(gpuMutex.isForegroundBusy(), false, '工具执行空隙流计数应为 0')
+
+  // 环境常驻后台（tryAcquireBackground）在步间空隙必须被拦截
+  assert.equal(gpuMutex.tryAcquireBackground('memory-scheduler'), null, '工具调用步间空隙绝不允许常驻后台插队')
+
+  // 前台派生 worker（acquireBackground）在父流暂停时可正常拿到单后台槽位，绝不死锁
+  const workerRel = await gpuMutex.acquireBackground('fanout-child')
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 1)
+  workerRel()
+  assert.equal(gpuMutex.stats().backgroundActiveCount, 0)
+
+  // 2. 回合结束后释放回合锁，常驻后台恢复可准入
+  events.emit('agent/turn-stopping', { agent: { session: { id: 's-fg-1' } } })
+  assert.equal(gpuMutex.stats().foregroundTurnActive, 0)
+  assert.equal(gpuMutex.isForegroundTurnBusy(), false)
+  const bgPermit = gpuMutex.tryAcquireBackground('memory-scheduler')
+  assert.notEqual(bgPermit, null)
+  bgPermit?.()
+
+  // 3. memoryScheduler 正在分批抽取（batchSize=1, limit=4），第 1 批进行中前台发来新回合：
+  //    必须在第 1 批结束后批边界中止让路，绝不继续跑完 4 批占死 GPU。
+  let batchCalls = 0
+  const sch = attachMemoryScheduler({
+    store,
+    events,
+    gpuMutex,
+    factsLimit: 4,
+    factsBatch: 1,
+    idleMs: 60_000,
+    generator: async () => ({
+      model: 'fake',
+      async generate() {
+        batchCalls += 1
+        if (batchCalls === 1) {
+          events.emit('agent/inbox/claimed', { agent: { session: { id: 's-fg-2' } } })
+        }
+        return '[]'
+      },
+    }),
+  })
+  await sch.runOnce()
+  assert.equal(batchCalls, 1, '前台新回合到来后 memoryScheduler 必须在批边界协作让路，不得继续后续批次')
+  assert.ok(sch.stats().gpuDeferred >= 1)
+
+  events.emit('agent/turn-stopping', { agent: { session: { id: 's-fg-2' } } })
+  await sch.dispose()
+  turnLock.dispose()
+  pipe.tailCtrl.dispose()
 })

@@ -34,7 +34,8 @@ export interface ModelProfile {
  *   停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
  *   44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
  * - **llama-qwen4-35b**：本机 `llama.cpp b12977 (CUDA 13.5)` + `Qwen4-35B-A3B UD-Q4_K_XL`
- *   混合专家 + PLE 查表卸载预设（对应 `C:\local-llm\start-llama-qwen4-35b.cmd`，默认 `18080` 端口，256K + `q8_0` KV 主力档）。
+ *   动态 GPU MoE 专家缓存（`-cmoe --moe-cache-mib 5500`）+ `DFlash2 Q8_0` 投机草稿 + PLE 查表卸载预设
+ *   （对应 `C:\local-llm\start-llama-qwen4-35b.cmd`，默认 `18080` 端口，256K + `q8_0` KV 主力档；草稿缺失自动回退 `draft-mtp`）。
  * - **llama-sage-q4 / llama-sage-q8**：本机 `llama.cpp` + `Sage-A1.5`
  *   混合专家 CPU/GPU 卸载预设（对应 `C:\local-llm\start-llama-sage-{q4,q8}.cmd`，默认 `18080` 端口，保留作回退）。
  *

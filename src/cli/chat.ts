@@ -22,10 +22,12 @@ import type { PersonaStore } from '../persona/index.ts'
 import type { SkillStore } from '../skills/index.ts'
 import type { EmotionStore } from '../emotion/index.ts'
 import {
-  assistantAfterSeq, findArchiveRequest, resolveProgressHintMs, resolveTurnTimeoutMs, turnAbandonNotice, waitIdle,
+  assistantAfterSeq, findArchiveRequest, resolveProgressHintMs, resolveTurnConvergeBeforeMs,
+  resolveTurnTimeoutMs, turnAbandonNotice, turnConvergeSteerPrompt, waitIdle,
 } from '../runtime/agent-turn.ts'
 export {
-  assistantAfterSeq, findArchiveRequest, resolveProgressHintMs, resolveTurnTimeoutMs, turnAbandonNotice, waitIdle,
+  assistantAfterSeq, findArchiveRequest, resolveProgressHintMs, resolveTurnConvergeBeforeMs,
+  resolveTurnTimeoutMs, turnAbandonNotice, turnConvergeSteerPrompt, waitIdle,
 } from '../runtime/agent-turn.ts'
 import { listSessions, renderSessionLine } from '../runtime/session-table.ts'
 import {
@@ -255,9 +257,9 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
   /* eslint-disable @typescript-eslint/no-explicit-any */
   const ctx = deps.ctx as any
   const agents = ctx.get('agents') as {
-    create(o: unknown): Promise<{ agent: { status: string; followup(m: unknown): void; cancel?(c: unknown): void } }>
+    create(o: unknown): Promise<{ agent: { status: string; followup(m: unknown): void; steer?(m: unknown): void; cancel?(c: unknown): void } }>
     /** `/switch` 用：返回 bare Agent（不可 dispose，见 dsh-agent/lib/types/index.d.ts:138）。 */
-    get?(id: string): { status: string; followup(m: unknown): void; cancel?(c: unknown): void } | undefined
+    get?(id: string): { status: string; followup(m: unknown): void; steer?(m: unknown): void; cancel?(c: unknown): void } | undefined
   }
   const events = ctx.events as { on(name: string, fn: (e: unknown) => void): () => void } | undefined
   // agent/error 已由 startRuntime 挂的 error-report 写 stderr，不重复订阅。
@@ -342,7 +344,7 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
    * （流式文本、attempt、日志 seq），并丢弃旧会话的待审批请求。
    */
   const applySwitch = (
-    next: { status: string; followup(m: unknown): void; cancel?(c: unknown): void },
+    next: { status: string; followup(m: unknown): void; steer?(m: unknown): void; cancel?(c: unknown): void },
     target: string,
     opts: { alignSeenSeq?: boolean } = {},
   ): void => {
@@ -788,14 +790,30 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       streamed = ''
       attemptText = ''
       lastOutputAt = Date.now()
-      const progressHintMs = resolveProgressHintMs()
+      const turnTimeoutMs = resolveTurnTimeoutMs()
+      const progressHintMs = resolveProgressHintMs(turnTimeoutMs)
+      const convergeBeforeMs = resolveTurnConvergeBeforeMs(turnTimeoutMs)
       let stallHinted = false
+      let convergeSteered = false
       /** 本回合一收敛就置真：探活结果若晚于收敛到达，不再打印（否则像事后炮）。 */
       let turnSettled = false
-      const stallHint = (): ((elapsedMs: number) => void) | undefined => {
-        if (progressHintMs <= 0) return undefined
-        return () => {
-          if (stallHinted) return
+      const pollCallback = (): ((elapsedMs: number) => void) | undefined => {
+        if (progressHintMs <= 0 && convergeBeforeMs <= 0) return undefined
+        return (elapsedMs: number) => {
+          // 临近硬超时前发一次 steer 收口引导，要求停止新工具调用并汇总已有证据。
+          if (convergeBeforeMs > 0 && !convergeSteered && elapsedMs >= turnTimeoutMs - convergeBeforeMs) {
+            convergeSteered = true
+            if (agent.status === 'running' && typeof agent.steer === 'function') {
+              const remainingMs = Math.max(1_000, turnTimeoutMs - elapsedMs)
+              try {
+                agent.steer(createUserMessage({
+                  content: [{ type: 'text', text: turnConvergeSteerPrompt(remainingMs) }],
+                  source: { kind: 'user' },
+                }))
+              } catch { /* 收口引导失败不中断当前回合 */ }
+            }
+          }
+          if (progressHintMs <= 0 || stallHinted) return
           const silentMs = Date.now() - lastOutputAt
           if (silentMs < progressHintMs) return
           stallHinted = true
@@ -819,9 +837,18 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         content: [{ type: 'text', text: line }],
         source: { kind: 'user' },
       }))
-      const settled = await waitIdle(agent, resolveTurnTimeoutMs(), stallHint())
+      const settled = await waitIdle(agent, turnTimeoutMs, pollCallback())
       turnSettled = true
-      if (!settled) deps.out(turnAbandonNotice())
+      if (!settled) {
+        // 硬超时必须中止仍在跑的 agent 并短暂等它退出，防止僵尸回合继续占着本机 GPU 槽位。
+        deps.approvalBridge?.dropSession(sessionId)
+        try { agent.cancel?.({ kind: 'system' }) } catch { /* 取消失败不掩盖超时回执 */ }
+        const drainDeadline = Date.now() + Math.min(3_000, Math.max(200, Math.floor(turnTimeoutMs / 10)))
+        while (agent.status !== 'idle' && Date.now() < drainDeadline) {
+          await new Promise((r) => setTimeout(r, 50))
+        }
+        deps.out(turnAbandonNotice())
+      }
       // 日志兜底：某 provider 只发完整 block 不发 text-delta 时全靠它。
       // 会话日志的 assistant/message 可能晚于 status 变 idle 落盘，所以要多试几次；
       // 但已经流式写过终端就不空等（原来无条件等满 3 秒，是纯延迟）。

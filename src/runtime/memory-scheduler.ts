@@ -167,6 +167,17 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
   let disposed = false
   /** 在飞的一轮：`dispose()` 要等它收口，否则关库顺序会竞态。 */
   let current: Promise<void> | undefined
+  /** 当前模型阶段的协作让路控制器：前台新回合到来时中止批边界，立即把 GPU 让给前台。 */
+  let activeRunAbort: AbortController | undefined
+
+  const isForegroundEventPayload = (payload: unknown): boolean => {
+    const sid = (payload as { agent?: { session?: { id?: unknown } } } | undefined)?.agent?.session?.id
+    if (typeof sid !== 'string' || sid === '') return true
+    return !sid.startsWith('prts-clock-') && !sid.startsWith('subtask-')
+  }
+
+  const isForegroundBusyNow = (): boolean =>
+    deps.gpuMutex !== undefined && (deps.gpuMutex.isForegroundTurnBusy() || deps.gpuMutex.isForegroundBusy())
 
   const schedule = (delayMs: number): void => {
     if (disposed || timer !== undefined) return
@@ -199,7 +210,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
       let allowModelStages = !abort.signal.aborted
 
       if (allowModelStages && wantsModelOrEmbed && deps.gpuMutex !== undefined) {
-        if (deps.gpuMutex.isForegroundBusy()) {
+        if (isForegroundBusyNow()) {
           stats.gpuDeferred++
           allowModelStages = false
           schedule(idleMs)
@@ -227,19 +238,38 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
         }
       }
 
+      const runAbort = new AbortController()
+      const onParentAbort = (): void => { runAbort.abort(abort.signal.reason) }
+      if (abort.signal.aborted) runAbort.abort(abort.signal.reason)
+      else abort.signal.addEventListener('abort', onParentAbort, { once: true })
+      activeRunAbort = runAbort
+      let yieldedToForeground = false
+      const checkYield = (): boolean => {
+        if (abort.signal.aborted) return true
+        if (runAbort.signal.aborted || isForegroundBusyNow()) {
+          if (!yieldedToForeground) {
+            yieldedToForeground = true
+            stats.gpuDeferred++
+            schedule(idleMs)
+          }
+          return true
+        }
+        return false
+      }
+
       try {
         // 2. 事实抽取：生成器可用才跑。生成器自身/抽取失败都不影响规则成果。
         //    `factsLimit === 0` = 这一路被显式关掉：连 `generator` 都不调用（探活也是一次
         //    HTTP），也不记 `modelSkips`——「关闭」不是「模型缺席」。
         let activeGen: TextGenerator | undefined
-        if (allowModelStages && factsLimit > 0 && deps.generator !== undefined && !abort.signal.aborted) {
+        if (allowModelStages && factsLimit > 0 && deps.generator !== undefined && !checkYield()) {
           try { activeGen = await deps.generator() } catch { activeGen = undefined }
           if (activeGen === undefined) {
             stats.modelSkips++
-          } else {
+          } else if (!checkYield()) {
             const r = await deps.store.consolidateFacts({
               generator: activeGen, limit: factsLimit, batchSize: factsBatch,
-              actor: 'system', signal: abort.signal,
+              actor: 'system', signal: runAbort.signal,
               // 情绪只在「刚结束一回合」时才对得上（那正是 turn-stopping 触发的这一档）；
               // 启动 kick 补历史时拿到的是当下的情绪，属已知近似——
               // 取舍写在 `memory/lifecycle.ts:importanceFromValence` 的注释里。
@@ -247,24 +277,28 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
             })
             stats.factsTurns += r.turns
             stats.factsAdded += r.added
-            // 事实层 backlog 还在或遇到并发冲突中止：马上排下一轮，别等下一次对话空闲。
-            if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
-            // M2：Observer 完成后按水位线调度后台 Reflector（失败不影响主流程）
-            if (!abort.signal.aborted) {
-              try {
-                await runReflector(deps.store, { generator: activeGen })
-              } catch (e) {
-                log(`[prts] memory reflector failed: ${e instanceof Error ? e.message : String(e)}`)
+            if (r.stop === 'cancelled' && !abort.signal.aborted) {
+              checkYield()
+            } else if (!checkYield()) {
+              // 事实层 backlog 还在或遇到并发冲突中止：排下一轮（若有前台忙会在下轮入口自动延后）。
+              if (r.stop === 'budget' || r.stop === 'conflict' || rulesBudget) schedule(500)
+              // M2：Observer 完成后按水位线调度后台 Reflector（失败不影响主流程）
+              if (!checkYield()) {
+                try {
+                  await runReflector(deps.store, { generator: activeGen })
+                } catch (e) {
+                  log(`[prts] memory reflector failed: ${e instanceof Error ? e.message : String(e)}`)
+                }
               }
             }
           }
-        } else if (rulesBudget) {
+        } else if (rulesBudget && !yieldedToForeground) {
           schedule(500)
         }
 
-        // 2.5 可选认知投影编译（P1-e，仅当显式启用且未被 abort 时）
+        // 2.5 可选认知投影编译（P1-e，仅当显式启用且模型阶段放行、未被前台打断时）
         // 单独 try/catch：编译失败不得阻断随后的向量补齐阶段。
-        if (deps.compileCognitive === true && !abort.signal.aborted) {
+        if (allowModelStages && deps.compileCognitive === true && !checkYield()) {
           try {
             await deps.store.compileCognitiveProjections({
               ...(activeGen === undefined ? {} : { generator: activeGen }),
@@ -277,10 +311,10 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
         // 3. 向量补齐：与模型阶段独立——嵌入后端缺席/失败不拖垮前两段的成果。
         // kinds 显式含 turn：live 库量级小，且「咖啡→拿铁」式语义缺口在 turn 正文里；
         // 开启认知编译时一并补齐 policy_rule 与 world_state，供 Tier 3 语义门控召回。
-        if (allowModelStages && deps.embedder !== undefined && !abort.signal.aborted) {
+        if (allowModelStages && deps.embedder !== undefined && !checkYield()) {
           try {
             const emb = await deps.embedder()
-            if (emb !== undefined) {
+            if (emb !== undefined && !checkYield()) {
               const kinds: Array<'fact' | 'profile' | 'turn' | 'policy_rule' | 'world_state'> =
                 deps.compileCognitive === true
                   ? ['fact', 'profile', 'turn', 'policy_rule', 'world_state']
@@ -297,6 +331,8 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
           }
         }
       } finally {
+        abort.signal.removeEventListener('abort', onParentAbort)
+        if (activeRunAbort === runAbort) activeRunAbort = undefined
         arbiterLease?.release()
         gpuRelease?.()
       }
@@ -319,6 +355,15 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
       }
     }
   }
+
+  const offClaimed = deps.events?.on('agent/inbox/claimed', (payload) => {
+    if (!isForegroundEventPayload(payload)) return
+    // 前台新回合开始：立即取消尚未触发的后台巩固定时器，并在批边界中止正在跑的模型巩固。
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+    if (activeRunAbort !== undefined && !activeRunAbort.signal.aborted) {
+      activeRunAbort.abort(new Error('memory-scheduler: yielded to foreground turn'))
+    }
+  })
 
   const off = deps.events?.on('agent/turn-stopping', () => {
     // 每回合都重置 idle 计时：连续对话期间不抢资源。
@@ -349,6 +394,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
       disposed = true
       if (timer !== undefined) { clearTimeout(timer); timer = undefined }
       abort.abort()
+      offClaimed?.()
       off?.()
       const inflight = current
       if (inflight !== undefined) {

@@ -410,10 +410,15 @@ async function wireBootedRuntime(params: {
   })
   disposables.add('schedulers', () => backgroundActors.dispose(), 'backgroundActors')
 
+  const events = (ctx as unknown as {
+    events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
+  }).events
+
   const foregroundGpuLock = attachForegroundGpuLock(
     ctx as unknown as { on(name: string, fn: (...args: any[]) => any, options?: { global?: boolean; prepend?: boolean }): () => void },
     gpuMutex,
     {
+      ...(events === undefined ? {} : { events: events as { on(name: string, fn: (payload: unknown) => void): () => void } }),
       isBackgroundSession: (sid) =>
         backgroundActors.isBackgroundSession(sid)
         || (explorationRunner?.isExplorationSession(sid) ?? false)
@@ -454,9 +459,6 @@ async function wireBootedRuntime(params: {
   const { approvalBridge } = authorityWiring
 
   const stepAllocator = createStepAllocator(ledger)
-  const events = (ctx as unknown as {
-    events?: { on(name: string, fn: (...args: unknown[]) => void): () => void }
-  }).events
   const lastCacheReadBySession = new Map<string, number>()
   disposables.add('hooks', () => lastCacheReadBySession.clear(), 'lastCacheReadBySession')
 
@@ -811,6 +813,7 @@ async function wireBootedRuntime(params: {
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
     resolveWorkerRoute: workerRouteResolver,
     onSessionRoute: onWorkerSessionRoute,
+    gpuMutex,
     parentTurnStartedAtMs: (sid) => ledgerHooks.turnStartedAtMs(sid),
     allowedTools: policyBundle.subtaskAllowedTools,
   })
@@ -1405,14 +1408,30 @@ async function wireBootedRuntime(params: {
 
   async function distillSessionCards(sessionId: string): Promise<SessionDistillRow | undefined> {
     if (process.env.PRTS_DISTILL_ON_EXIT === '0' || memory === undefined) return undefined
-    const target = resolveConsolidateOpenAiTarget(process.env)
-    const generator = new OpenAIGenerator({
-      baseUrl: target.baseUrl,
-      model: target.model ?? 'qwen4-35b-a3b',
-      timeoutMs: Number(process.env.PRTS_DISTILL_TIMEOUT_MS ?? '30000'),
-      maxTokens: 640,
-    })
-    return distillSessionOnEnd(memory, sessionId, { generator })
+    const timeoutMs = Number(process.env.PRTS_DISTILL_TIMEOUT_MS ?? '30000')
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30_000
+    let gpuRelease: (() => void) | undefined
+    if (gpuMutex.enabled) {
+      const waitCtrl = new AbortController()
+      const waitTimer = setTimeout(() => waitCtrl.abort(new Error('distillSessionCards: gpu wait timeout')), effectiveTimeoutMs)
+      try {
+        gpuRelease = await gpuMutex.acquireBackground('session-distill', waitCtrl.signal)
+      } finally {
+        clearTimeout(waitTimer)
+      }
+    }
+    try {
+      const target = resolveConsolidateOpenAiTarget(process.env)
+      const generator = new OpenAIGenerator({
+        baseUrl: target.baseUrl,
+        model: target.model ?? 'qwen4-35b-a3b',
+        timeoutMs: effectiveTimeoutMs,
+        maxTokens: 640,
+      })
+      return await distillSessionOnEnd(memory, sessionId, { generator })
+    } finally {
+      gpuRelease?.()
+    }
   }
 
   return {

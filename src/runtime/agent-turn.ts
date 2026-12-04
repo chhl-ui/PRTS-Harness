@@ -112,6 +112,37 @@ export function resolveProgressHintMs(timeoutMs = resolveTurnTimeoutMs()): numbe
 }
 
 /**
+ * 回合临近硬超时前的强制收敛引导窗口（毫秒，相对总超时的剩余时间）。
+ *
+ * 解决本地多步深挖在 240s 预算下持续发工具调用、到点直接吐出 `[回合未收敛]` 的问题：
+ * - `0` 或负数表示显式关闭引导；
+ * - 未配置或非法值：`timeoutMs < 30_000` 返回 0（不干扰极短超时测试），否则按总超时的 25%
+ *   钳在 `[15s, 45s]`（240s 回合在 195s 触发，预留 45s 停止新工具调用并输出最终汇总）；
+ * - 显式正整数上限钳到 `floor(timeoutMs / 2)`，避免刚开局就催收口。
+ */
+export function resolveTurnConvergeBeforeMs(
+  timeoutMs = resolveTurnTimeoutMs(),
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const defaultMs = timeoutMs < 30_000
+    ? 0
+    : Math.min(45_000, Math.max(15_000, Math.floor(timeoutMs * 0.25)))
+  const raw = env.PRTS_TURN_CONVERGE_BEFORE_MS
+  if (raw === undefined || raw.trim() === '') return defaultMs
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return defaultMs
+  if (n <= 0) return 0
+  return Math.min(Math.max(1, Math.floor(timeoutMs / 2)), Math.floor(n))
+}
+
+/** 超时前注入的收口引导提示，经 `agent.steer` 在下一步边界送达。 */
+export function turnConvergeSteerPrompt(remainingMs: number): string {
+  const sec = Math.max(5, Math.ceil(remainingMs / 1000))
+  return `[系统时间提醒] 本回合剩余预算仅约 ${sec} 秒。请立即停止发起任何新的工具调用，`
+    + '仅基于已检索到的证据直接给出简洁、完整的最终答复；若仍有部分条目未查全，如实说明已查到的明细即可。'
+}
+
+/**
  * 回合超时（`settled === false`）时给博士的一行提示。
  *
  * 为什么必须提 `/task-bind`：超时只放弃**等待**，不终止账本里的任务——回合被打断

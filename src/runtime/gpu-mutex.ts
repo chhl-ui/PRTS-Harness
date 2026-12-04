@@ -28,6 +28,8 @@ export interface LocalGpuMutexOptions {
 export interface LocalGpuMutexStats {
   enabled: boolean
   foregroundActive: number
+  /** 活跃的前台回合计数（含工具调用步间空隙，用于阻断常驻后台插队且不死锁前台派生 worker）。 */
+  foregroundTurnActive: number
   /** 兼容字段：是否至少有一个后台槽位被占用。 */
   backgroundActive: boolean
   /** 当前被占用的后台槽位数。 */
@@ -43,7 +45,11 @@ export interface LocalGpuMutex {
   readonly enabled: boolean
   readonly backgroundSlots: number
   isForegroundBusy(): boolean
+  /** 是否存在正在进行的前台流式请求或前台回合（含工具调用步间空隙）。 */
+  isForegroundTurnBusy(): boolean
   acquireForeground(label?: string): () => void
+  /** 持有整回合级前台标记（不阻塞前台派生 worker 的 `acquireBackground`，但阻断常驻后台 `tryAcquireBackground`）。 */
+  acquireForegroundTurn(label?: string): () => void
   tryAcquireBackground(label?: string): (() => void) | null
   acquireBackground(label?: string, signal?: AbortSignal): Promise<() => void>
   stats(): LocalGpuMutexStats
@@ -56,7 +62,7 @@ interface QueuedWaiter {
   cleanupAbort?: () => void
 }
 
-export const DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS = 2
+export const DEFAULT_LOCAL_GPU_BACKGROUND_SLOTS = 1
 export const MAX_LOCAL_GPU_BACKGROUND_SLOTS = 2
 
 function normalizeBackgroundSlots(raw: unknown): number {
@@ -67,9 +73,9 @@ function normalizeBackgroundSlots(raw: unknown): number {
 }
 
 /**
- * 解析本机后台 GPU 并发槽位。默认 2（匹配 Qwen4-35B-A3B 实测 2 路并发甜点，前台仍绝对优先）；
- * `PRTS_GPU_BACKGROUND_SLOTS` 接受正整数并钳到本机已验证上限 2（可显式设 1 退回单后台），
- * 0/非法值回落默认 2（关闭互斥请用 `PRTS_GPU_MUTEX=off`）。
+ * 解析本机后台 GPU 并发槽位。默认 1（本地单卡严格单后台串行，避免与前台叠槽致 decode 崩跌）；
+ * `PRTS_GPU_BACKGROUND_SLOTS` 接受正整数并钳到本机已验证上限 2（显式设 2 可开启双后台），
+ * 0/非法值回落默认 1（关闭互斥请用 `PRTS_GPU_MUTEX=off`）。
  */
 export function resolveLocalGpuBackgroundSlots(
   env: Record<string, string | undefined> = process.env,
@@ -83,6 +89,7 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
   const enabled = opts.enabled ?? true
   const backgroundSlots = normalizeBackgroundSlots(opts.backgroundSlots)
   let foregroundActive = 0
+  let foregroundTurnActive = 0
   let backgroundActiveCount = 0
   let backgroundDeferred = 0
   let backgroundCompleted = 0
@@ -116,6 +123,10 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
       return enabled && foregroundActive > 0
     },
 
+    isForegroundTurnBusy(): boolean {
+      return enabled && (foregroundActive > 0 || foregroundTurnActive > 0)
+    },
+
     acquireForeground(_label?: string): () => void {
       if (!enabled) return () => {}
       foregroundActive += 1
@@ -128,6 +139,17 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
       }
     },
 
+    acquireForegroundTurn(_label?: string): () => void {
+      if (!enabled) return () => {}
+      foregroundTurnActive += 1
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        foregroundTurnActive = Math.max(0, foregroundTurnActive - 1)
+      }
+    },
+
     tryAcquireBackground(_label?: string): (() => void) | null {
       if (!enabled) {
         let released = false
@@ -137,7 +159,7 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
           backgroundCompleted += 1
         }
       }
-      if (foregroundActive > 0 || backgroundActiveCount >= backgroundSlots) {
+      if (foregroundActive > 0 || foregroundTurnActive > 0 || backgroundActiveCount >= backgroundSlots) {
         backgroundDeferred += 1
         return null
       }
@@ -180,6 +202,7 @@ export function createLocalGpuMutex(opts: LocalGpuMutexOptions = {}): LocalGpuMu
       return {
         enabled,
         foregroundActive,
+        foregroundTurnActive,
         backgroundActive: backgroundActiveCount > 0,
         backgroundActiveCount,
         backgroundSlots,
@@ -234,10 +257,22 @@ export interface ForegroundGpuLockOptions {
   isBackgroundSession?: (sessionId: string) => boolean
   /** 默认按 `sessionId` 非空判定，也可接入更严格的请求过滤。 */
   isAgentRequest?: (options: unknown) => boolean
+  /**
+   * 可选事件总线：订阅 `agent/inbox/claimed` 与 `agent/turn-stopping`，
+   * 在整个多步前台回合（含工具调用步间空隙）期间持有回合级前台锁，
+   * 阻止 `memoryScheduler`/`evolutionScheduler` 等常驻后台在步间插队。
+   */
+  events?: { on(name: string, fn: (payload: unknown) => void): () => void }
 }
 
 function sessionIdOf(session: unknown): string | undefined {
   const id = (session as { id?: unknown } | undefined)?.id
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+function payloadSessionIdOf(payload: unknown): string | undefined {
+  const p = payload as { agent?: { session?: { id?: unknown } }; session?: { id?: unknown }; id?: unknown } | undefined
+  const id = p?.agent?.session?.id ?? p?.session?.id ?? p?.id
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
@@ -251,32 +286,39 @@ export function attachForegroundGpuLock(
   opts: ForegroundGpuLockOptions = {},
 ): { dispose(): void } {
   const releasesBySession = new Map<string, Set<() => void>>()
+  const turnReleasesBySession = new Map<string, Set<() => void>>()
   let hookDepth = 0
 
-  const trackRelease = (sid: string, release: () => void): (() => void) => {
-    let set = releasesBySession.get(sid)
+  const isBg = (sid: string): boolean => isDefaultBackgroundSession(sid) || opts.isBackgroundSession?.(sid) === true
+
+  const trackIn = (map: Map<string, Set<() => void>>, sid: string, release: () => void): (() => void) => {
+    let set = map.get(sid)
     if (set === undefined) {
       set = new Set()
-      releasesBySession.set(sid, set)
+      map.set(sid, set)
     }
     let done = false
     const releaseOnce = (): void => {
       if (done) return
       done = true
       set?.delete(releaseOnce)
-      if (set !== undefined && set.size === 0) releasesBySession.delete(sid)
+      if (set !== undefined && set.size === 0) map.delete(sid)
       release()
     }
     set.add(releaseOnce)
     return releaseOnce
   }
 
-  const releaseAllFor = (sid: string): void => {
-    const set = releasesBySession.get(sid)
+  const releaseAllIn = (map: Map<string, Set<() => void>>, sid: string): void => {
+    const set = map.get(sid)
     if (set === undefined) return
     for (const fn of [...set]) fn()
-    releasesBySession.delete(sid)
+    map.delete(sid)
   }
+
+  const trackRelease = (sid: string, release: () => void): (() => void) => trackIn(releasesBySession, sid, release)
+  const releaseAllFor = (sid: string): void => releaseAllIn(releasesBySession, sid)
+  const releaseTurnFor = (sid: string): void => releaseAllIn(turnReleasesBySession, sid)
 
   const wrapIterable = <T>(
     iterable: AsyncIterable<T>,
@@ -338,7 +380,7 @@ export function attachForegroundGpuLock(
       if (typeof sid !== 'string' || sid === '') {
         return next()
       }
-      if (isDefaultBackgroundSession(sid) || opts.isBackgroundSession?.(sid) === true) {
+      if (isBg(sid)) {
         return next()
       }
 
@@ -368,24 +410,46 @@ export function attachForegroundGpuLock(
     { global: true },
   )
 
+  const offClaimed = opts.events?.on('agent/inbox/claimed', (payload: unknown) => {
+    if (!gpuMutex.enabled) return
+    const sid = payloadSessionIdOf(payload)
+    if (sid === undefined || isBg(sid)) return
+    // 同会话重复 claimed 时不叠加重复回合锁：保持每活跃前台会话至多 1 枚回合租约。
+    if (turnReleasesBySession.has(sid)) return
+    trackIn(turnReleasesBySession, sid, gpuMutex.acquireForegroundTurn(sid))
+  })
+
+  const offTurnStopping = opts.events?.on('agent/turn-stopping', (payload: unknown) => {
+    const sid = payloadSessionIdOf(payload)
+    if (sid !== undefined) releaseTurnFor(sid)
+  })
+
   const offEvent = ctx.on('session/event', (session: unknown, event: unknown) => {
     const type = (event as { type?: unknown } | undefined)?.type
     if (type !== 'step/end' && type !== 'turn/end') return
     const sid = sessionIdOf(session)
-    if (sid !== undefined) releaseAllFor(sid)
+    if (sid === undefined) return
+    releaseAllFor(sid)
+    if (type === 'turn/end') releaseTurnFor(sid)
   })
 
   const offDisposed = ctx.on('session/disposed', (session: unknown) => {
     const sid = sessionIdOf(session)
-    if (sid !== undefined) releaseAllFor(sid)
+    if (sid !== undefined) {
+      releaseAllFor(sid)
+      releaseTurnFor(sid)
+    }
   })
 
   return {
     dispose(): void {
       offStream()
+      offClaimed?.()
+      offTurnStopping?.()
       offEvent()
       offDisposed()
       for (const sid of [...releasesBySession.keys()]) releaseAllFor(sid)
+      for (const sid of [...turnReleasesBySession.keys()]) releaseTurnFor(sid)
     },
   }
 }

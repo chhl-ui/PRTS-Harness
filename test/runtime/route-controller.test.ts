@@ -295,9 +295,9 @@ test('RC6 真实 startRuntime 注册互补 prts-cloud / prts-local provider 且�
       resolveModelInfo?(provider: string, model: string): Promise<{ context?: { contextWindow?: number } } | undefined>
     }
     const cloudInfo = await llm.resolveModelInfo?.(PRTS_CLOUD_PROVIDER, 'deepseek-chat')
-    const localInfo = await llm.resolveModelInfo?.(PRTS_LOCAL_PROVIDER, 'sage-a1.5-q4')
+    const localInfo = await llm.resolveModelInfo?.(PRTS_LOCAL_PROVIDER, 'qwen4-35b-a3b')
     assert.equal(cloudInfo?.context?.contextWindow, 1_000_000, 'prts-cloud 应注册并汇报 1M 窗口')
-    assert.equal(localInfo?.context?.contextWindow, 131_072, 'prts-local 应注册并汇报 128K 窗口')
+    assert.equal(localInfo?.context?.contextWindow, 262_144, 'prts-local 应注册并汇报 256K 窗口')
   } finally {
     await app?.dispose()
     if (priorBase === undefined) delete process.env.DEEPSEEK_BASE_URL

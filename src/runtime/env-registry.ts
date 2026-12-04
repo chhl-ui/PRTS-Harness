@@ -157,6 +157,13 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     resolver: 'src/cli/chat.ts:resolveProgressHintMs',
   },
   {
+    name: 'PRTS_TURN_CONVERGE_BEFORE_MS',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '回合临近硬超时前的强制收口引导窗口（毫秒）。0 表示显式关掉超时前 steer 提醒，默认按总超时 25% 钳在 15–45s（<30s 回合自动关闭）。',
+    resolver: 'src/runtime/agent-turn.ts:resolveTurnConvergeBeforeMs',
+  },
+  {
     name: 'PRTS_CLOCK_SILENT_LIMIT',
     source: 'manual',
     zero: 'means-off',
@@ -235,6 +242,7 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
 export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_TURN_TIMEOUT_MS',
   'PRTS_TURN_PROGRESS_MS',
+  'PRTS_TURN_CONVERGE_BEFORE_MS',
   'PRTS_CLOCK_SILENT_LIMIT',
   'PRTS_CLOCK_STALE_HOURS',
   // 0 被 envNum 静默吃掉的四条（docs/TODO.md §L L1—L4）：解析函数已落地，

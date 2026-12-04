@@ -21,6 +21,7 @@ import type { Authority } from '../authority/index.ts'
 import { assistantAfterSeq, resolveTurnTimeoutMs, waitIdle } from './agent-turn.ts'
 import { prematerializeLocalWriteGrant } from '../sandbox/workspace-acl.ts'
 import { isLocalLoopbackBaseUrl } from './anthropic-sse-compat.ts'
+import type { LocalGpuMutex } from './gpu-mutex.ts'
 import { createWorkerAgent, type WorkerAgentsService } from './worker-agent.ts'
 import type { WorkerRouteResolver } from './worker-routing.ts'
 
@@ -158,6 +159,8 @@ export interface SpawnSubtaskDeps {
   model: string
   resolveWorkerRoute?: WorkerRouteResolver
   onSessionRoute?: (sessionId: string, provider: string, model: string) => void
+  /** 可选本机 GPU 后台容量锁：本地路由子任务受其串行保护，避免与前台/其他后台叠槽。 */
+  gpuMutex?: LocalGpuMutex
   /** 等子会话收敛的上限，默认由 `resolveSubtaskTimeoutMs` 计算。 */
   timeoutMs?: number
   /** 读取父会话当前回合起点，用于按剩余预算裁剪子任务超时。 */
@@ -237,6 +240,7 @@ export function resolveSubtaskReasoningEffort(env: NodeJS.ProcessEnv = process.e
 interface AgentLike {
   status: string
   followup(m: unknown): void
+  cancel?(c: unknown): void
 }
 
 interface AgentHandleLike {
@@ -309,11 +313,13 @@ export async function spawnSubtask(
     deps.authority.registerSessionRoots(plan.sessionId, [plan.dir], deps.parentSessionId)
   }
   let handle: AgentHandleLike
+  let resolvedIsLocal = isLocalLoopbackBaseUrl(process.env.DEEPSEEK_BASE_URL)
   try {
     const resolvedRoute = deps.resolveWorkerRoute?.({
       profile: mode === 'verify' ? 'verifier' : 'analyst',
       role: mode === 'verify' ? 'verify' : 'general',
     })
+    if (resolvedRoute !== undefined) resolvedIsLocal = resolvedRoute.isLocal
     handle = await createWorkerAgent({
       agents,
       sessionId: plan.sessionId,
@@ -336,17 +342,32 @@ export async function spawnSubtask(
     ? buildSubtaskPrompt(deps.workspace, plan.dir, task, resolvedContextFiles, mode)
     : task
 
+  let gpuRelease: (() => void) | undefined
   try {
-    handle.agent.followup(createUserMessage({
-      content: [{ type: 'text', text: promptText }],
-      source: { kind: 'user' },
-    }))
     const timeoutMs = resolveSubtaskTimeoutMs({
       explicitTimeoutMs: deps.timeoutMs,
       parentTurnStartedAtMs: deps.parentTurnStartedAtMs?.(deps.parentSessionId),
     })
-    const settled = await waitIdle(handle.agent, timeoutMs)
-    if (!settled) throw new Error('subtask: 子会话未在时限内收敛')
+    const startedAt = Date.now()
+    if (resolvedIsLocal && deps.gpuMutex !== undefined && deps.gpuMutex.enabled) {
+      const waitCtrl = new AbortController()
+      const waitTimer = setTimeout(() => waitCtrl.abort(new Error('subtask: 等待本机 GPU 槽位超时')), timeoutMs)
+      try {
+        gpuRelease = await deps.gpuMutex.acquireBackground(`subtask:${plan.taskId}`, waitCtrl.signal)
+      } finally {
+        clearTimeout(waitTimer)
+      }
+    }
+    const remainingMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt))
+    handle.agent.followup(createUserMessage({
+      content: [{ type: 'text', text: promptText }],
+      source: { kind: 'user' },
+    }))
+    const settled = await waitIdle(handle.agent, remainingMs)
+    if (!settled) {
+      try { handle.agent.cancel?.({ kind: 'system' }) } catch { /* 超时取消失败不掩盖主错误 */ }
+      throw new Error('subtask: 子会话未在时限内收敛')
+    }
     // 摘要落盘晚于回合收敛，而且**晚多久不确定**：实测健康检查子会话的正文比
     // waitIdle 返回晚 3.6 秒。旧实现是固定 30×100ms 窗口，到点即放弃——晚到就返回
     // 空串，父会话看到「回执缺正文」。
@@ -372,6 +393,7 @@ export async function spawnSubtask(
     }
     return { sessionId: plan.sessionId, summary, workDir: plan.dir }
   } finally {
+    gpuRelease?.()
     try { await handle.dispose() } catch { /* dispose 失败不掩盖主错误 */ }
     deps.authority.releaseSession(plan.sessionId)
   }
