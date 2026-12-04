@@ -577,7 +577,7 @@ export async function runSingleE2ETask(opts: RunE2ETaskOptions): Promise<RunE2ET
     const offDisableExplore = opts.disableExplorationTools === true && typeof toolsSvc?.guard === 'function'
       ? toolsSvc.guard((exec: any) => {
         const name = String(exec?.name ?? '')
-        if (name.startsWith('prts_explore_') || name.startsWith('prts_board_')) {
+        if (name.startsWith('prts_explore_') || name.startsWith('prts_board_') || name === 'prts_fanout') {
           return 'exploration tools disabled for single-agent baseline arm'
         }
         return undefined
