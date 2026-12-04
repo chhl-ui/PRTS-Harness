@@ -121,10 +121,11 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
   register({
     name: 'prts_memory_recall',
     description:
-      '检索长期记忆（支持全文检索、时间线、世界状态演进与观察日志）。'
-      + '当热层/温层未覆盖或需要跨会话聚合、时间间隔计算、核对历史变更时使用。'
-      + '建议按「先用 mode=timeline/world_state/observations 定位锚点 → 再按需用 prts_session_recall(sessionId, aroundTurnIndex) 核对原话」做 ≤3 步有界翻查；'
-      + '回答时严格依据检索结果，不要编造未出现的内容。',
+      '检索长期记忆：过去对话的原文片段、事实、时间线、世界状态演进与观察日志。'
+      + '当问题涉及「之前 / 上次 / 曾经 / 一共多少 / 合计多少钱 / 我一向」等跨会话信息时使用。'
+      + '默认优先用 mode="search" 查原文与事实；需要核对状态历史或时间线时再切 mode="world_state"/"timeline"/"observations"，'
+      + '命中长会话后可用 prts_session_recall(sessionId, aroundTurnIndex) 核对前后原话。'
+      + '注意：计数、求和与多事件汇总类问题必须换用不同具体子类关键词多次交叉检索并核对原文，避免漏项或误把无关记录混入；不要编造未在结果中出现的内容。',
     parameters: {
       type: 'object',
       properties: {

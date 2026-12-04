@@ -24,6 +24,7 @@ describe('observer (M1 统一写入编译器与双时态)', () => {
     assert.match(prompt, /\[0\] \(2026-12-01 Tue, user\)/)
     assert.match(prompt, /主力镜头/)
     assert.match(prompt, /跟随用户对话主语言/)
+    assert.match(prompt, /数值与明细保真/)
     assert.match(prompt, /完成库克物镜初版/)
   })
 
