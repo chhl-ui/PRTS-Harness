@@ -25,9 +25,9 @@
  *   在对话中触发。它们的入口留待 CLI 子命令，见文末遗留。
  */
 import type { ToolRegistry } from './task-tools.ts'
-import { renderReading } from '../memory/index.ts'
+import { parseTime, renderReading } from '../memory/index.ts'
 import { applyRerank, type Reranker } from '../memory/rerank.ts'
-import type { Embedder, MemoryHit, MemoryStore, ReadingDeps } from '../memory/index.ts'
+import type { Embedder, FactMeta, MemoryHit, MemoryStore, ReadingDeps } from '../memory/index.ts'
 import { summarizeSession } from '../memory/summarize.ts'
 import type { TextGenerator } from '../memory/generate.ts'
 
@@ -75,12 +75,29 @@ export interface MemoryTools {
 const MAX_LIMIT = 20
 const DEFAULT_LIMIT = 8
 
-/** 命中项的对外形状：模型看文本与时间，回溯看 id。 */
-function toWire(hit: MemoryHit): Record<string, unknown> {
+/** 解析可选日期下界/上界（`YYYY-MM-DD` 上界延至当日 23:59:59.999 UTC）。 */
+function parseDateBound(raw: unknown, endOfDay: boolean): number | undefined {
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  const trimmed = raw.trim()
+  const ms = parseTime(trimmed)
+  if (ms === null) return undefined
+  if (endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return ms + 86_400_000 - 1
+  }
+  return ms
+}
+
+/** 命中项的对外形状：模型看文本、时间与回读定位符（sessionId/turnIndex/slot/sourceTurnIds）。 */
+function toWire(hit: MemoryHit, meta?: FactMeta): Record<string, unknown> {
   return {
     kind: hit.kind,
     id: hit.id,
     text: hit.text,
+    ...(hit.sessionId === undefined ? {} : { sessionId: hit.sessionId }),
+    ...(hit.turnIndex === undefined ? {} : { turnIndex: hit.turnIndex }),
+    ...(meta?.slot ? { slot: meta.slot } : {}),
+    ...(meta?.validFromMs ? { validFrom: new Date(meta.validFromMs).toISOString() } : {}),
+    ...(meta?.sourceTurnIds && meta.sourceTurnIds.length > 0 ? { sourceTurnIds: meta.sourceTurnIds } : {}),
     // 时间必须给——只给正文，任何「多少天前 / 谁先谁后」的问题都无从推理
     occurredAt: hit.occurredAtMs === null || hit.occurredAtMs === undefined
       ? (hit.occurredRaw ?? null)
@@ -104,15 +121,37 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
   register({
     name: 'prts_memory_recall',
     description:
-      '检索长期记忆：过去对话的原文片段，按相关度排序，每条带发生时间。'
-      + '当问题涉及「之前 / 上次 / 曾经 / 我一向」这类跨会话信息，或需要确认博士的既有偏好与约束时使用。'
-      + '返回的是原文片段而非摘要，回答时据此判断，不要编造未在结果中出现的内容。',
+      '检索长期记忆（支持全文检索、时间线、世界状态演进与观察日志）。'
+      + '当热层/温层未覆盖或需要跨会话聚合、时间间隔计算、核对历史变更时使用。'
+      + '建议按「先用 mode=timeline/world_state/observations 定位锚点 → 再按需用 prts_session_recall(sessionId, aroundTurnIndex) 核对原话」做 ≤3 步有界翻查；'
+      + '回答时严格依据检索结果，不要编造未出现的内容。',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: '检索词，用问题里的关键实体或话题，不要整句照抄',
+          description: '检索词，用问题里的关键实体或话题（mode=search 时必填；其他模式可省略并改用 entity/fromDate）',
+        },
+        mode: {
+          type: 'string',
+          enum: ['search', 'timeline', 'world_state', 'observations'],
+          description: '检索视图：search（默认综合检索）、timeline（时间线事件）、world_state（当前与历史状态槽）、observations（全量/归档观察日志）',
+        },
+        entity: {
+          type: 'string',
+          description: '精确锚定的实体或槽位名（如 Zemax、主力镜头），用于绕开分词噪声',
+        },
+        fromDate: {
+          type: 'string',
+          description: '起始日期（ISO 如 2026-11-01），闭区间过滤',
+        },
+        toDate: {
+          type: 'string',
+          description: '结束日期（ISO 如 2026-11-30），闭区间过滤',
+        },
+        includeHistory: {
+          type: 'boolean',
+          description: '是否包含已退役/被取代的旧事实与旧状态（默认 false）',
         },
         limit: {
           type: 'integer',
@@ -138,71 +177,192 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
       },
     },
     execute: async (args: unknown): Promise<unknown> => {
-      const a = (args ?? {}) as { query?: unknown; limit?: unknown }
-      const query = typeof a.query === 'string' ? a.query.trim() : ''
-      if (query === '') {
-        throw new Error('prts_memory_recall: query 不能为空——空 query 会被当成「没有相关记忆」')
+      const a = (args ?? {}) as {
+        query?: unknown
+        mode?: unknown
+        entity?: unknown
+        fromDate?: unknown
+        toDate?: unknown
+        includeHistory?: unknown
+        limit?: unknown
       }
+      const mode = a.mode === 'timeline' || a.mode === 'world_state' || a.mode === 'observations' ? a.mode : 'search'
+      const query = typeof a.query === 'string' ? a.query.trim() : ''
+      const entity = typeof a.entity === 'string' ? a.entity.trim() : ''
+      const fromMs = parseDateBound(a.fromDate, false)
+      const toMs = parseDateBound(a.toDate, true)
+      const includeHistory = a.includeHistory === true
       const raw = typeof a.limit === 'number' && Number.isFinite(a.limit) ? Math.floor(a.limit) : defaultLimit
       const limit = Math.min(MAX_LIMIT, Math.max(1, raw))
+
+      // ---- 模式 1：observations（全量/归档观察日志） ----
+      if (mode === 'observations') {
+        const rows = deps.store.searchObservations({
+          text: query,
+          limit,
+          ...(entity !== '' ? { entity } : {}),
+          ...(fromMs !== undefined ? { fromMs } : {}),
+          ...(toMs !== undefined ? { toMs } : {}),
+          tiers: ['active', 'reflected', 'archived'],
+          includeExternal: false,
+        })
+        const hits = rows.map((o) => ({
+          kind: 'observation',
+          id: o.obsId,
+          entity: o.entityKey,
+          priority: o.priority,
+          tier: o.tier,
+          text: `[${o.priority} | ${o.entityKey}] ${o.summary}`,
+          occurredAt: o.eventDateMs !== null ? new Date(o.eventDateMs).toISOString() : (o.eventDateRaw ?? null),
+          sourceTurnIds: o.sourceTurnIds,
+          sourceFactIds: o.sourceFactIds,
+        }))
+        const label = entity || query || '全部'
+        const body = hits.length === 0
+          ? `观察日志「${label}」没有命中。`
+          : `观察日志「${label}」命中 ${hits.length} 条：\n${hits.map((h, i) => `${i + 1}. [${h.tier}] ${h.occurredAt ?? '时间未知'} — ${h.text}`).join('\n')}`
+        return { message: body, hits }
+      }
+
+      // ---- 模式 2：world_state（当前态 + 可选历史演进） ----
+      if (mode === 'world_state') {
+        const searchTerm = entity || query
+        const active = searchTerm === ''
+          ? deps.store.listWorldStates({ limit })
+          : deps.store.searchWorldStates({ text: searchTerm, limit })
+        const allRows = [...active]
+        if (includeHistory) {
+          const seenIds = new Set(active.map((s) => s.stateId))
+          for (const st of active) {
+            for (const h of deps.store.worldStateHistory(st.subject, st.slotKey)) {
+              if (!seenIds.has(h.stateId)) {
+                seenIds.add(h.stateId)
+                allRows.push(h)
+              }
+            }
+          }
+        }
+        const filtered = allRows.filter((s) => {
+          const ts = s.validFromMs ?? s.updatedAtMs
+          if (fromMs !== undefined && ts < fromMs) return false
+          if (toMs !== undefined && ts > toMs) return false
+          return true
+        }).slice(0, limit)
+        const hits = filtered.map((s) => ({
+          kind: 'world_state',
+          id: s.stateId,
+          slot: s.slotKey,
+          status: s.status,
+          text: `[${s.slotKey} | ${s.status}] ${s.subject}: ${s.currentValue}`,
+          validFrom: s.validFromMs === null ? null : new Date(s.validFromMs).toISOString(),
+          validTo: s.retiredAtMs === null ? null : new Date(s.retiredAtMs).toISOString(),
+          sourceTurnIds: s.sourceTurnIds,
+        }))
+        const body = hits.length === 0
+          ? `世界状态「${searchTerm || '全部'}」没有命中。`
+          : `世界状态「${searchTerm || '全部'}」命中 ${hits.length} 条：\n${hits.map((h, i) => `${i + 1}. ${h.validFrom ?? '时间未知'} — ${h.text}`).join('\n')}`
+        return { message: body, hits }
+      }
+
+      // ---- 模式 3：timeline（实体与日期窗时间线） ----
+      if (mode === 'timeline') {
+        const events = deps.store.queryTimeline({
+          ...(entity !== '' ? { entityKey: entity } : {}),
+          ...(query !== '' ? { text: query } : {}),
+          ...(fromMs !== undefined ? { fromMs } : {}),
+          ...(toMs !== undefined ? { toMs } : {}),
+          limit,
+        })
+        const hits = events.map((ev) => ({
+          kind: 'timeline',
+          id: ev.eventId,
+          entity: ev.entityKey,
+          sessionId: ev.sessionId,
+          text: `[${ev.entityKey}] ${ev.eventSummary}`,
+          occurredAt: ev.occurredAtMs === null ? (ev.occurredRaw ?? null) : new Date(ev.occurredAtMs).toISOString(),
+          sourceTurnIds: ev.sourceTurnIds,
+        }))
+        const label = entity || query || '时间窗'
+        const body = hits.length === 0
+          ? `时间线「${label}」没有命中。`
+          : `时间线「${label}」命中 ${hits.length} 条：\n${hits.map((h, i) => `${i + 1}. ${h.occurredAt ?? '时间未知'} (sid:${h.sessionId}) — ${h.text}`).join('\n')}`
+        return { message: body, hits }
+      }
+
+      // ---- 模式 4：search（默认综合检索，100% 向后兼容旧调用） ----
+      const effectiveQuery = query || entity
+      if (effectiveQuery === '') {
+        throw new Error('prts_memory_recall: query 不能为空——空 query 会被当成「没有相关记忆」')
+      }
 
       let queryVector: number[] | undefined
       if (deps.embedder !== undefined) {
         try {
           const emb = await deps.embedder()
-          if (emb !== undefined) queryVector = (await emb.embed([query]))[0]
+          if (emb !== undefined) queryVector = (await emb.embed([effectiveQuery]))[0]
         } catch { /* 嵌入失败降级纯字面检索，不吞工具的可用性 */ }
       }
       // 有精排器时先扩池（limit*3）再重排截回；没有则维持原口径，一行不变。
-      const pool = deps.reranker === undefined ? limit : Math.min(MAX_LIMIT * 3, limit * 3)
+      const pool = deps.reranker === undefined && fromMs === undefined && toMs === undefined
+        ? limit
+        : Math.min(MAX_LIMIT * 3, limit * 3)
       const policyQuota = deps.policyQuota ?? 0
       const timelineQuota = deps.timelineQuota ?? 0
       const worldStateQuota = deps.worldStateQuota ?? 0
       const policyMinSim = deps.policyMinSim ?? 0.50
       const worldStateMinSim = deps.worldStateMinSim ?? 0.52
       let hits = deps.store.search({
-        text: query,
+        text: effectiveQuery,
         limit: pool,
-        // 显式写死 live：默认值在 store 里已是 ['live']，工具面再钉一次，
-        // 避免将来有人改默认值把评测数据带进生产检索。
         includeOrigin: ['live'],
+        ...(includeHistory ? { includeRetired: true } : {}),
         ...(policyQuota > 0 ? { policyQuota, policyMinSim } : {}),
         ...(timelineQuota > 0 ? { timelineQuota } : {}),
         ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
         ...(queryVector === undefined ? {} : { queryVector, semanticTopK: pool, semanticMinSim: deps.semanticMinSim ?? 0.25 }),
       })
 
+      if (fromMs !== undefined || toMs !== undefined) {
+        hits = hits.filter((h) => {
+          const ts = h.occurredAtMs
+          if (ts === null || ts === undefined) return true
+          if (fromMs !== undefined && ts < fromMs) return false
+          if (toMs !== undefined && ts > toMs) return false
+          return true
+        })
+      }
+
       if (deps.reranker !== undefined && hits.length > 1) {
         try {
-          const scores = await deps.reranker.score(query, hits.map((h) => h.text))
+          const scores = await deps.reranker.score(effectiveQuery, hits.map((h) => h.text))
           hits = applyRerank(hits, scores).slice(0, limit)
         } catch (error) {
           console.error(`[prts] memory tool rerank failed — 用原始顺序: ${error instanceof Error ? error.message : String(error)}`)
           hits = hits.slice(0, limit)
         }
+      } else {
+        hits = hits.slice(0, limit)
       }
 
-      // 阅读阶段（roadmap P1）：命中按主题/会话归组成卡，与注入同一渲染。
-      // 元数据补查失败降级平铺——归组是增强不是闸门。
       let reading: ReadingDeps = {}
+      let factMetaMap: ReadonlyMap<string, FactMeta> | undefined
       if (hits.length > 0) {
         const factIds = hits.filter((h) => h.kind === 'fact').map((h) => h.id)
         const turnIds = hits.filter((h) => h.kind === 'turn').map((h) => h.id)
         try {
+          if (factIds.length > 0) factMetaMap = deps.store.factMeta(factIds)
           reading = {
-            ...(factIds.length > 0 ? { factMeta: deps.store.factMeta(factIds) } : {}),
+            ...(factMetaMap !== undefined ? { factMeta: factMetaMap } : {}),
             ...(turnIds.length > 0 ? { turnEntities: deps.store.turnEntities(turnIds) } : {}),
+            includeLocator: true,
           }
         } catch { /* 元数据补查失败退回平铺 */ }
       }
       const rendered = renderReading(hits, reading)
       const body = hits.length === 0
-        ? `记忆检索「${query}」没有命中。可能确实没记过，也可能换一组关键词再试。`
-        : `记忆检索「${query}」命中 ${hits.length} 条（${rendered.grouped ? '已按主题/会话归组' : '按相关度排序'}）：\n${rendered.body}`
+        ? `记忆检索「${effectiveQuery}」没有命中。可能确实没记过，也可能换一组关键词再试。`
+        : `记忆检索「${effectiveQuery}」命中 ${hits.length} 条（${rendered.grouped ? '已按主题/会话归组' : '按相关度排序'}）：\n${rendered.body}`
 
-      // 用进废退：模型真的拿到了这些记忆才算「用过」。只强化 fact——
-      // turn 没有重要性列，强化它没有落点。
-      // 失败只打日志：记忆是辅助，不能因为回写失败让模型拿不到检索结果。
       const factIds = [...new Set(hits.filter((h) => h.kind === 'fact').map((h) => h.id))]
       if (factIds.length > 0) {
         try {
@@ -212,7 +372,7 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
         }
       }
 
-      return { message: body, hits: hits.map(toWire) }
+      return { message: body, hits: hits.map((h) => toWire(h, h.kind === 'fact' ? factMetaMap?.get(h.id) : undefined)) }
     },
   })
 

@@ -41,6 +41,8 @@ export interface ReadingDeps {
    * 「这两个命中都提过 Python」，不是「它们讲同一件事」。
    */
   hubMentionLimit?: number
+  /** M3：仅工具回读侧（prts_memory_recall）打开，附加 `(sid:xxx #turnIndex)` 定位符；默认 false 保旧平铺/卡片格式逐字不变。 */
+  includeLocator?: boolean
 }
 
 export interface ReadingCard {
@@ -217,13 +219,22 @@ export function organizeReading(hits: readonly MemoryHit[], deps: ReadingDeps = 
   return cards
 }
 
+/** M3：为 turn 命中生成可选回读定位符 `(sid:xxx #turnIndex)`，打通向 prts_session_recall 的跳转。 */
+function fmtLocator(hit: MemoryHit): string {
+  if (hit.kind === 'turn' && hit.sessionId !== undefined && hit.sessionId !== '') {
+    return hit.turnIndex !== undefined ? ` (sid:${hit.sessionId} #${hit.turnIndex})` : ` (sid:${hit.sessionId})`
+  }
+  return ''
+}
+
 /** 组内一行：`  - [kind] 时间 · 标记 — 文本`。fact 有 meta 时补主谓展示。 */
-function cardLine(hit: MemoryHit, meta: FactMeta | undefined, tag: string): string {
+function cardLine(hit: MemoryHit, meta: FactMeta | undefined, tag: string, includeLocator: boolean): string {
   const t = timeOf(hit, meta)
   const text = hit.kind === 'fact' && meta !== undefined
     ? `${meta.subject}·${meta.predicate}：${hit.text}`
     : hit.text
-  return `  - [${hit.kind}] ${fmtTime(hit, t)}${tag} — ${text}`
+  const loc = includeLocator ? fmtLocator(hit) : ''
+  return `  - [${hit.kind}] ${fmtTime(hit, t)}${tag}${loc} — ${text}`
 }
 
 /**
@@ -234,9 +245,11 @@ function cardLine(hit: MemoryHit, meta: FactMeta | undefined, tag: string): stri
 export function renderReading(hits: readonly MemoryHit[], deps: ReadingDeps = {}): ReadingRender {
   const cards = organizeReading(hits, deps)
   const hasGroup = cards.some((c) => c.hits.length > 1)
+  const includeLocator = deps.includeLocator === true
   const flatLine = (h: MemoryHit, i: number): string => {
     const meta = h.kind === 'fact' ? deps.factMeta?.get(h.id) : undefined
-    return `${i + 1}. [${h.kind}] ${fmtTime(h, timeOf(h, meta))} — ${h.text}`
+    const loc = includeLocator ? fmtLocator(h) : ''
+    return `${i + 1}. [${h.kind}] ${fmtTime(h, timeOf(h, meta))}${loc} — ${h.text}`
   }
   if (!hasGroup) {
     return { grouped: false, body: hits.map(flatLine).join('\n') }
@@ -256,7 +269,7 @@ export function renderReading(hits: readonly MemoryHit[], deps: ReadingDeps = {}
     card.hits.forEach((h, i) => {
       const t = times[i]
       const tag = !mark || t === null ? '' : (t === newest ? ' · 最新' : ' · 较早')
-      lines.push(cardLine(h, h.kind === 'fact' ? deps.factMeta?.get(h.id) : undefined, tag))
+      lines.push(cardLine(h, h.kind === 'fact' ? deps.factMeta?.get(h.id) : undefined, tag, includeLocator))
     })
   }
   if (singles.length > 0) {

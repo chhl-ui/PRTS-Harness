@@ -9,7 +9,7 @@
  * 进程崩了重启还能看到「上一轮请求过归档」，内存标记丢了就没了。
  */
 import type { ToolRegistry } from './task-tools.ts'
-import type { MemoryStore } from '../memory/index.ts'
+import { parseTime, type MemoryStore } from '../memory/index.ts'
 
 export interface SessionToolDeps {
   /**
@@ -96,13 +96,16 @@ export function createSessionTools(tools: ToolRegistry, deps: SessionToolDeps = 
     name: 'prts_session_recall',
     description:
       '回看历史会话。'
-      + '不给 sessionId 时列出有过对话的会话目录（id、轮数、最近时间、首条消息）；'
-      + '给了 sessionId 就返回那一段的对话原文。'
-      + '当你想知道「以前还聊过什么」「这段之前是不是做过」时，先不带参数看目录，再读具体一段。',
+      + '不给 sessionId 时列出有过对话的会话目录（支持 fromDate/toDate 按日期过滤）；'
+      + '给了 sessionId 返回该会话原文，并支持 aroundTurnIndex + radius 直接展开长会话任意位置的邻域上下文。',
     parameters: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: '要读的会话 id；省略则只列目录' },
+        aroundTurnIndex: { type: 'integer', description: '长会话邻域回读中心轮次编号（配合 sessionId 使用）' },
+        radius: { type: 'integer', description: '邻域半径（默认 6，上限 20），返回 [aroundTurnIndex-radius, aroundTurnIndex+radius]' },
+        fromDate: { type: 'string', description: '目录模式起始日期（ISO 如 2026-11-01）' },
+        toDate: { type: 'string', description: '目录模式结束日期（ISO 如 2026-11-30）' },
         limit: { type: 'integer', description: '读轮数上限（默认 40）或目录条数上限（默认 20）' },
       },
       additionalProperties: false,
@@ -147,14 +150,25 @@ export function createSessionTools(tools: ToolRegistry, deps: SessionToolDeps = 
       if (store === undefined) {
         throw new Error('prts_session_recall: 记忆库未接入，无法回看历史会话')
       }
-      const a = (args ?? {}) as { sessionId?: unknown; limit?: unknown }
+      const a = (args ?? {}) as {
+        sessionId?: unknown
+        aroundTurnIndex?: unknown
+        radius?: unknown
+        fromDate?: unknown
+        toDate?: unknown
+        limit?: unknown
+      }
       const limit = typeof a.limit === 'number' && Number.isFinite(a.limit)
         ? Math.max(1, Math.min(200, Math.floor(a.limit)))
         : undefined
 
       if (typeof a.sessionId === 'string' && a.sessionId.trim() !== '') {
         const sessionId = a.sessionId.trim()
-        const turns = store.turnsForSession(sessionId, { limit: limit ?? 40 })
+        const useWindow = typeof a.aroundTurnIndex === 'number' && Number.isFinite(a.aroundTurnIndex)
+        const radius = typeof a.radius === 'number' && Number.isFinite(a.radius) ? a.radius : 6
+        const turns = useWindow
+          ? store.turnsAroundSessionIndex(sessionId, a.aroundTurnIndex as number, radius)
+          : store.turnsForSession(sessionId, { limit: limit ?? 40 })
         if (turns.length === 0) {
           return { sessionId, count: 0, turns: [], note: '这个会话在记忆库里没有对话轮次（可能从未记录，或已被遗忘）' }
         }
@@ -162,6 +176,7 @@ export function createSessionTools(tools: ToolRegistry, deps: SessionToolDeps = 
           sessionId,
           count: turns.length,
           turns: turns.map((t) => ({
+            turnIndex: t.turnIndex,
             speaker: t.speaker,
             text: t.text,
             occurredAt: t.occurredAtMs === null ? null : new Date(t.occurredAtMs).toISOString(),
@@ -169,7 +184,19 @@ export function createSessionTools(tools: ToolRegistry, deps: SessionToolDeps = 
         }
       }
 
-      const sessions = store.sessionsWithTurns(limit ?? 20)
+      const parseBound = (raw: unknown, endOfDay: boolean): number | undefined => {
+        if (typeof raw !== 'string' || raw.trim() === '') return undefined
+        const s = raw.trim()
+        const ms = parseTime(s)
+        if (ms === null) return undefined
+        return endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(s) ? ms + 86_400_000 - 1 : ms
+      }
+      const fromMs = parseBound(a.fromDate, false)
+      const toMs = parseBound(a.toDate, true)
+      const sessions = store.sessionsWithTurns(limit ?? 20, {
+        ...(fromMs !== undefined ? { fromMs } : {}),
+        ...(toMs !== undefined ? { toMs } : {}),
+      })
       return {
         sessions: sessions.map((s) => ({
           sessionId: s.sessionId,
