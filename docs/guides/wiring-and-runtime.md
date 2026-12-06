@@ -36,8 +36,9 @@
   - `headroom = 窗口 × 1/16`（`DEFAULT_COMPACT_HEADROOM_RATIO`），1M → 65,536，262,144 → 16,384，131,072 → 8,192。
   - `config/prts.yml` 的 `compaction-basic.headroomTokens` 用 `!!js Math.floor(Number(process.env.DSH_CONTEXT_WINDOW ?? 1000000) / 16)` 与常量同源，由 `test/runtime/compaction-budget.test.ts` CB1 双向守卫。
   - `compactPressure` 为按会话 `Set`（`includeOwnSession(sessionId)`），避免跨会话串通；`attachCompactionSummaryBridge` 自动将压缩摘要落入 `MemoryStore.putSummary` 并记入触发集合。
-- **本地推理底座（`llama-sage-q4` / `llama-sage-q8`）**：
-  - `strata` 已从 `listSelectableProfiles()` 移除（保留 `resolveProfile('strata')` 兼容历史配置文件）；`DEFAULT_LOCAL_FALLBACK.targetProfile` 已切为 `'llama-sage-q4'`（监听 `127.0.0.1:18080`，`128K` 窗口）。
+- **本地推理底座（`strata` / `llama-qwen4-35b` / `llama-sage-q4` / `llama-sage-q8`）**：
+  - `strata` 于 2026-12-05 重新纳入 `listSelectableProfiles()`：本地 Qwen4-35B-A3B，`127.0.0.1:8080`，512K 工作窗口、`--kv q4_0`、MTP（启动 `strata serve --profile C:\local-llm\strata-qwen4-512k.json`）；`DEFAULT_LOCAL_FALLBACK.targetProfile` 仍为 `'llama-qwen4-35b'`（监听 `127.0.0.1:18080`，256K）。
+  - **本地后端自动拉起（`src/runtime/local-backend.ts`）**：`chat:serve` / `chat` 在 `applyProfileEnv` 之后、`startRuntime` 之前，若 profile 的 `baseUrl` 不可达且配了 `startCommand`，派生启动进程。**生命周期跟随 PRTS**：serve 跑在 supervisor 的 kill-on-close Job Object 内，Node `detached` 在 Windows 上逃不出 Job（不带 `CREATE_BREAKAWAY_FROM_JOB`），所以模型随 PRTS 退出即停，不留孤儿进程；代价是每次启动重新加载（实测 ~20s）。租约 `<dataRoot>/local-backend.start.lock` 记 `{pid, at}`：持有者进程已死即失效（只比 mtime 的旧租约会让新一代误判「另一实例正在拉起」而**不拉起**）。拉起后置 `PRTS_LOCAL_BACKEND_STARTING=1`，preflight 改打「加载中」而不是「端点没起」；首轮发消息前由 `waitForLocalBackend` 等就绪（**不阻塞 `startRuntime`**——桌面 `prts:serve-restart` 只给新端点 25s）。`strata` 的 `startCommand` 固定为 `strata.cmd serve --profile C:\local-llm\strata-qwen4-512k.json --quiet`。
   - **装配窗口取 `min(配置, 后端上报 n_ctx)`**：`parseBackendMaxContext` / `clampContextWindow` 在 `boot()` 前把收紧值写回 `DSH_CONTEXT_WINDOW`，确保 DSH 与 PRTS 预算同源。
   - **重要避坑**：本地 `llama-server` 保持默认参数，**不要裸传 `-np 1`**（会导致 `kv_unified='false'` 并触发 CUDA 非法访存）；多会话并发由 `LocalGpuMutex` 串行保护前台对话。
   - **嵌入默认只用 CPU**：`OllamaEmbedder` 的 `gpuLayers` 默认 `0`（避免 WDDM 下与本地生成模型争抢显存），由 `PRTS_EMBED_GPU_LAYERS` 放开。
