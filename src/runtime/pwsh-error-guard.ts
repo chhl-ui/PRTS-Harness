@@ -15,6 +15,15 @@
  * - `finally` 还原原始冻结的 `exec.arguments`，确保 `tools/result`、循环检测与审计看到的仍是原命令。
  */
 
+import { resolveSandboxMode } from './authority-wiring.ts'
+import {
+  isPtyStartupFailureResult,
+  resolvePwshMode,
+  runConfinedPwshPipe,
+  type PipeSandboxLike,
+  type PwshMode,
+} from './pwsh-pipe-fallback.ts'
+
 const NON_ZERO_EXIT_RE =
   /(?:\[exit code: (-?[1-9]\d*)\]|\[shell exited: code (-?[1-9]\d*)\](?:\r?\nThe persistent pwsh shell was reset[^\n]*)?)$/
 
@@ -170,6 +179,39 @@ export interface PwshErrorGuard {
   dispose(): void
 }
 
+export interface PwshErrorGuardOptions {
+  /** 工作区根目录：管道回退时传给 `ctx.sandbox.confine` 与子进程 `cwd`。 */
+  workspace?: string
+  /** 显式覆盖模式（默认读 `process.env.PRTS_PWSH_MODE`，缺省 `'auto'`）。 */
+  mode?: PwshMode
+}
+
+function resolveEffectiveSandboxMode(
+  ctx: unknown,
+  exec: { agent?: unknown },
+): 'read-only' | 'workspace-write' | 'danger-full-access' {
+  const session = (exec.agent as { session?: unknown } | undefined)?.session
+  const resolved = resolveSandboxMode(ctx, session)
+  if (resolved === 'read-only' || resolved === 'workspace-write' || resolved === 'danger-full-access') {
+    return resolved
+  }
+  return 'workspace-write'
+}
+
+function resolveExecutionCwd(exec: { agent?: unknown }, workspace: string): string {
+  const agentCwd = (exec.agent as { cwd?: unknown } | undefined)?.cwd
+  return typeof agentCwd === 'string' && agentCwd.trim() !== '' ? agentCwd : workspace
+}
+
+function resolveArgTimeoutMs(args: Record<string, unknown>): number | undefined {
+  const raw = args.timeout_ms ?? args.timeoutMs ?? args.timeout
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    // DSH pwsh 工具的 timeout 参数按毫秒或秒传入：<= 600 视为秒，否则视为毫秒
+    return raw <= 600 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  return undefined
+}
+
 /**
  * 挂载 `tools/execute` 包装器：仅在 `pwsh` 执行前包装 `command`，并在 `finally` 还原原始 `arguments`。
  * 须挂在 `ledgerHooks`（循环检测/记账）之后，保证循环检测按原始命令计算指纹。
@@ -178,20 +220,47 @@ export function attachPwshErrorGuard(
   ctx: {
     on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
     get?(name: string): unknown
+    sandbox?: unknown
   },
+  opts?: PwshErrorGuardOptions,
 ): PwshErrorGuard {
+  const mode = opts?.mode ?? resolvePwshMode(process.env.PRTS_PWSH_MODE)
+  const fallbackWorkspace = opts?.workspace ?? process.cwd()
+
+  const runPipe = async (
+    cmd: string,
+    origArgs: Record<string, unknown>,
+    exec: { agent?: unknown; signal?: AbortSignal },
+  ) => {
+    const sandbox = (ctx.sandbox ?? ctx.get?.('sandbox')) as PipeSandboxLike | undefined
+    const sandboxMode = resolveEffectiveSandboxMode(ctx, exec)
+    return runConfinedPwshPipe({
+      command: cmd,
+      workspace: fallbackWorkspace,
+      cwd: resolveExecutionCwd(exec, fallbackWorkspace),
+      sandboxMode,
+      sandbox,
+      timeoutMs: resolveArgTimeoutMs(origArgs),
+      signal: exec.signal,
+    })
+  }
+
   const off = ctx.on('tools/execute', async (execution: unknown, next: () => unknown) => {
     const exec = execution as {
       name?: unknown
       arguments?: unknown
       agent?: unknown
-      signal?: { aborted?: boolean }
+      signal?: AbortSignal
     } | undefined
     if (exec === undefined || exec.name !== 'pwsh') return next()
     const origArgs = exec.arguments
     if (origArgs === null || typeof origArgs !== 'object') return next()
     const cmd = (origArgs as { command?: unknown }).command
     if (typeof cmd !== 'string' || cmd.trim() === '') return next()
+
+    if (mode === 'pipe') {
+      return runPipe(cmd, origArgs as Record<string, unknown>, exec)
+    }
 
     const wrapped = wrapPwshCommand(cmd)
     exec.arguments = Object.freeze({
@@ -200,6 +269,10 @@ export function attachPwshErrorGuard(
     })
     try {
       const first = await next()
+      // 嵌套 ConPTY 环境下内层 PTY 启动即退：在 `auto` 模式下透明降级到沙箱受限非 PTY 管道执行。
+      if (mode === 'auto' && isPtyStartupFailureResult(first) && exec.signal?.aborted !== true) {
+        return runPipe(cmd, origArgs as Record<string, unknown>, exec)
+      }
       // `/sandbox` 切换会杀掉旧 PTY，dsh-tool-pwsh-persistent 捕获 NO_SESSION 时已 reset 缓存；
       // 此处不重复调 next()（遵守 Cordis waterfall 单次 next 契约），而是通过 tools registry 透明重跑一次。
       if (isUnknownPtySessionResult(first) && exec.signal?.aborted !== true) {

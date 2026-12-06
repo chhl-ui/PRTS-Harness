@@ -533,7 +533,12 @@ async function wireBootedRuntime(params: {
 
   const pwshErrorGuard = process.platform === 'win32'
     ? attachPwshErrorGuard(
-        ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
+        ctx as unknown as {
+          on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void
+          get?(name: string): unknown
+          sandbox?: unknown
+        },
+        { workspace: o.workspace },
       )
     : undefined
   if (pwshErrorGuard !== undefined) {

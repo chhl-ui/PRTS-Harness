@@ -40,6 +40,10 @@
   - 映射 `read-only` / `workspace-write` / `danger-full-access`，写 `sandbox/mode` 会话事件（per-session、随日志重建）。切换先 kill 活 PTY 再 append（上游 `sandboxModeFence` 在有活终端时拒收 mode 事件）。
   - `read-only`：runner `--mode read-only` 对 workspace 只授 `(OI)(CI)(RX)`；fs 侧由 `start.ts` 的 `tools.guard` 补齐拒绝 `fs.write:` / `fs.delete:`（`dsh-fs-local` 不消费 `sandboxPolicy`），`tools/pre-execute` 同步跳过审批。
   - `danger-full-access`：shell 绕过 confine，但 fs 仍走 K2a Authority 审批层。
+- **嵌套 ConPTY 非 PTY 管道回退（`PRTS_PWSH_MODE`，`src/runtime/pwsh-pipe-fallback.ts`）**：
+  - 在 IDE / CI 等外层已有 ConPTY 的 Windows 终端中，`dsh-tool-pwsh-persistent` 起内层 ConPTY 会报 `Error: PTY shell exited during startup`。
+  - `PRTS_PWSH_MODE` 支持 `auto`（默认，命中该启动报错自动透明降级）、`pipe`（直接走管道跳过 ConPTY）、`pty`（严格禁用回退）。
+  - **沙箱等价与 fail-closed 红线**：`read-only` / `workspace-write` 下管道回退**强制**经 `ctx.sandbox.confine(argv, policy, signal)` 包装执行（与 ConPTY 路径共用 AppContainer U3 读隔离与 local WRITE_RESTRICTED / `.git` 只读 ACL）；`sandbox` 缺失或 `confine` 抛错直接返回错误，绝不降级成无沙箱直跑。仅 `danger-full-access` 绕过 `confine`。边界：管道模式不支持需要真实 TTY 的交互程序（如 `vim`/`less`）。
 
 ---
 
