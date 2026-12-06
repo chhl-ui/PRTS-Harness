@@ -37,6 +37,7 @@ const NET_TOOL = /(?:^|[^a-z])(web|search|fetch|http|crawl|browser|net|api)(?:[^
 const PROXY_NET_HOSTS: Record<string, string> = {
   prts_web_search: 'api.firecrawl.dev',
   prts_web_fetch: 'api.firecrawl.dev',
+  web_search: 'html.duckduckgo.com',
 }
 
 /** 学术检索工具根据参数静态决定真实出站域名（绝不退化为 net:*）。 */

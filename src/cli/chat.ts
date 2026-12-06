@@ -15,6 +15,8 @@
 import { join } from 'node:path'
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { buildUserMessageContent, type ChatLineInput } from '../runtime/prompt-attachments.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore } from '../memory/index.ts'
@@ -47,7 +49,7 @@ import {
   runCorrect, runForget, runForgetSession, runIntent, runMemoryFind, runSessionsPrune,
 } from './commands/memory-commands.ts'
 import {
-  runClock, runCost, runEffort, runModel, runPersona, runRoute, runSandbox,
+  runClock, runCost, runEffort, runMcp, runModel, runPersona, runRoute, runSandbox,
 } from './commands/system-commands.ts'
 import { runSkill } from './commands/skill-command.ts'
 import {
@@ -124,8 +126,8 @@ export interface TurnEndInfo {
 
 export interface ChatDeps {
   ctx: Context
-  /** 逐行输入；EOF 或 '/exit' 结束。 */
-  lines: AsyncIterable<string>
+  /** 逐行输入（纯文本或带多模态附件的对象）；EOF 或 '/exit' 结束。 */
+  lines: AsyncIterable<ChatLineInput>
   /** 输出一段文本（不带换行）。 */
   out: (text: string) => void
   sessionId?: string
@@ -162,6 +164,8 @@ export interface ChatDeps {
   backgroundActors?: BackgroundActorPool
   /** 云端/本地双端点热切与混合路由控制器（`/route` 使用）。 */
   routeController?: RouteController
+  /** 受管外部 MCP Server 运行态句柄（`/mcp` 使用）。 */
+  mcp?: { snapshot(): import('../runtime/boot/mcp-wiring.ts').McpRuntimeSnapshot }
   /**
    * `/dispatch` 的分派参数（Router 侧一次性分派，worker 只回摘要）。
    * 未提供时该命令明确报不可用——不静默忽略，也不猜 provider/model。
@@ -391,9 +395,14 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
     // E3：审批应答与主循环共用同一个输入迭代器。审批发生在回合内，此时主循环
     // 正阻塞等回合收敛，两者不会同时消费同一行。
     const lineIter = deps.lines[Symbol.asyncIterator]()
-    const readLine = async (): Promise<string | undefined> => {
+    const readInput = async (): Promise<ChatLineInput | undefined> => {
       const r = await lineIter.next()
       return r.done === true ? undefined : r.value
+    }
+    const readLine = async (): Promise<string | undefined> => {
+      const v = await readInput()
+      if (v === undefined) return undefined
+      return typeof v === 'string' ? v : v.text
     }
 
     /**
@@ -517,8 +526,10 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         deps.onIdle?.()
       }
 
-      const raw = await readLine()
-      if (raw === undefined) break
+      const rawItem = await readInput()
+      if (rawItem === undefined) break
+      const raw = typeof rawItem === 'string' ? rawItem : rawItem.text
+      const turnAttachments = typeof rawItem === 'string' ? undefined : rawItem.attachments
       const line = raw.trim()
       if (line === '') continue
       if (line === '/exit' || line === '/quit') break
@@ -650,6 +661,11 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       // ---- 模型后端预设（owner 通道；重启当前入口后生效）----
       if (line === '/model' || line.startsWith('/model ')) {
         await runModel(deps, line.slice('/model'.length).trim())
+        continue
+      }
+      // ---- 外部 MCP Server 管理（owner 通道；配置变更重启后生效）----
+      if (line === '/mcp' || line.startsWith('/mcp ')) {
+        await runMcp(deps, line.slice('/mcp'.length).trim())
         continue
       }
       // ---- 思考强度热切（off/low/high/max；下一轮生效）----
@@ -854,8 +870,28 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
           }).catch(() => { /* 探活失败只是「不知道」，不能成为新的失败面 */ })
         }
       }
+      let userContent: unknown[] = [{ type: 'text', text: line }]
+      if (turnAttachments !== undefined && turnAttachments.length > 0) {
+        const attachmentsStore = (ctx as unknown as { get(name: string): unknown }).get('attachments') as
+          Pick<AttachmentStore, 'saveImage'> | undefined
+        const protectedRoots = [
+          ...(deps.authority?.protectedRootPaths() ?? []),
+          deps.dataRoot,
+        ]
+        const built = await buildUserMessageContent({
+          text: line,
+          attachments: turnAttachments,
+          workspace: deps.cwd,
+          protectedRoots,
+          ...(attachmentsStore === undefined ? {} : { attachmentsStore }),
+        })
+        userContent = built.content
+        for (const rej of built.rejected) {
+          deps.out(`[prts] 附件已忽略（${rej.path}）：${rej.reason}\n`)
+        }
+      }
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: line }],
+        content: userContent as never,
         source: { kind: 'user' },
       }))
       const settled = await waitIdle(agent, turnTimeoutMs, pollCallback())

@@ -28,6 +28,7 @@
  * 测试可以传最小替身；生产由 `startRuntime()` 的返回值满足。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { ChatLineInput } from '../runtime/prompt-attachments.ts'
 import type { ChatDeps, ApprovalAsk } from './chat.ts'
 import type { Ledger } from '../ledger/index.ts'
 import type { MemoryStore, SessionDistillRow } from '../memory/index.ts'
@@ -57,6 +58,7 @@ export interface OwnerChatApp {
   approvalBridge?: ApprovalBridge
   backgroundActors?: BackgroundActorPool
   routeController?: RouteController
+  mcp?: { snapshot(): import('../runtime/boot/mcp-wiring.ts').McpRuntimeSnapshot }
   draftTaskForSession?: (sessionId: string) => unknown
   /** V1-16：`/cost` 的观察位与额度闸门（运行时打不开费用库时为 undefined）。 */
   cost?: CostStore
@@ -88,7 +90,7 @@ export interface OwnerChatDepsInput {
   out: (text: string) => void
   /** 远端终端；提供时补模型增量/审批通道/回合结束推送，本地 REPL 不传。 */
   term?: OwnerChatTerm
-  lines: AsyncIterable<string>
+  lines: AsyncIterable<ChatLineInput>
   /** 会话 id；本地 REPL 不传（每次启动新会话，chat.ts 自己生成 id），serve 传服务端 id。 */
   sessionId?: string
   workspace: string
@@ -161,6 +163,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     approvalBridge: app.approvalBridge,
     backgroundActors: app.backgroundActors,
     ...(app.routeController === undefined ? {} : { routeController: app.routeController }),
+    ...(app.mcp === undefined ? {} : { mcp: app.mcp }),
     draftTaskForSession: app.draftTaskForSession,
     onIdle,
     ...(app.metaAssetInjection === undefined && app.episodeRecorder === undefined && app.routeController === undefined ? {} : {

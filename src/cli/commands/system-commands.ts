@@ -7,6 +7,7 @@ import { renderCostReport, startOfLocalDay } from '../../cost/gate.ts'
 import { consolidationPriceFromEnv, priceFromEnv } from '../../cost/pricing.ts'
 import { resolveFactMinImportance } from '../../memory/index.ts'
 import { listSelectableProfiles, readProfile, writeProfile } from '../../runtime/model-profile.ts'
+import { applyMcpPreset, listMcpPresets, removeMcpServer, toggleMcpServer } from '../../runtime/mcp-registry.ts'
 import type { RouteMode } from '../../runtime/route-controller.ts'
 import type { WakeClock } from '../../runtime/wake-clock.ts'
 import type { ChatDeps } from '../chat.ts'
@@ -367,6 +368,72 @@ export async function runPersona(deps: ChatDeps, arg: string): Promise<void> {
     deps.out('[prts] 人格已切换，**下一回合生效**（无需重启）\n')
   } catch (error) {
     deps.out(`[prts] 人格切换失败：${error instanceof Error ? error.message : String(error)}\n`)
+  } finally {
+    deps.onIdle?.()
+  }
+}
+
+/** `/mcp [preset|enable|disable|remove ...]`：查看或管理受管外部 MCP Server（owner 通道）。 */
+export async function runMcp(deps: ChatDeps, arg: string): Promise<void> {
+  const parts = arg.trim().split(/\s+/).filter(Boolean)
+  const sub = (parts[0] ?? '').toLowerCase()
+  try {
+    if (sub === '' || sub === 'list') {
+      const snap = deps.mcp?.snapshot()
+      const servers = snap?.servers ?? []
+      if (servers.length === 0) {
+        deps.out('[prts] 当前未配置外部 MCP Server。\n')
+      } else {
+        deps.out(`[prts] 外部 MCP Server（已连接 ${snap?.totalConnected ?? 0}，工具 ${snap?.totalTools ?? 0}）：\n`)
+        for (const s of servers) {
+          const status = s.state === 'connected'
+            ? `已连接（${s.tools.length} 工具）`
+            : s.state === 'disabled'
+              ? '未启用'
+              : `异常（${s.error ?? '未连接'}）`
+          deps.out(`[prts]   ${s.enabled ? '*' : ' '} ${s.serverName} [${s.transport}/${s.trust}] — ${status}\n`)
+        }
+      }
+      deps.out(`[prts] 可用预置：${listMcpPresets().map((p) => p.id).join('、')}\n`)
+      deps.out('[prts] 用法：/mcp preset <playwright|github|fetch> [--enable] | /mcp enable <名> | /mcp disable <名> | /mcp remove <名>\n')
+      return
+    }
+    if (sub === 'preset') {
+      const presetId = parts[1] ?? ''
+      if (presetId === '') {
+        deps.out(`[prts] 用法：/mcp preset <${listMcpPresets().map((p) => p.id).join('|')}> [--enable]\n`)
+        return
+      }
+      const enableNow = parts.includes('--enable') || parts.includes('enable')
+      const { entry } = applyMcpPreset(deps.dataRoot, presetId, { enabled: enableNow })
+      deps.out(enableNow
+        ? `[prts] 已添加并启用 MCP 预置「${entry.serverName}」（重启服务后生效；所有外部 MCP 工具均受 K2a 审批守卫）\n`
+        : `[prts] 已添加 MCP 预置「${entry.serverName}」（默认未启用；执行 /mcp enable ${entry.serverName} 后重启生效）\n`)
+      return
+    }
+    if (sub === 'enable' || sub === 'disable') {
+      const name = parts[1] ?? ''
+      if (name === '') {
+        deps.out(`[prts] 用法：/mcp ${sub} <serverName>\n`)
+        return
+      }
+      toggleMcpServer(deps.dataRoot, name, sub === 'enable')
+      deps.out(`[prts] 已${sub === 'enable' ? '启用' : '停用'}外部 MCP「${name}」，重启服务后生效\n`)
+      return
+    }
+    if (sub === 'remove' || sub === 'rm') {
+      const name = parts[1] ?? ''
+      if (name === '') {
+        deps.out('[prts] 用法：/mcp remove <serverName>\n')
+        return
+      }
+      removeMcpServer(deps.dataRoot, name)
+      deps.out(`[prts] 已移除外部 MCP「${name}」，重启服务后生效\n`)
+      return
+    }
+    deps.out('[prts] 未知子命令；用法：/mcp [list | preset <id> [--enable] | enable <名> | disable <名> | remove <名>]\n')
+  } catch (error) {
+    deps.out(`[prts] /mcp 失败：${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
     deps.onIdle?.()
   }

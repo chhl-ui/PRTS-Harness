@@ -57,10 +57,12 @@ const EXPLICIT_HIGH_PRIVILEGE_TOOLS = new Set([
   'prts_session_archive',
 ])
 
-/** 判定工具是否为高权记忆/技能/人格/配置变更动作（只读检索/列表类除外）。 */
+/** 判定工具是否为高权记忆/技能/人格/配置变更动作或外部 MCP 调用（只读本地检索除外）。 */
 export function isHighPrivilegeMutationTool(toolName: string): boolean {
   const name = toolName.trim()
   if (name === '') return false
+  // 外部 MCP 工具属于跨进程/外部系统调用，在受污染会话中强制旁路持久 Grant 升为逐次 Ask。
+  if (name.startsWith('mcp__')) return true
   if (EXPLICIT_HIGH_PRIVILEGE_TOOLS.has(name)) return true
   if (READ_ONLY_TOOL_SUFFIX_RE.test(name)) return false
   return HIGH_PRIVILEGE_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))

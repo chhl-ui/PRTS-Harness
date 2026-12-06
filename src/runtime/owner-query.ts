@@ -55,6 +55,8 @@ import type { ExplorationRunner, ExplorationStore } from '../exploration/index.t
 import type { RouteController } from './route-controller.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
 import type { ModelBackendHealthSnapshot } from './model-probe.ts'
+import type { McpRuntimeHandle } from './boot/mcp-wiring.ts'
+import { listMcpPresets, readMcpConfig } from './mcp-registry.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
@@ -110,6 +112,8 @@ export interface OwnerQueryDeps {
   episodes?: EpisodeStore
   skills?: SkillStore
   evolutionScheduler?: Pick<EvolutionScheduler, 'stats'>
+  /** 受管外部 MCP Server 运行态快照（只读 `mcp`）。 */
+  mcp?: Pick<McpRuntimeHandle, 'snapshot'>
 }
 
 const CONTINUITY_OPEN_PHASES: ReadonlySet<string> = new Set([
@@ -645,6 +649,32 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
         return Promise.resolve(queryResultPush(id, req.what, {
           runs,
           hasActiveRun: deps.explorationRunner.hasActiveRun(),
+        }))
+      }
+      case 'mcp': {
+        if (deps.mcp !== undefined) {
+          return Promise.resolve(queryResultPush(id, req.what, deps.mcp.snapshot()))
+        }
+        if (deps.dataRoot === undefined || deps.dataRoot === '') {
+          return Promise.resolve(queryErrorPush(id, req.what, 'unavailable', 'MCP 未配置且未提供数据根目录'))
+        }
+        const entries = readMcpConfig(deps.dataRoot)
+        return Promise.resolve(queryResultPush(id, req.what, {
+          servers: entries.map((e) => ({
+            serverName: e.serverName,
+            enabled: e.enabled,
+            transport: e.transport,
+            trust: e.trust,
+            state: e.enabled ? 'error' : 'disabled',
+            tools: [],
+            ...(e.description === undefined ? {} : { description: e.description }),
+            ...(e.command === undefined ? {} : { command: e.command }),
+            ...(e.url === undefined ? {} : { url: e.url }),
+            ...(e.enabled ? { error: '尚未连接到运行态' } : {}),
+          })),
+          presets: listMcpPresets(),
+          totalConnected: 0,
+          totalTools: 0,
         }))
       }
       default:

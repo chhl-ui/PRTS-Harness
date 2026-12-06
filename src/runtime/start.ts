@@ -18,6 +18,7 @@ import { attachLedgerHooks } from './ledger-wiring.ts'
 export type { ApprovalBridge, PendingApproval } from './authority-wiring.ts'
 import { createSessionTools } from './session-tools.ts'
 import { registerWebSearch } from './web-search.ts'
+import { attachFreeWebSearch } from './web-search-free.ts'
 import { createWebTools } from './web-tools.ts'
 import { createAcademicTools } from './academic-tools.ts'
 import { createIntentTools } from './intent-tools.ts'
@@ -172,6 +173,7 @@ import {
 } from './boot/memory-runtime.ts'
 import { setupEvolutionRuntime, type EvolutionRuntimeResult } from './boot/evolution-wiring.ts'
 import { loadManagedL3Plugins } from './boot/l3-plugins.ts'
+import { attachManagedMcpServers, type McpRuntimeHandle } from './boot/mcp-wiring.ts'
 import { wireWakeClock } from './boot/wake-clock-wiring.ts'
 
 export interface StartRuntimeOptions {
@@ -211,6 +213,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   egressFirewall: EgressFirewall
   toolNames: readonly string[]
   pluginToolNames: readonly string[]
+  mcp: McpRuntimeHandle
+  mcpToolNames: readonly string[]
   draftTaskForSession(sessionId: string): TaskId | undefined
   memoryScheduler?: MemoryScheduler
   hybridRouter: HybridRouter
@@ -627,6 +631,9 @@ async function wireBootedRuntime(params: {
   const webSearchOff = registerWebSearch(webSearchRegistry)
   if (webSearchOff !== undefined) disposables.add('hooks', () => webSearchOff(), 'webSearchOff')
 
+  const freeWebSearchOff = attachFreeWebSearch(ctx.get('web') as { registerSearchProvider?(p: never): () => void } | undefined)
+  if (freeWebSearchOff !== undefined) disposables.add('hooks', () => freeWebSearchOff(), 'freeWebSearchOff')
+
   const sessionTools = createSessionTools(tools, memory === undefined ? {} : { store: memory })
   disposables.add('hooks', () => sessionTools.dispose(), 'sessionTools')
 
@@ -860,6 +867,15 @@ async function wireBootedRuntime(params: {
     onWarning: (msg) => console.error(`[prts] ${msg}`),
   })
   disposables.add('hooks', () => l3Plugins.dispose(), 'l3Plugins')
+
+  const mcp = await attachManagedMcpServers({
+    ctx,
+    dataRoot: o.dataRoot,
+    workspace: o.workspace,
+    authority,
+    onWarning: (msg) => console.error(`[prts] ${msg}`),
+  })
+  disposables.add('hooks', () => mcp.dispose(), 'mcpServers')
 
   const skillInjection = skills === undefined ? undefined : attachSkillInjection(
     ctx as unknown as {
@@ -1503,6 +1519,8 @@ async function wireBootedRuntime(params: {
       ...(explorationTools?.names ?? []),
     ],
     pluginToolNames: l3Plugins.names,
+    mcp,
+    mcpToolNames: mcp.toolNames(),
     draftTaskForSession: (sessionId: string) => taskTools.draftTaskForSession(sessionId),
     memoryScheduler,
     hybridRouter,

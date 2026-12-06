@@ -27,10 +27,21 @@ export const OWNER_ENDPOINT_FILE = 'terminal.endpoint'
 
 // ---------------------------------------------------------------- 请求（客户端 → 服务端）
 
+export type PromptAttachmentKind = 'image' | 'pdf' | 'docx' | 'xlsx' | 'file'
+
+export interface PromptAttachment {
+  path: string
+  kind: PromptAttachmentKind
+  name?: string
+  mimeType?: string
+}
+
 /** 发一句话给模型。所有 `/` 开头的命令也走这里——它们是 prompt 文本，不是协议消息。 */
 export interface PromptRequest {
   type: 'prompt'
   text: string
+  /** 可选多模态/文件附件（工作区内路径，服务端强制做路径域收敛）。 */
+  attachments?: PromptAttachment[]
 }
 
 /**
@@ -94,6 +105,7 @@ export type QueryWhat =
   | 'continuity'
   | 'transcript'
   | 'evolution'
+  | 'mcp'
 
 export interface QueryArgs {
   /** `what='memory'` 必填、`what='kb'` 可选：检索词。 */
@@ -149,6 +161,10 @@ export type OwnerMutateOp =
   | 'run.promote'
   | 'kb.ingest'
   | 'kb.remove'
+  | 'mcp.upsert'
+  | 'mcp.toggle'
+  | 'mcp.remove'
+  | 'mcp.add-preset'
 
 /**
  * 语音插件 Barge-in 打断请求（ADR-16 / P3-c）：
@@ -323,7 +339,7 @@ export type OwnerMutateResultPush =
     error: { code: MutateErrorCode; message: string }
   }
 
-export type StatePatchDomain = 'tasks' | 'memory' | 'kb' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model' | 'background' | 'runs'
+export type StatePatchDomain = 'tasks' | 'memory' | 'kb' | 'silence' | 'persona' | 'skills' | 'security' | 'devices' | 'proactive' | 'model' | 'background' | 'runs' | 'mcp'
 
 export interface RunProgressPush {
   type: 'run.progress'
@@ -493,8 +509,31 @@ function isObject(v: unknown): v is Record<string, unknown> {
 export function decodeOwnerRequest(msg: unknown): OwnerRequest | null {
   if (!isObject(msg)) return null
   switch (msg.type) {
-    case 'prompt':
-      return typeof msg.text === 'string' ? { type: 'prompt', text: msg.text } : null
+    case 'prompt': {
+      if (typeof msg.text !== 'string') return null
+      if (!Array.isArray(msg.attachments) || msg.attachments.length === 0) {
+        return { type: 'prompt', text: msg.text }
+      }
+      const validKinds = new Set<PromptAttachmentKind>(['image', 'pdf', 'docx', 'xlsx', 'file'])
+      const attachments: PromptAttachment[] = []
+      for (const raw of msg.attachments.slice(0, 16)) {
+        if (!isObject(raw)) continue
+        const p = typeof raw.path === 'string' ? raw.path.trim() : ''
+        const k = typeof raw.kind === 'string' && validKinds.has(raw.kind as PromptAttachmentKind)
+          ? (raw.kind as PromptAttachmentKind)
+          : 'file'
+        if (p === '') continue
+        attachments.push({
+          path: p,
+          kind: k,
+          ...(typeof raw.name === 'string' && raw.name.trim() !== '' ? { name: raw.name.trim().slice(0, 180) } : {}),
+          ...(typeof raw.mimeType === 'string' && raw.mimeType.trim() !== '' ? { mimeType: raw.mimeType.trim().slice(0, 80) } : {}),
+        })
+      }
+      return attachments.length > 0
+        ? { type: 'prompt', text: msg.text, attachments }
+        : { type: 'prompt', text: msg.text }
+    }
     case 'approval.answer':
       return typeof msg.callId === 'string' && typeof msg.allow === 'boolean'
         ? { type: 'approval.answer', callId: msg.callId, allow: msg.allow }

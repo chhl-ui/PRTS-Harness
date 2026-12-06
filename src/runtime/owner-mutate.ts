@@ -40,6 +40,8 @@ import type { MetaAssetInjection } from './meta-asset-inject.ts'
 import type { RouteController, RouteMode } from './route-controller.ts'
 import type { PersonaChannelSwitchResult } from './persona-channels.ts'
 import { listProfiles, readProfile, resolveProfile, writeProfile } from './model-profile.ts'
+import type { McpRuntimeHandle } from './boot/mcp-wiring.ts'
+import { applyMcpPreset, listMcpPresets, removeMcpServer, toggleMcpServer, upsertMcpServer } from './mcp-registry.ts'
 import {
   ownerMutateErrorPush,
   ownerMutateResultPush,
@@ -100,6 +102,7 @@ export interface OwnerMutateDeps {
   runEvolutionReflect?: EvolutionRuntimeResult['runEvolutionReflect']
   runL3Draft?: (req: L3DraftRequest) => Promise<L3FactoryResult>
   routeController?: Pick<RouteController, 'setMode' | 'snapshot' | 'maybeFallback'>
+  mcp?: Pick<McpRuntimeHandle, 'snapshot'>
   workspace?: string
   dataRoot?: string
   currentSessionId(): string
@@ -833,6 +836,101 @@ export function createOwnerMutate(
             totalChunks: allDocs.reduce((sum, d) => sum + d.chunkCount, 0),
           }
           return commit(req, 'kb', payload, payload, `已从文献库移除：${uri}`)
+        }
+        case 'mcp.add-preset': {
+          if (deps.dataRoot === undefined || deps.dataRoot === '') {
+            throw mutateError('unavailable', '未配置数据根目录')
+          }
+          const presetId = requireStr(args, 'presetId')
+          const enabled = args.enabled === undefined ? false : requireBool(args, 'enabled')
+          const serverName = typeof args.serverName === 'string' && args.serverName.trim() !== ''
+            ? args.serverName.trim()
+            : undefined
+          let applied
+          try {
+            applied = applyMcpPreset(deps.dataRoot, presetId, {
+              enabled,
+              ...(serverName === undefined ? {} : { serverName }),
+            })
+          } catch (err) {
+            throw mutateError('bad-request', err instanceof Error ? err.message : String(err))
+          }
+          const snap = deps.mcp?.snapshot() ?? {
+            servers: applied.servers,
+            presets: listMcpPresets(),
+            totalConnected: 0,
+            totalTools: 0,
+          }
+          const payload = { ...snap, restartRequired: enabled }
+          const receipt = enabled
+            ? `已添加并启用 MCP 预置「${applied.entry.serverName}」（重启服务后建立连接）`
+            : `已添加 MCP 预置「${applied.entry.serverName}」（当前未启用，可随时开启）`
+          return commit(req, 'mcp', payload, payload, receipt)
+        }
+        case 'mcp.toggle': {
+          if (deps.dataRoot === undefined || deps.dataRoot === '') {
+            throw mutateError('unavailable', '未配置数据根目录')
+          }
+          const serverName = requireStr(args, 'serverName')
+          const enabled = requireBool(args, 'enabled')
+          try {
+            toggleMcpServer(deps.dataRoot, serverName, enabled)
+          } catch (err) {
+            throw mutateError('bad-request', err instanceof Error ? err.message : String(err))
+          }
+          const snap = deps.mcp?.snapshot() ?? {
+            servers: [],
+            presets: listMcpPresets(),
+            totalConnected: 0,
+            totalTools: 0,
+          }
+          const payload = { ...snap, restartRequired: true }
+          const receipt = enabled
+            ? `已启用外部 MCP「${serverName}」（重启服务后连接并注册工具）`
+            : `已停用外部 MCP「${serverName}」（重启服务后生效）`
+          return commit(req, 'mcp', payload, payload, receipt)
+        }
+        case 'mcp.upsert': {
+          if (deps.dataRoot === undefined || deps.dataRoot === '') {
+            throw mutateError('unavailable', '未配置数据根目录')
+          }
+          const entryInput = (args.entry !== undefined && typeof args.entry === 'object' && args.entry !== null)
+            ? args.entry
+            : args
+          let servers
+          try {
+            servers = upsertMcpServer(deps.dataRoot, entryInput)
+          } catch (err) {
+            throw mutateError('bad-request', err instanceof Error ? err.message : String(err))
+          }
+          const name = String((entryInput as { serverName?: unknown }).serverName ?? '')
+          const snap = deps.mcp?.snapshot() ?? {
+            servers,
+            presets: listMcpPresets(),
+            totalConnected: 0,
+            totalTools: 0,
+          }
+          const payload = { ...snap, restartRequired: true }
+          return commit(req, 'mcp', payload, payload, `已保存外部 MCP「${name}」（重启服务后生效）`)
+        }
+        case 'mcp.remove': {
+          if (deps.dataRoot === undefined || deps.dataRoot === '') {
+            throw mutateError('unavailable', '未配置数据根目录')
+          }
+          const serverName = requireStr(args, 'serverName')
+          try {
+            removeMcpServer(deps.dataRoot, serverName)
+          } catch (err) {
+            throw mutateError('bad-request', err instanceof Error ? err.message : String(err))
+          }
+          const snap = deps.mcp?.snapshot() ?? {
+            servers: [],
+            presets: listMcpPresets(),
+            totalConnected: 0,
+            totalTools: 0,
+          }
+          const payload = { ...snap, restartRequired: true }
+          return commit(req, 'mcp', payload, payload, `已移除外部 MCP「${serverName}」（重启服务后生效）`)
         }
         default:
           return ownerMutateErrorPush(req.id, req.op, 'bad-request', `未知的直操指令：${req.op}`)

@@ -21,7 +21,8 @@ import { makeTmp } from '../support/tmp.ts'
 const call = (caps: string[]) => ({ sessionId: 's1', callId: 'c1', tool: 'x', capabilities: caps })
 
 test('K1 网络类工具归到 net，并尽力从参数里提取 host', () => {
-  assert.deepEqual(classify('web_search', { query: '量子计算' }), [cap.net('*')], '没有 URL 参数时用 * 兜底')
+  assert.deepEqual(classify('custom_web_search', { query: '量子计算' }), [cap.net('*')], '未登记且没有 URL 参数时用 * 兜底')
+  assert.deepEqual(classify('web_search', { queries: ['量子计算'] }), [cap.net('html.duckduckgo.com')], '免 Key web_search 固定映射真实出站域名')
   assert.deepEqual(classify('fetch', { url: 'https://example.com/a?b=1' }), [cap.net('example.com')])
   assert.deepEqual(classify('browser_open', { url: 'http://a.b:8080/x' }), [cap.net('a.b')], '端口不该进 host')
   assert.deepEqual(classify('http_request', { endpoint: 'https://api.deepseek.com/v1' }), [cap.net('api.deepseek.com')])
@@ -34,7 +35,7 @@ test('K1b 第三方代理工具按真实出站 host 授权，不按参数里的�
   assert.deepEqual(classify('prts_web_search', { query: '量子计算' }), [cap.net('api.firecrawl.dev')])
   assert.deepEqual(classify('prts_web_fetch', { url: 'https://evil.example/x' }), [cap.net('api.firecrawl.dev')])
   // 未登记的工具仍按参数推 host，行为不变
-  assert.deepEqual(classify('web_search', { query: 'x' }), [cap.net('*')])
+  assert.deepEqual(classify('custom_web_search', { query: 'x' }), [cap.net('*')])
 })
 
 test('K1c 白名单配 api.firecrawl.dev 后，两个联网工具都直接放行，不弹审批', () => {

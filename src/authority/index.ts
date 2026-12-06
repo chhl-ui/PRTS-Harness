@@ -15,6 +15,7 @@ export { cap, parseCapability, capabilityKey } from './capability.ts'
 export { normalizePath, realpathBestEffort, isWithin, resolveWorkspacePath } from './paths.ts'
 export type { WorkspacePathBounds } from './paths.ts'
 export { classify, parseApplyPatchOps, type ApplyPatchOp } from './classify.ts'
+export { isBlockedPrivateHost, blockedPrivateHostReason } from './net-guard.ts'
 export {
   HIGH_PRIVILEGE_TOOL_PREFIXES,
   minTrust,

@@ -244,6 +244,7 @@ handleQuery = createOwnerQuery({
   ...(app.skills === undefined ? {} : { skills: app.skills }),
   ...(app.evolutionScheduler === undefined ? {} : { evolutionScheduler: app.evolutionScheduler }),
   routeController: app.routeController,
+  mcp: app.mcp,
   modelBackendHealth: () => app.modelBackendHealth.snapshot(),
 })
 handleMutate = createOwnerMutate({
@@ -268,6 +269,7 @@ handleMutate = createOwnerMutate({
   ...(app.runEvolutionReflect === undefined ? {} : { runEvolutionReflect: app.runEvolutionReflect }),
   ...(app.runL3Draft === undefined ? {} : { runL3Draft: app.runL3Draft }),
   routeController: app.routeController,
+  mcp: app.mcp,
   workspace,
   dataRoot,
   currentSessionId: () => currentSessionId,

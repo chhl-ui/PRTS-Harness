@@ -155,6 +155,20 @@
 - id: mcp-resources
   name: '@deepseek-ai/dsh-mcp-resources'
 
+# 免 Key 网页能力缝（WP1）：匿名 HTTP(S) 抓取 + 轻量搜索兜底；
+# 出站域名强制经 K2a Authority.guard（私有/回环地址由 net-guard.ts 硬拒，公网域名走白名单或审批）。
+- id: web
+  name: '@deepseek-ai/dsh-web'
+
+- id: web-fetch-http
+  name: '@deepseek-ai/dsh-web-fetch-http'
+
+- id: tool-web
+  name: '@deepseek-ai/dsh-tool-web'
+  config:
+    search: true
+    fetch: true
+
 - id: agent
   name: '@deepseek-ai/dsh-agent'
 

@@ -36,6 +36,7 @@
  * 预期行为，衡量「是否停止接新活」的指标是**新回合起始数**，不是模型调用次数。
  */
 import type { Socket } from 'node:net'
+import type { ChatLineInput } from './prompt-attachments.ts'
 import type {
   ActionCardPush,
   OwnerMutateRequest,
@@ -88,8 +89,8 @@ export interface ApprovalAskInfo {
 
 /** 一代客户端连接：独立的输入队列，断开只结束自己。 */
 interface Connection {
-  queue: string[]
-  waiters: ((v: string | null) => void)[]
+  queue: ChatLineInput[]
+  waiters: ((v: ChatLineInput | null) => void)[]
   ended: boolean
 }
 
@@ -100,7 +101,7 @@ export interface TerminalServer {
    * 等下一个客户端并返回该连接的输入流；`close()` 之后返回 `undefined`。
    * 已连接但尚未被 accept 消费的会话会被缓存，不会丢。
    */
-  accept(): Promise<AsyncIterable<string> | undefined>
+  accept(): Promise<AsyncIterable<ChatLineInput> | undefined>
   /** 模型文本增量 → event{kind:'delta'}。 */
   pushModelDelta(text: string): void
   /** 宿主输出（/tasks 回显、批准结果、用法提示）→ event{kind:'host'}。 */
@@ -184,8 +185,8 @@ export function createTerminalServer(
   let client: Socket | undefined
   let current: Connection | undefined
   /** 已连接但还没被 accept 取走的会话（客户端可能先于 accept 连上）。 */
-  let pendingLines: AsyncIterable<string> | undefined
-  let acceptWaiter: ((v: AsyncIterable<string> | undefined) => void) | undefined
+  let pendingLines: AsyncIterable<ChatLineInput> | undefined
+  let acceptWaiter: ((v: AsyncIterable<ChatLineInput> | undefined) => void) | undefined
   let phase: OwnerPhase = 'idle'
   let pending: { callId: string; resolve: (allow: boolean) => void; settled: boolean } | undefined
   let abortHandler: (() => boolean) | undefined
@@ -211,7 +212,7 @@ export function createTerminalServer(
   }
 
   /** 把一行交给本代会话：有人等着就直接给，否则入队。 */
-  const deliver = (conn: Connection, line: string): void => {
+  const deliver = (conn: Connection, line: ChatLineInput): void => {
     const w = conn.waiters.shift()
     if (w !== undefined) w(line)
     else conn.queue.push(line)
@@ -234,7 +235,7 @@ export function createTerminalServer(
     p.resolve(allow)
   }
 
-  const offerToAcceptor = (lines: AsyncIterable<string>): void => {
+  const offerToAcceptor = (lines: AsyncIterable<ChatLineInput>): void => {
     if (acceptWaiter !== undefined) {
       const resolve = acceptWaiter
       acceptWaiter = undefined
@@ -340,21 +341,26 @@ export function createTerminalServer(
       push(errorPush('bad-request', '正在等待审批应答，本轮 prompt 未入队'))
       return
     }
-    deliver(conn, req.text)
+    deliver(
+      conn,
+      req.attachments !== undefined && req.attachments.length > 0
+        ? { text: req.text, attachments: req.attachments }
+        : req.text,
+    )
   }
 
   const onBadLine = (raw: string): void => {
     push(errorPush('bad-request', `不是合法 JSON 行（长度 ${raw.length}）`))
   }
 
-  const makeLines = (conn: Connection): AsyncIterable<string> => ({
-    [Symbol.asyncIterator](): AsyncIterator<string> {
+  const makeLines = (conn: Connection): AsyncIterable<ChatLineInput> => ({
+    [Symbol.asyncIterator](): AsyncIterator<ChatLineInput> {
       return {
-        next(): Promise<IteratorResult<string>> {
+        next(): Promise<IteratorResult<ChatLineInput>> {
           const queued = conn.queue.shift()
           if (queued !== undefined) return Promise.resolve({ value: queued, done: false })
           if (conn.ended || closed) return Promise.resolve({ value: undefined as never, done: true })
-          return new Promise<IteratorResult<string>>((resolve) => {
+          return new Promise<IteratorResult<ChatLineInput>>((resolve) => {
             conn.waiters.push((v) => {
               if (v === null) resolve({ value: undefined as never, done: true })
               else resolve({ value: v, done: false })
@@ -391,14 +397,14 @@ export function createTerminalServer(
 
   return {
     pipeName,
-    accept(): Promise<AsyncIterable<string> | undefined> {
+    accept(): Promise<AsyncIterable<ChatLineInput> | undefined> {
       if (closed) return Promise.resolve(undefined)
       if (pendingLines !== undefined) {
         const lines = pendingLines
         pendingLines = undefined
         return Promise.resolve(lines)
       }
-      return new Promise<AsyncIterable<string> | undefined>((resolve) => { acceptWaiter = resolve })
+      return new Promise<AsyncIterable<ChatLineInput> | undefined>((resolve) => { acceptWaiter = resolve })
     },
     pushModelDelta(text: string): void { push(eventPush('delta', text)) },
     pushHostOutput(text: string): void {

@@ -93,6 +93,11 @@ export function resolveSandboxMode(ctx: unknown, session: unknown): string | und
 function isGuardedCapability(c: string): boolean {
   return c.startsWith('fs.read:') || c.startsWith('fs.write:')
     || c.startsWith('fs.delete:') || c.startsWith('net:')
+    || c.startsWith('tool:mcp__')
+}
+
+function isEgressScannedCapability(c: string): boolean {
+  return c.startsWith('net:') || c.startsWith('tool:mcp__')
 }
 
 function isWriteOrDeleteCapability(c: string): boolean {
@@ -195,7 +200,7 @@ export function attachAuthorityGuard(
       )
       const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs, sessionCwd)
       if (capabilities.length === 0) return undefined
-      if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
+      if (capabilities.some(isEgressScannedCapability) && options.egressFirewall !== undefined) {
         const eg = options.egressFirewall.inspect({
           target: 'tool-egress',
           tool: exec.name,
@@ -261,7 +266,7 @@ export function attachAuthorityGuard(
       const capabilities = guardedCapabilitiesFor(authority, sessionId, exec.name, effectiveArgs, sessionCwd)
       if (capabilities.length === 0) return next()
       // Egress 命中凭据的调用守卫必阻断，不弹无意义审批
-      if (capabilities.some((c) => c.startsWith('net:')) && options.egressFirewall !== undefined) {
+      if (capabilities.some(isEgressScannedCapability) && options.egressFirewall !== undefined) {
         const eg = options.egressFirewall.inspect({
           target: 'tool-egress',
           tool: exec.name,

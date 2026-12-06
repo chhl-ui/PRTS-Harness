@@ -6,6 +6,7 @@ import type { AuditActor, AuditEvent, SessionRow } from '../audit/index.ts'
 import { raise } from './errors.ts'
 import { cap, capabilityKey, parseCapability } from './capability.ts'
 import { isWithin, normalizePath, realpathBestEffort } from './paths.ts'
+import { blockedPrivateHostReason } from './net-guard.ts'
 import { classifyTaintCrossBoundary, type TaintRecord } from './taint-matrix.ts'
 import { DEFAULT_READ_ONLY_SUBPATHS } from './types.ts'
 import type {
@@ -450,6 +451,10 @@ export class Authority {
         return { kind: 'ask', reason: tainted ? `[taint:external] ${sysReason}` : sysReason }
       }
       case 'net': {
+        const ssrfReason = blockedPrivateHostReason(p.arg)
+        if (ssrfReason !== undefined) {
+          return { kind: 'deny', reason: ssrfReason }
+        }
         if (tainted) {
           return { kind: 'ask', reason: `[taint:external] net egress requires per-call approval: ${c}` }
         }
