@@ -17,6 +17,7 @@ export type {
 } from './types.ts'
 export {
   MetaAssetGraph,
+  normalizeProblemKey,
   SENTINEL_ACTOR,
   type AssetActor,
   type AssetKind,
@@ -28,10 +29,14 @@ export {
   type MetaAssetRef,
   type MetaAssetSnapshot,
   type ParetoMetricsSummary,
+  type ProblemAttempt,
+  type ProblemAttemptLedger,
+  type ProblemAttemptTerminal,
   type StructuralSearchHit,
   type StructuralSearchOptions,
 } from './meta-graph.ts'
 export {
+  deriveTaskOutcomeIds,
   evaluateAssetMetabolism,
   evaluateDualPoolParetoGate,
   evaluateParetoDominance,

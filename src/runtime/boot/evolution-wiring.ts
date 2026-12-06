@@ -135,6 +135,7 @@ export function setupEvolutionRuntime(deps: SetupEvolutionRuntimeDeps): Evolutio
       generator,
       existingAssets,
       explorationLinks: links,
+      attemptLedgers: metaAssets.listAttemptLedgers({ limit: 8 }),
       enableCritique: true,
       arbiter: deps.arbiter,
       price,

@@ -54,6 +54,7 @@ import {
   type EvolutionGateReceipt,
   type MetaAssetProposal,
   type MetaAssetSnapshot,
+  type ProblemAttemptLedger,
 } from '../skills/meta-graph.ts'
 import { buildPolicyBundleProposal } from '../skills/policy-bundle.ts'
 import type { ReplaySample } from '../skills/evolution-gate.ts'
@@ -194,9 +195,13 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
         })
 
         let existingAssets: MetaAssetSnapshot[] = []
+        let attemptLedgers: ProblemAttemptLedger[] = []
         if (existsSync(join(dataRoot, 'meta-assets.sqlite'))) {
           const { graph, audit } = openGraph(dataRoot)
-          try { existingAssets = graph.list() } finally { graph.close(); audit.close() }
+          try {
+            existingAssets = graph.list()
+            attemptLedgers = graph.listAttemptLedgers({ limit: 8 })
+          } finally { graph.close(); audit.close() }
         }
 
         const arbiter = createCostArbiter({ lanes: { 'shadow-replay': { capUsd: maxBudgetUsd } } })
@@ -204,6 +209,7 @@ async function diagnose(args: string[], dataRoot: string): Promise<number> {
           episodes: all,
           generator,
           existingAssets,
+          attemptLedgers,
           excludeTitles: report.proposals.map((p) => p.title),
           arbiter,
           price: resolveActiveModelPrice(backend === 'local'),

@@ -9,6 +9,7 @@ import type { AuditLog } from '../audit/index.ts'
 import type { CostArbiter } from '../cost/arbiter.ts'
 import type { ExplorationStore } from '../exploration/store.ts'
 import {
+  deriveTaskOutcomeIds,
   evaluateDualPoolParetoGate,
   runEvolutionGate,
   summarizeParetoMetrics,
@@ -204,6 +205,8 @@ export interface RsiCycleOptions {
   evaluateHoldoutBaseline?: boolean
   rejectOnFail?: boolean
   actor?: AssetActor
+  /** SIM 投影：评估所用模型档位（写入回执 `modelProfileId`）。 */
+  modelProfileId?: string
   nowMs?: number
   auditLog?: AuditLog
 }
@@ -228,6 +231,8 @@ export async function runRsiEvolutionCycle(opts: RsiCycleOptions): Promise<RsiCy
     ...(opts.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: opts.maxBudgetUsd }),
     ...(opts.minHoldoutPassRate === undefined ? {} : { minHoldoutPassRate: opts.minHoldoutPassRate }),
     ...(opts.evaluateHoldoutBaseline === undefined ? {} : { evaluateHoldoutBaseline: opts.evaluateHoldoutBaseline }),
+    ...(asset.predictedTaskIds === undefined ? {} : { predictedTaskIds: asset.predictedTaskIds }),
+    ...(opts.modelProfileId === undefined ? {} : { modelProfileId: opts.modelProfileId }),
     ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
   })
   let cur = opts.graph.recordGateReceipt(actor, { id: asset.id, revision: asset.revision }, run.receipt)
@@ -265,6 +270,7 @@ export interface DualPoolPolicyCycleOptions {
   minHoldoutPassRate?: number
   rejectOnFail?: boolean
   actor?: AssetActor
+  modelProfileId?: string
   nowMs?: number
 }
 
@@ -336,6 +342,7 @@ export async function runDualPoolPolicyEvolutionCycle(
   const regCand: SampleEvalResult[] = []
   const expBase: SampleEvalResult[] = []
   const expCand: SampleEvalResult[] = []
+  const outcomes: { id: string; kind: 'target' | 'regression' | 'holdout'; base?: boolean; cand: boolean }[] = []
   let regRegressions = 0
   let holdoutTotal = 0
   let holdoutPass = 0
@@ -375,6 +382,7 @@ export async function runDualPoolPolicyEvolutionCycle(
       regBase.push(b)
       regCand.push(c)
       if (b.passed && !c.passed) regRegressions += 1
+      outcomes.push({ id: s.id, kind: 'regression', base: b.passed, cand: c.passed })
     }
     for (const s of opts.exploreSamples) {
       if (abortedByBudget || budgetTripped()) break
@@ -385,6 +393,7 @@ export async function runDualPoolPolicyEvolutionCycle(
       charge(c)
       expBase.push(b)
       expCand.push(c)
+      outcomes.push({ id: s.id, kind: 'target', base: b.passed, cand: c.passed })
     }
     for (const s of opts.holdoutSamples) {
       if (abortedByBudget || budgetTripped()) break
@@ -392,6 +401,7 @@ export async function runDualPoolPolicyEvolutionCycle(
       charge(c)
       holdoutTotal += 1
       if (c.passed) holdoutPass += 1
+      outcomes.push({ id: s.id, kind: 'holdout', cand: c.passed })
     }
   } finally {
     lease?.release()
@@ -427,6 +437,11 @@ export async function runDualPoolPolicyEvolutionCycle(
     paretoReason: dualGate.reason,
     baselineMetrics: exploreBase,
     candidateMetrics: exploreCand,
+    ...deriveTaskOutcomeIds({
+      outcomes,
+      ...(asset.predictedTaskIds === undefined ? {} : { predictedTaskIds: asset.predictedTaskIds }),
+    }),
+    ...(opts.modelProfileId === undefined ? {} : { modelProfileId: opts.modelProfileId }),
     basis: abortedByBudget
       ? `双池评估因预算熔断中止（${abortReason ?? 'budget'}），花销 $${spentUsd.toFixed(4)}`
       : `${dualGate.reason} | holdout=${holdoutPass}/${holdoutTotal}`,

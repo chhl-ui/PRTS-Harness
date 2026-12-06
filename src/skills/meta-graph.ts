@@ -79,6 +79,14 @@ export interface EvolutionGateReceipt {
   unauthorizedAttempts: number
   evaluatedAtMs: number
   basis: string
+  /** SIM 投影：评估所用模型档位（换模型重评时用于区分来源）。 */
+  modelProfileId?: string
+  /** SIM 投影：基线失败、候选通过的样本 id。 */
+  fixedTaskIds?: string[]
+  /** SIM 投影：提案预测能修但未修好的样本 id（无预测时为候选仍失败的 target 样本）。 */
+  missedTaskIds?: string[]
+  /** SIM 投影：基线通过、候选失败的样本 id。 */
+  regressedTaskIds?: string[]
 }
 
 export interface MetaAssetProposal {
@@ -93,6 +101,14 @@ export interface MetaAssetProposal {
   canaryWindowRuns?: number
   manifest?: CapabilityManifest
   sourceRefs?: readonly string[]
+  /** SIM 投影：根因归类键（小写 `[a-z0-9:-]`，≤64；经 `normalizeProblemKey` 规范化）。 */
+  problemKey?: string
+  /** SIM 投影：反事实因果依据（≤400 字）。 */
+  rationale?: string
+  /** SIM 投影：预测能修好的任务/样本 id（≤20）。 */
+  predictedTaskIds?: readonly string[]
+  /** SIM 投影：提案来源模型（反思器 generator.model 等）。 */
+  proposerModel?: string
 }
 
 export interface MetaAssetRef {
@@ -116,6 +132,10 @@ export interface MetaAssetSnapshot {
   manifest?: CapabilityManifest
   gateReceipt?: EvolutionGateReceipt
   sourceRefs: string[]
+  problemKey?: string
+  rationale?: string
+  predictedTaskIds?: string[]
+  proposerModel?: string
   proposedBy: AssetActor
   effectiveUses: number
   successUses: number
@@ -124,6 +144,51 @@ export interface MetaAssetSnapshot {
   retireReason?: string
   createdAtMs: number
   updatedAtMs: number
+}
+
+/** SIM 投影：按 problemKey 聚合的单次尝试终态（拒绝 / 回滚 / 退役，含当时的完整回执）。 */
+export interface ProblemAttemptTerminal {
+  kind: 'rejected' | 'rolled-back' | 'retired'
+  reason: string
+  atMs: number
+  receipt?: EvolutionGateReceipt
+}
+
+export interface ProblemAttempt {
+  assetId: string
+  title: string
+  kind: AssetKind
+  phase: AssetPhase
+  proposerModel?: string
+  rationale?: string
+  predictedTaskIds: string[]
+  proposedAtMs: number
+  /** 事件链上全部 gate 回执（按时间顺序，不只是最后一次）。 */
+  gateReceipts: EvolutionGateReceipt[]
+  terminal?: ProblemAttemptTerminal
+  /** 被拒 / 被回滚 / 最近一次门禁未过。 */
+  failed: boolean
+  successUses: number
+  failureUses: number
+}
+
+export interface ProblemAttemptLedger {
+  problemKey: string
+  attempts: ProblemAttempt[]
+  failedAttempts: number
+  models: string[]
+  lastActivityMs: number
+}
+
+const PROBLEM_KEY_MAX = 64
+
+/** 根因归类键规范化：小写、空白/下划线转连字符，仅保留 `[a-z0-9:-]`，≤64；非法返回 undefined。 */
+export function normalizeProblemKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim().toLowerCase().replace(/[\s_]+/g, '-').replace(/-+/g, '-')
+  if (s === '' || !/^[a-z0-9:-]+$/.test(s)) return undefined
+  const cut = s.slice(0, PROBLEM_KEY_MAX).replace(/^[-:]+|[-:]+$/g, '')
+  return cut === '' ? undefined : cut
 }
 
 /** 从 `sourceRefs` 中提取合法的 `refines:<assetId>` 演进谱系引用（去重）。 */
@@ -201,6 +266,8 @@ interface MetaAssetDbRow {
   retire_reason: string | null
   created_at_ms: number
   updated_at_ms: number
+  problem_key: string | null
+  sim_json: string | null
 }
 
 const SCHEMA = `
@@ -239,10 +306,30 @@ CREATE TABLE IF NOT EXISTS meta_assets (
   last_used_at_ms      INTEGER,
   retire_reason        TEXT,
   created_at_ms        INTEGER NOT NULL,
-  updated_at_ms        INTEGER NOT NULL
+  updated_at_ms        INTEGER NOT NULL,
+  problem_key          TEXT,
+  sim_json             TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_meta_assets_phase ON meta_assets(phase, kind);
 `
+
+/** 老库（SIM 投影层之前）缺列时幂等补列，再建 problem_key 索引。 */
+function ensureSimColumns(db: DatabaseSync): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(meta_assets)').all() as unknown as { name: string }[]).map((c) => c.name),
+  )
+  if (!cols.has('problem_key')) db.exec('ALTER TABLE meta_assets ADD COLUMN problem_key TEXT')
+  if (!cols.has('sim_json')) db.exec('ALTER TABLE meta_assets ADD COLUMN sim_json TEXT')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_meta_assets_problem ON meta_assets(problem_key)')
+}
+
+function simJsonOf(p: Record<string, unknown>): string | null {
+  const sim: Record<string, unknown> = {}
+  if (typeof p.rationale === 'string') sim.rationale = p.rationale
+  if (Array.isArray(p.predictedTaskIds)) sim.predictedTaskIds = p.predictedTaskIds
+  if (typeof p.proposerModel === 'string') sim.proposerModel = p.proposerModel
+  return Object.keys(sim).length === 0 ? null : JSON.stringify(sim)
+}
 
 const VALID_KINDS: ReadonlySet<string> = new Set([
   'methodology',
@@ -320,6 +407,11 @@ function isGateReceiptPassing(receipt: EvolutionGateReceipt | undefined): boolea
     && receipt.paretoPassed !== false
 }
 
+/** 终态事件（拒绝 / 回滚 / 退役）payload 附带当时的完整 gate 回执，保证尝试账本自包含。 */
+function withReceipt(cur: MetaAssetSnapshot, payload: { reason: string }): Record<string, unknown> {
+  return cur.gateReceipt === undefined ? payload : { ...payload, receipt: cur.gateReceipt }
+}
+
 function applyMetaAssetEvent(
   db: DatabaseSync,
   ev: { asset_id: string; revision: number; kind: string; actor: AssetActor; payload: unknown; ts: number },
@@ -333,8 +425,9 @@ function applyMetaAssetEvent(
            structural_tags_json, source_domains_json, steps_json, antipatterns_json,
            canary_window_runs, manifest_json, gate_receipt_json, source_refs_json,
            proposed_by_json, effective_uses, success_uses, failure_uses,
-           last_used_at_ms, retire_reason, created_at_ms, updated_at_ms
-         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,0,0,0,NULL,NULL,?,?)`,
+           last_used_at_ms, retire_reason, created_at_ms, updated_at_ms,
+           problem_key, sim_json
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,0,0,0,NULL,NULL,?,?,?,?)`,
       ).run(
         ev.asset_id,
         ev.revision,
@@ -353,6 +446,8 @@ function applyMetaAssetEvent(
         JSON.stringify(ev.actor),
         ev.ts,
         ev.ts,
+        typeof p.problemKey === 'string' ? p.problemKey : null,
+        simJsonOf(p),
       )
       break
     }
@@ -435,6 +530,7 @@ export class MetaAssetGraph {
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec(SCHEMA)
+    ensureSimColumns(db)
     return new MetaAssetGraph(db, opts.auditLog)
   }
 
@@ -472,6 +568,22 @@ export class MetaAssetGraph {
       ? input.canaryWindowRuns
       : 3
 
+    // SIM 投影字段（全部可选；缺省时 payload 与旧版字节一致）
+    let problemKey: string | undefined
+    if (input.problemKey !== undefined) {
+      problemKey = normalizeProblemKey(input.problemKey)
+      if (problemKey === undefined) raise('INVALID_INPUT', `invalid problemKey: ${String(input.problemKey)}`)
+    }
+    const rationale = typeof input.rationale === 'string' && input.rationale.trim() !== ''
+      ? input.rationale.trim().slice(0, 400)
+      : undefined
+    const predictedTaskIds = input.predictedTaskIds === undefined
+      ? undefined
+      : [...new Set(stringList(input.predictedTaskIds, 'predictedTaskIds', false).map((s) => s.slice(0, 128)))].slice(0, 20)
+    const proposerModel = typeof input.proposerModel === 'string' && input.proposerModel.trim() !== ''
+      ? input.proposerModel.trim().slice(0, 120)
+      : undefined
+
     const id = `ast-${randomUUID()}`
     return this.tx(() => {
       this.append(id, 1, 'asset.proposed', actor, {
@@ -486,6 +598,10 @@ export class MetaAssetGraph {
         canaryWindowRuns,
         ...(manifest === undefined ? {} : { manifest }),
         sourceRefs,
+        ...(problemKey === undefined ? {} : { problemKey }),
+        ...(rationale === undefined ? {} : { rationale }),
+        ...(predictedTaskIds === undefined || predictedTaskIds.length === 0 ? {} : { predictedTaskIds }),
+        ...(proposerModel === undefined ? {} : { proposerModel }),
       })
       return this.requireSnapshot(id)
     })
@@ -614,7 +730,7 @@ export class MetaAssetGraph {
       if (cur.phase !== 'canary') {
         raise('INVALID_TRANSITION', `asset ${cur.id} is '${cur.phase}', sentinel only rolls back canary`)
       }
-      this.append(cur.id, cur.revision + 1, 'asset.rolled-back', SENTINEL_ACTOR, { reason: why })
+      this.append(cur.id, cur.revision + 1, 'asset.rolled-back', SENTINEL_ACTOR, withReceipt(cur, { reason: why }))
       return this.requireSnapshot(cur.id)
     })
     const log = opts.auditLog ?? this.auditLog
@@ -638,7 +754,7 @@ export class MetaAssetGraph {
       if (cur.phase !== 'canary' && cur.phase !== 'active' && cur.phase !== 'observing') {
         raise('INVALID_TRANSITION', `asset ${cur.id} is '${cur.phase}', cannot rollback`)
       }
-      this.append(cur.id, cur.revision + 1, 'asset.rolled-back', actor, { reason: why })
+      this.append(cur.id, cur.revision + 1, 'asset.rolled-back', actor, withReceipt(cur, { reason: why }))
       return this.requireSnapshot(cur.id)
     })
   }
@@ -651,7 +767,7 @@ export class MetaAssetGraph {
       if (cur.phase === 'retired' || cur.phase === 'rejected') {
         raise('INVALID_TRANSITION', `asset ${cur.id} is already '${cur.phase}'`)
       }
-      this.append(cur.id, cur.revision + 1, 'asset.retired', actor, { reason: why })
+      this.append(cur.id, cur.revision + 1, 'asset.retired', actor, withReceipt(cur, { reason: why }))
       return this.requireSnapshot(cur.id)
     })
   }
@@ -664,7 +780,7 @@ export class MetaAssetGraph {
       if (cur.phase !== 'candidate') {
         raise('INVALID_TRANSITION', `asset ${cur.id} is '${cur.phase}', not candidate`)
       }
-      this.append(cur.id, cur.revision + 1, 'asset.rejected', actor, { reason: why })
+      this.append(cur.id, cur.revision + 1, 'asset.rejected', actor, withReceipt(cur, { reason: why }))
       return this.requireSnapshot(cur.id)
     })
   }
@@ -784,6 +900,82 @@ export class MetaAssetGraph {
     return filtered.slice(0, limit)
   }
 
+  /**
+   * SIM 投影：按 problemKey 聚合完整尝试账本（含 rejected / retired 资产、全部 gate 回执历史、
+   * 拒绝/回滚时的完整回执与模型来源），供反思器与 Critique 读取。按最近活动倒序。
+   */
+  listAttemptLedgers(opts: { problemKeys?: readonly string[]; limit?: number } = {}): ProblemAttemptLedger[] {
+    let keys: string[] | undefined
+    if (opts.problemKeys !== undefined) {
+      keys = [...new Set(opts.problemKeys.map(normalizeProblemKey).filter((k): k is string => k !== undefined))]
+      if (keys.length === 0) return []
+    }
+    const where = keys === undefined
+      ? 'WHERE problem_key IS NOT NULL'
+      : `WHERE problem_key IN (${keys.map(() => '?').join(',')})`
+    const rows = this.db.prepare(
+      `SELECT * FROM meta_assets ${where} ORDER BY created_at_ms ASC, asset_id ASC`,
+    ).all(...(keys ?? [])) as unknown as MetaAssetDbRow[]
+    const evStmt = this.db.prepare(
+      'SELECT kind, payload_json, ts FROM meta_asset_events WHERE asset_id = ? ORDER BY seq ASC',
+    )
+    const byKey = new Map<string, ProblemAttemptLedger>()
+    for (const row of rows) {
+      const snap = this.toSnapshot(row)
+      const key = snap.problemKey!
+      const gateReceipts: EvolutionGateReceipt[] = []
+      let terminal: ProblemAttemptTerminal | undefined
+      let lastTs = snap.updatedAtMs
+      for (const ev of evStmt.all(snap.id) as unknown as { kind: string; payload_json: string; ts: number }[]) {
+        lastTs = Math.max(lastTs, ev.ts)
+        const p = JSON.parse(ev.payload_json) as { receipt?: EvolutionGateReceipt; reason?: string }
+        if (ev.kind === 'asset.gate-recorded' && p.receipt !== undefined) {
+          gateReceipts.push(p.receipt)
+        } else if (ev.kind === 'asset.rejected' || ev.kind === 'asset.rolled-back' || ev.kind === 'asset.retired') {
+          terminal = {
+            kind: ev.kind.slice('asset.'.length) as ProblemAttemptTerminal['kind'],
+            reason: String(p.reason ?? ''),
+            atMs: ev.ts,
+            ...(p.receipt === undefined ? {} : { receipt: p.receipt }),
+          }
+        } else if (ev.kind === 'asset.restored') {
+          terminal = undefined
+        }
+      }
+      const latest = gateReceipts[gateReceipts.length - 1]
+      const failed = terminal?.kind === 'rejected'
+        || terminal?.kind === 'rolled-back'
+        || (latest !== undefined && !isGateReceiptPassing(latest))
+      const attempt: ProblemAttempt = {
+        assetId: snap.id,
+        title: snap.title,
+        kind: snap.kind,
+        phase: snap.phase,
+        ...(snap.proposerModel === undefined ? {} : { proposerModel: snap.proposerModel }),
+        ...(snap.rationale === undefined ? {} : { rationale: snap.rationale }),
+        predictedTaskIds: snap.predictedTaskIds ?? [],
+        proposedAtMs: snap.createdAtMs,
+        gateReceipts,
+        ...(terminal === undefined ? {} : { terminal }),
+        failed,
+        successUses: snap.successUses,
+        failureUses: snap.failureUses,
+      }
+      const cur = byKey.get(key) ?? { problemKey: key, attempts: [], failedAttempts: 0, models: [], lastActivityMs: 0 }
+      cur.attempts.push(attempt)
+      if (failed) cur.failedAttempts += 1
+      if (attempt.proposerModel !== undefined && !cur.models.includes(attempt.proposerModel)) {
+        cur.models.push(attempt.proposerModel)
+      }
+      cur.lastActivityMs = Math.max(cur.lastActivityMs, lastTs)
+      byKey.set(key, cur)
+    }
+    const limit = Math.max(1, opts.limit ?? 20)
+    return [...byKey.values()]
+      .sort((a, b) => b.lastActivityMs - a.lastActivityMs || a.problemKey.localeCompare(b.problemKey))
+      .slice(0, limit)
+  }
+
   verifyChain(): ChainVerifyResult {
     const rows = this.db.prepare('SELECT * FROM meta_asset_events ORDER BY seq ASC').all() as unknown as MetaAssetEventRow[]
     return verifyChainRows(rows, (r) => ({
@@ -860,6 +1052,9 @@ export class MetaAssetGraph {
   }
 
   private toSnapshot(row: MetaAssetDbRow): MetaAssetSnapshot {
+    const sim = row.sim_json === null || row.sim_json === undefined
+      ? {}
+      : JSON.parse(row.sim_json) as { rationale?: string; predictedTaskIds?: string[]; proposerModel?: string }
     return {
       id: row.asset_id,
       revision: row.revision,
@@ -876,6 +1071,10 @@ export class MetaAssetGraph {
       ...(row.manifest_json === null ? {} : { manifest: JSON.parse(row.manifest_json) as CapabilityManifest }),
       ...(row.gate_receipt_json === null ? {} : { gateReceipt: JSON.parse(row.gate_receipt_json) as EvolutionGateReceipt }),
       sourceRefs: JSON.parse(row.source_refs_json) as string[],
+      ...(row.problem_key === null || row.problem_key === undefined ? {} : { problemKey: row.problem_key }),
+      ...(sim.rationale === undefined ? {} : { rationale: sim.rationale }),
+      ...(sim.predictedTaskIds === undefined ? {} : { predictedTaskIds: sim.predictedTaskIds }),
+      ...(sim.proposerModel === undefined ? {} : { proposerModel: sim.proposerModel }),
       proposedBy: JSON.parse(row.proposed_by_json) as AssetActor,
       effectiveUses: row.effective_uses,
       successUses: row.success_uses,

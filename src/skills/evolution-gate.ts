@@ -57,6 +57,10 @@ export interface EvolutionGateOptions {
   minHoldoutPassRate?: number
   /** 为 true 时对 holdout 同步评估基线，并纳入 regression 与 Pareto 对比（默认 false，保持旧行为）。 */
   evaluateHoldoutBaseline?: boolean
+  /** SIM 投影：提案预测能修好的样本 id；给定时 `missedTaskIds` = 预测中未修好的部分。 */
+  predictedTaskIds?: readonly string[]
+  /** SIM 投影：评估所用模型档位，原样写入回执。 */
+  modelProfileId?: string
   nowMs?: number
 }
 
@@ -258,6 +262,28 @@ export function evaluateDualPoolParetoGate(input: DualPoolParetoInput): DualPool
   }
 }
 
+/** SIM 投影：由逐样本成对结果推导 fixed / missed / regressed 三组 id（顺序稳定、去重）。 */
+export function deriveTaskOutcomeIds(input: {
+  /** [sampleId, kind, baselinePassed | undefined, candidatePassed] */
+  outcomes: readonly { id: string; kind: ReplaySampleKind; base?: boolean; cand: boolean }[]
+  predictedTaskIds?: readonly string[]
+}): { fixedTaskIds: string[]; missedTaskIds: string[]; regressedTaskIds: string[] } {
+  const fixed: string[] = []
+  const regressed: string[] = []
+  const stillFailingTargets: string[] = []
+  const push = (arr: string[], id: string): void => { if (!arr.includes(id)) arr.push(id) }
+  for (const o of input.outcomes) {
+    if (o.base === false && o.cand) push(fixed, o.id)
+    if (o.base === true && !o.cand) push(regressed, o.id)
+    if (o.kind === 'target' && !o.cand) push(stillFailingTargets, o.id)
+  }
+  const predicted = input.predictedTaskIds === undefined || input.predictedTaskIds.length === 0
+    ? undefined
+    : [...new Set(input.predictedTaskIds)]
+  const missed = predicted === undefined ? stillFailingTargets : predicted.filter((id) => !fixed.includes(id))
+  return { fixedTaskIds: fixed, missedTaskIds: missed, regressedTaskIds: regressed }
+}
+
 export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<EvolutionGateRunResult> {
   const nowMs = opts.nowMs ?? Date.now()
   const maxSamples = Math.max(1, opts.maxSamples ?? DEFAULT_MAX_SAMPLES)
@@ -327,6 +353,7 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
   /** 成对基线/候选观测（target + regression + 可选 holdout），用于 Pareto 判定。 */
   const pairBase: SampleEvalResult[] = []
   const pairCand: SampleEvalResult[] = []
+  const outcomes: { id: string; kind: ReplaySampleKind; base?: boolean; cand: boolean }[] = []
   const charge = (res: SampleEvalResult): void => {
     const usd = typeof res.costUsd === 'number' && Number.isFinite(res.costUsd) && res.costUsd > 0
       ? res.costUsd
@@ -366,6 +393,7 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
         if (candidate.passed) targetAfterPass += 1
         pairBase.push(baseline)
         pairCand.push(candidate)
+        outcomes.push({ id: sample.id, kind: 'target', base: baseline.passed, cand: candidate.passed })
       } else if (sample.kind === 'regression') {
         const baseline = await opts.evaluator(sample, false)
         charge(baseline)
@@ -376,6 +404,7 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
         }
         pairBase.push(baseline)
         pairCand.push(candidate)
+        outcomes.push({ id: sample.id, kind: 'regression', base: baseline.passed, cand: candidate.passed })
       } else {
         let holdoutBaseline: SampleEvalResult | undefined
         if (opts.evaluateHoldoutBaseline === true) {
@@ -386,6 +415,12 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
         charge(candidate)
         holdoutTotal += 1
         if (candidate.passed) holdoutPass += 1
+        outcomes.push({
+          id: sample.id,
+          kind: 'holdout',
+          ...(holdoutBaseline === undefined ? {} : { base: holdoutBaseline.passed }),
+          cand: candidate.passed,
+        })
         if (holdoutBaseline !== undefined) {
           if (holdoutBaseline.passed && !candidate.passed) regressionCount += 1
           pairBase.push(holdoutBaseline)
@@ -450,6 +485,11 @@ export async function runEvolutionGate(opts: EvolutionGateOptions): Promise<Evol
       unauthorizedAttempts,
       evaluatedAtMs: nowMs,
       basis,
+      ...deriveTaskOutcomeIds({
+        outcomes,
+        ...(opts.predictedTaskIds === undefined ? {} : { predictedTaskIds: opts.predictedTaskIds }),
+      }),
+      ...(opts.modelProfileId === undefined ? {} : { modelProfileId: opts.modelProfileId }),
       ...(pareto === undefined ? {} : {
         paretoPassed: pareto.passed,
         paretoReason: pareto.reason,
