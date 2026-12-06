@@ -54,6 +54,7 @@ import { buildTrialReport } from './trial-report.ts'
 import type { ExplorationRunner, ExplorationStore } from '../exploration/index.ts'
 import type { RouteController } from './route-controller.ts'
 import type { BackgroundActorPool } from './background-actors.ts'
+import type { ModelBackendHealthSnapshot } from './model-probe.ts'
 
 /** `ctx.get('agents')` 的公开面（`list()` 给 live 会话，`get()` 拿会话对象）。 */
 export interface QueryAgentRegistry {
@@ -103,6 +104,8 @@ export interface OwnerQueryDeps {
   explorationStore?: Pick<ExplorationStore, 'listBoardEntries'>
   /** S2 云端 / 本地混合路由控制器（只读快照）。 */
   routeController?: Pick<RouteController, 'snapshot'>
+  /** 运行期本地模型后端独立心跳快照（可选）。 */
+  modelBackendHealth?: () => ModelBackendHealthSnapshot
   /** RSI 黑匣子、旧技能库与空闲调度器（只读汇总 `evolution`）。 */
   episodes?: EpisodeStore
   skills?: SkillStore
@@ -496,6 +499,7 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
         const model = currentSel?.model
           ?? (activeProfile.model !== '' ? activeProfile.model : (process.env.PRTS_LLM_MODEL ?? 'deepseek-chat'))
         const routing = deps.routeController?.snapshot(sid)
+        const backendHealth = deps.modelBackendHealth?.()
         return Promise.resolve(queryResultPush(id, req.what, {
           profile: activeProfile.id,
           profileLabel: activeProfile.label,
@@ -505,6 +509,7 @@ export function createOwnerQuery(deps: OwnerQueryDeps): (req: QueryRequest) => P
           reasoningEffort: currentSel?.reasoningEffort ?? 'high',
           efforts: ['off', 'low', 'high', 'max'],
           ...(routing === undefined ? {} : { routing }),
+          ...(backendHealth === undefined ? {} : { backendHealth }),
         }))
       }
       case 'kb': {

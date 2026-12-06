@@ -192,11 +192,15 @@ export interface ChatDeps {
   /** 模型后端探活（`app.probeModelBackend`）；未提供时停滞提示只给通用文案。 */
   probeModelBackend?: () => Promise<ModelBackendStatus>
   /**
-   * 首轮之前等本地模型后端就绪（PRTS 刚拉起后端的加载窗口，实测 20–120s）。
-   * 只在会话内第一次发消息前调用一次；未提供时行为不变。
-   * 不就绪也**不拦这一轮**——调用方自己打提示，回合照发（否则模型晚起就永远发不出消息）。
+   * 首轮之前（或运行中途心跳判定掉线后）等本地模型后端就绪（PRTS 刚拉起后端的加载窗口，实测 20–120s）。
+   * 未提供时行为不变；不就绪也**不拦这一轮**——调用方自己打提示，回合照发（否则模型晚起就永远发不出消息）。
    */
   awaitBackendReady?: () => Promise<{ ready: boolean; detail: string }>
+  /**
+   * 运行期心跳是否已判定本地模型后端断开（`state === 'down'`）。
+   * 为 true 时在下一轮发消息前重新触发 `awaitBackendReady`（按需自愈重拉，空闲期不偷偷抢显存）。
+   */
+  isBackendDown?: () => boolean
   /**
    * 本会话最近一次模型创建的 draft 任务（来自 startRuntime）。
    * 无参 /task-approve 靠它寻址——draft 不绑定会话，指针是唯一入口。
@@ -795,9 +799,9 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
         deps.onIdle?.()
         continue
       }
-      // 本地后端冷启动窗口：PRTS 刚拉起模型时先等它就绪，否则这一轮会挂到回合超时。
-      // 不就绪也照发——只打一行原因，把「还在加载」和「端点起不来」分开。
-      if (!backendWaitDone && deps.awaitBackendReady !== undefined) {
+      // 本地后端冷启动窗口，或运行中途心跳判定已断开：发消息前先等/按需重拉就绪，
+      // 否则这一轮会挂到回合超时。不就绪也照发——只打一行原因。
+      if ((!backendWaitDone || deps.isBackendDown?.() === true) && deps.awaitBackendReady !== undefined) {
         backendWaitDone = true
         const backend = await deps.awaitBackendReady()
         if (!backend.ready) {

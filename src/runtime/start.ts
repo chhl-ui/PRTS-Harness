@@ -96,7 +96,9 @@ import {
 } from '../proactive/index.ts'
 import {
   attachDelayedModelReprobe,
+  attachModelBackendHeartbeat,
   clampContextWindow,
+  type ModelBackendHeartbeatHandle,
   type ModelBackendStatus,
 } from './model-probe.ts'
 import { readProfileIfPresent } from './model-profile.ts'
@@ -235,6 +237,7 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   explorationRunner?: ExplorationRunner
   ownerUiReceipts: OwnerUiReceiptQueue
   probeModelBackend(): Promise<ModelBackendStatus>
+  modelBackendHealth: ModelBackendHeartbeatHandle
   sandboxBackend: 'local' | 'appcontainer'
   sandboxModeFor(session: unknown): string | undefined
   dispose(): Promise<void>
@@ -1338,6 +1341,27 @@ async function wireBootedRuntime(params: {
     disposables.add('schedulers', () => delayedReprobe.dispose(), 'delayedModelReprobe')
   }
 
+  // 运行期模型后端独立心跳：仅监控本地/自定义 DEEPSEEK_BASE_URL（官方端点纯 no-op）；
+  // 连续失败达到阈值时发 up→down 跃迁事件，绝不在空闲期自动 spawn 抢显存。
+  const modelBackendHeartbeat = attachModelBackendHeartbeat({
+    initialStatus: startupProbe,
+    probe: modelProbe,
+  })
+  const offHeartbeatSync = modelBackendHeartbeat.onTransition((ev) => {
+    if (ev.from === 'down' && ev.to === 'up') {
+      const windowClamp = clampContextWindow(Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000'), ev.status)
+      if (windowClamp.note !== null) {
+        console.error(windowClamp.note)
+        process.env.DSH_CONTEXT_WINDOW = String(windowClamp.window)
+      }
+      memorySchedulerSetup.invalidateProbe()
+    }
+  })
+  disposables.add('schedulers', () => {
+    offHeartbeatSync()
+    modelBackendHeartbeat.dispose()
+  }, 'modelBackendHeartbeat')
+
   const clockRegisteredTools = new Set<string>([
     ...taskTools.names,
     ...(memoryTools?.names ?? []),
@@ -1494,6 +1518,7 @@ async function wireBootedRuntime(params: {
     explorationRunner,
     ownerUiReceipts,
     probeModelBackend: modelProbe,
+    modelBackendHealth: modelBackendHeartbeat,
     sandboxBackend: backend,
     sandboxModeFor: (session: unknown) => resolveSandboxMode(ctx, session),
     dispose: () => disposables.dispose(),

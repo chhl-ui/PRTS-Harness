@@ -9,11 +9,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { runChat } from '../../src/cli/chat.ts'
 import {
-  clampContextWindow, modelBackendBaseUrl, parseBackendMaxContext, probeModelBackend, stallProbeMessage,
-  startupProbeWarning,
+  attachModelBackendHeartbeat, clampContextWindow, heartbeatTransitionMessage, modelBackendBaseUrl,
+  parseBackendMaxContext, probeModelBackend, resolveBackendHeartbeatFailureThreshold,
+  resolveBackendHeartbeatIntervalMs, stallProbeMessage, startupProbeWarning,
+  type ModelBackendHealthTransition, type ModelBackendStatus,
 } from '../../src/runtime/model-probe.ts'
 import { makeTmp } from '../support/tmp.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -344,4 +348,298 @@ test('MP10 运行时在 boot 之前按后端上限收紧窗口（源码守卫）
   const bootAt = start.indexOf('bootWithDiagnostics(')
   assert.ok(preflightAt !== -1 && bootAt !== -1)
   assert.ok(preflightAt < bootAt, 'config/prts.yml 在 boot 时求值 DSH_CONTEXT_WINDOW，收紧必须发生在 boot 之前')
+})
+
+// ——— 运行期独立心跳探活（HB1—HB6） ———
+
+const localUpStatus = (maxContext = 524_288): ModelBackendStatus => ({
+  baseUrl: 'http://127.0.0.1:8080',
+  url: 'http://127.0.0.1:8080/models',
+  ok: true,
+  skipped: false,
+  detail: 'HTTP 200',
+  maxContext,
+})
+
+const localDownStatus = (detail = 'ECONNREFUSED'): ModelBackendStatus => ({
+  baseUrl: 'http://127.0.0.1:8080',
+  url: 'http://127.0.0.1:8080/models',
+  ok: false,
+  skipped: false,
+  detail,
+})
+
+test('HB1 官方端点（skipped=true）或 intervalMs=0 时为纯 no-op，不创建定时器', async () => {
+  assert.equal(resolveBackendHeartbeatIntervalMs('0'), 0)
+  assert.equal(resolveBackendHeartbeatIntervalMs('off'), 0)
+  assert.equal(resolveBackendHeartbeatIntervalMs(undefined), 15_000)
+  assert.equal(resolveBackendHeartbeatFailureThreshold('0'), 2)
+  assert.equal(resolveBackendHeartbeatFailureThreshold('3'), 3)
+
+  let calls = 0
+  const hbOfficial = attachModelBackendHeartbeat({
+    initialStatus: { ok: true, skipped: true, detail: '官方端点：不探测' },
+    probe: async () => { calls += 1; return localUpStatus() },
+    intervalMs: 10,
+  })
+  assert.equal(hbOfficial.snapshot().state, 'disabled')
+  await new Promise((r) => setTimeout(r, 35))
+  assert.equal(calls, 0, '官方端点不得发起周期探活')
+  hbOfficial.dispose()
+
+  const hbOff = attachModelBackendHeartbeat({
+    initialStatus: localUpStatus(),
+    probe: async () => { calls += 1; return localDownStatus() },
+    intervalMs: 0,
+  })
+  assert.equal(hbOff.snapshot().state, 'disabled')
+  await new Promise((r) => setTimeout(r, 35))
+  assert.equal(calls, 0, 'intervalMs=0 必须完全关闭心跳')
+  hbOff.dispose()
+})
+
+test('HB2 运行中途挂掉：连续失败达到阈值（默认 2 次）才 up→down，单次抖动不误报，恢复立即 down→up', async () => {
+  const transitions: ModelBackendHealthTransition[] = []
+  const seq: ModelBackendStatus[] = [
+    localDownStatus('超时未响应'), // 第 1 次失败：仅抖动，保持 up
+    localUpStatus(),              // 恢复：consecutiveFailures 清零
+    localDownStatus('ECONNREFUSED'), // 第 1 次失败：保持 up
+    localDownStatus('ECONNREFUSED'), // 第 2 次失败：up → down
+    localDownStatus('ECONNREFUSED'), // 持续 down：不重复刷告警
+    localUpStatus(262_144),          // 恢复：立即 down → up
+  ]
+  let idx = 0
+  const hb = attachModelBackendHeartbeat({
+    initialStatus: localUpStatus(),
+    probe: async () => seq[Math.min(idx++, seq.length - 1)]!,
+    intervalMs: 60_000, // 测试走 probeNow 确定性驱动
+    failureThreshold: 2,
+  })
+  const off = hb.onTransition((ev) => transitions.push(ev))
+  try {
+    assert.equal(hb.snapshot().state, 'up')
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'up', '单次失败（长预填抖动）不得误判 down')
+    assert.equal(hb.snapshot().consecutiveFailures, 1)
+    assert.equal(transitions.length, 0)
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'up')
+    assert.equal(hb.snapshot().consecutiveFailures, 0)
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'up')
+    assert.equal(transitions.length, 0)
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'down', '连续 2 次失败必须切为 down')
+    assert.equal(transitions.length, 1)
+    assert.equal(transitions[0]!.from, 'up')
+    assert.equal(transitions[0]!.to, 'down')
+    assert.match(heartbeatTransitionMessage(transitions[0]!) ?? '', /运行中途断开.*ECONNREFUSED/)
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'down')
+    assert.equal(hb.snapshot().consecutiveFailures, 3)
+    assert.equal(transitions.length, 1, '持续 down 不得重复发跃迁事件')
+
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'up', '单次成功即恢复 up')
+    assert.equal(hb.snapshot().consecutiveFailures, 0)
+    assert.equal(hb.snapshot().maxContext, 262_144)
+    assert.equal(transitions.length, 2)
+    assert.equal(transitions[1]!.from, 'down')
+    assert.equal(transitions[1]!.to, 'up')
+    assert.match(heartbeatTransitionMessage(transitions[1]!) ?? '', /已恢复在线/)
+  } finally {
+    off()
+    hb.dispose()
+  }
+})
+
+test('HB3 冷启动期（initialStatus.ok=false）保持 starting 不误报掉线，首次就绪后进入 up 才监控掉线', async () => {
+  const transitions: ModelBackendHealthTransition[] = []
+  let current = localDownStatus('ECONNREFUSED')
+  const hb = attachModelBackendHeartbeat({
+    initialStatus: current,
+    probe: async () => current,
+    intervalMs: 60_000,
+    failureThreshold: 2,
+  })
+  hb.onTransition((ev) => transitions.push(ev))
+  try {
+    assert.equal(hb.snapshot().state, 'starting')
+    await hb.probeNow()
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'starting', '从未就绪过不能误报成「运行中途挂掉」')
+    assert.equal(transitions.length, 0)
+
+    current = localUpStatus()
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'up')
+    assert.equal(transitions.length, 1)
+    assert.equal(transitions[0]!.from, 'starting')
+    assert.equal(transitions[0]!.to, 'up')
+    assert.equal(heartbeatTransitionMessage(transitions[0]!), null, '冷启动首次就绪由延迟重探活播报，不重复刷屏')
+
+    current = localDownStatus('ECONNRESET')
+    await hb.probeNow()
+    await hb.probeNow()
+    assert.equal(hb.snapshot().state, 'down')
+    assert.equal(transitions.length, 2)
+    assert.equal(transitions[1]!.from, 'up')
+    assert.equal(transitions[1]!.to, 'down')
+  } finally {
+    hb.dispose()
+  }
+})
+
+test('HB4 周期调度防重入，且 dispose 后立即停止不再触发探活或回调', async () => {
+  let concurrent = 0
+  let maxConcurrent = 0
+  let totalCalls = 0
+  const hb = attachModelBackendHeartbeat({
+    initialStatus: localUpStatus(),
+    probe: async () => {
+      concurrent += 1
+      totalCalls += 1
+      if (concurrent > maxConcurrent) maxConcurrent = concurrent
+      await new Promise((r) => setTimeout(r, 25))
+      concurrent -= 1
+      return localUpStatus()
+    },
+    intervalMs: 10,
+  })
+  await Promise.all([hb.probeNow(), hb.probeNow()])
+  assert.equal(maxConcurrent, 1, '并发 probeNow 必须复用在飞 Promise，禁止重入')
+  hb.dispose()
+  const afterDispose = totalCalls
+  await new Promise((r) => setTimeout(r, 45))
+  assert.equal(totalCalls, afterDispose, 'dispose 后不得再发任何探活')
+})
+
+test('HB5 chat 运行中途后端掉线后，下一轮发消息前自动重新执行 awaitBackendReady', async () => {
+  const tmp = makeTmp('prts-hb-chat')
+  let backendDown = false
+  let readyCalls = 0
+  const printed: string[] = []
+  try {
+    const fakeAgent = {
+      status: 'idle' as 'idle' | 'running',
+      session: { id: 'sess-hb5' },
+      followup() {
+        this.status = 'running'
+        setTimeout(() => { this.status = 'idle' }, 10)
+      },
+    }
+    const fakeCtx = {
+      get: (name: string) => name === 'agents' ? {
+        get: () => fakeAgent,
+        create: async () => fakeAgent,
+        releaseSession: () => undefined,
+      } : undefined,
+      events: { on: () => () => {} },
+    } as unknown as Context
+
+    let turnNo = 0
+    await runChat({
+      ctx: fakeCtx,
+      lines: (async function* () {
+        yield '第一句'
+        // 模拟第一轮完成后、第二轮开始前，本地后端中途崩溃
+        backendDown = true
+        yield '第二句'
+        yield '/exit'
+      })(),
+      out: (s) => { printed.push(s) },
+      cwd: tmp.dir,
+      dataRoot: tmp.dir,
+      sessionId: 'sess-hb5',
+      isBackendDown: () => backendDown,
+      awaitBackendReady: async () => {
+        readyCalls += 1
+        turnNo += 1
+        backendDown = false
+        return { ready: true, detail: `ready-${turnNo}` }
+      },
+    })
+    assert.equal(readyCalls, 2, '首轮 1 次 + 运行中途掉线后第 2 轮必须再次触发 awaitBackendReady 自愈重拉')
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+test('HB6 运行时挂接独立心跳并随 dispose 清理（源码守卫）', () => {
+  const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
+  const serve = readFileSync(fileURLToPath(new URL('../../src/cli/chat-serve.ts', import.meta.url)), 'utf8')
+  const main = readFileSync(fileURLToPath(new URL('../../src/cli/chat-main.ts', import.meta.url)), 'utf8')
+  assert.match(start, /attachModelBackendHeartbeat\(/, 'start.ts 必须挂载运行期独立心跳')
+  assert.match(start, /modelBackendHeartbeat/, '心跳必须注册进 disposables 按序清理')
+  assert.match(serve, /modelBackendHealth\.onTransition/, 'chat-serve 必须订阅心跳跃迁并推送告警')
+  assert.match(main, /modelBackendHealth\.onTransition/, 'chat-main 必须订阅心跳跃迁并打印告警')
+})
+
+test('HB7 真实本地 HTTP 端点中途关闭与恢复：周期心跳自动检测 up→down→up', async () => {
+  const startServer = (port: number) => new Promise<ReturnType<typeof createServer>>((resolve, reject) => {
+    const srv = createServer((req, res) => {
+      if (req.url === '/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-strata', meta: { n_ctx: 524_288 } }] }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    srv.once('error', reject)
+    srv.listen(port, '127.0.0.1', () => resolve(srv))
+  })
+  const closeServer = (srv: ReturnType<typeof createServer>) => new Promise<void>((resolve) => {
+    srv.close(() => resolve())
+  })
+
+  let srv = await startServer(0)
+  const port = (srv.address() as AddressInfo).port
+  const baseUrl = `http://127.0.0.1:${port}`
+  const env = { DEEPSEEK_BASE_URL: baseUrl, PRTS_LLM_MODEL: 'mock-strata' }
+
+  const initial = await probeModelBackend({ env, timeoutMs: 800 })
+  assert.equal(initial.ok, true)
+  assert.equal(initial.maxContext, 524_288)
+
+  const transitions: ModelBackendHealthTransition[] = []
+  const hb = attachModelBackendHeartbeat({
+    initialStatus: initial,
+    probe: () => probeModelBackend({ env, timeoutMs: 800 }),
+    intervalMs: 40,
+    failureThreshold: 2,
+  })
+  hb.onTransition((ev) => transitions.push(ev))
+
+  const waitFor = async (pred: () => boolean, limitMs = 3000): Promise<void> => {
+    const end = Date.now() + limitMs
+    while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 25))
+    assert.ok(pred(), '等待心跳状态跃迁超时')
+  }
+
+  try {
+    // 1) 模拟运行中途本地引擎崩溃退出
+    await closeServer(srv)
+    await waitFor(() => hb.snapshot().state === 'down')
+    assert.equal(transitions.length, 1)
+    assert.equal(transitions[0]!.from, 'up')
+    assert.equal(transitions[0]!.to, 'down')
+    assert.match(transitions[0]!.snapshot.detail, /ECONNREFUSED|超时/)
+
+    // 2) 模拟重新拉起本地引擎
+    srv = await startServer(port)
+    await waitFor(() => hb.snapshot().state === 'up')
+    assert.equal(transitions.length, 2)
+    assert.equal(transitions[1]!.from, 'down')
+    assert.equal(transitions[1]!.to, 'up')
+    assert.equal(hb.snapshot().maxContext, 524_288)
+  } finally {
+    hb.dispose()
+    await closeServer(srv).catch(() => {})
+  }
 })

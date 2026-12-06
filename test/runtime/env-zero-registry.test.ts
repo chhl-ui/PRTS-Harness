@@ -35,6 +35,7 @@ import { parseDailyCap, parseMinGapMs, parseSilentLimit, resolveClockStaleMs } f
 import { parseFactsLimit, parseRulesMaxTurns } from '../../src/runtime/memory-scheduler.ts'
 import { resolveProgressHintMs, resolveTurnTimeoutMs } from '../../src/cli/chat.ts'
 import { resolveEmbedGpuLayers } from '../../src/memory/embedding.ts'
+import { resolveBackendHeartbeatIntervalMs } from '../../src/runtime/model-probe.ts'
 
 const SRC = join(import.meta.dirname, '..', '..', 'src')
 
@@ -159,6 +160,9 @@ test('d) 每个 zero=means-off 的条目都有解析函数，且真接受 0', ()
   // 2026-11-14：`PRTS_EMBED_GPU_LAYERS=0` = 嵌入只用 CPU，是默认值而不是非法值。
   assert.equal(resolveEmbedGpuLayers('0'), 0,
     'PRTS_EMBED_GPU_LAYERS=0 必须原样接受（只用 CPU），不能回落成占显卡')
+  // 2026-12-06：`PRTS_BACKEND_HEARTBEAT_MS=0` = 关闭运行期独立心跳。
+  assert.equal(resolveBackendHeartbeatIntervalMs('0'), 0,
+    'PRTS_BACKEND_HEARTBEAT_MS=0 必须是「关闭心跳」而不是回落默认 15s')
   // 反例对照：zero=invalid 的解析函数必须拒绝 0（回落默认），否则分类撒谎。
   const savedTimeout = process.env.PRTS_TURN_TIMEOUT_MS
   try {

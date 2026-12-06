@@ -42,6 +42,7 @@ import { createPersonaChannelManager, type ChannelAgentLike, type ChannelAgentRe
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
 import { ensureLocalBackend, ensureAndWaitForLocalBackend } from '../runtime/local-backend.ts'
+import { heartbeatTransitionMessage } from '../runtime/model-probe.ts'
 import { installServeFileLogger } from '../runtime/serve-log.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
@@ -243,6 +244,7 @@ handleQuery = createOwnerQuery({
   ...(app.skills === undefined ? {} : { skills: app.skills }),
   ...(app.evolutionScheduler === undefined ? {} : { evolutionScheduler: app.evolutionScheduler }),
   routeController: app.routeController,
+  modelBackendHealth: () => app.modelBackendHealth.snapshot(),
 })
 handleMutate = createOwnerMutate({
   ledger: app.ledger,
@@ -285,6 +287,22 @@ const offRouteChange = app.routeController.onChange((ev) => {
     receipt: ev.notice,
     ts: Date.now(),
   })
+})
+const offBackendHealth = app.modelBackendHealth.onTransition((ev) => {
+  const msg = heartbeatTransitionMessage(ev)
+  if (msg !== null) {
+    console.error(msg)
+    term.pushHostOutput(msg + '\n')
+  }
+  if (ev.to === 'down' || ev.to === 'up') {
+    term.pushStatePatch({
+      domain: 'model',
+      op: 'model.health',
+      patch: { backendHealth: ev.snapshot },
+      receipt: msg ?? `本地模型后端状态：${ev.to}`,
+      ts: ev.at,
+    })
+  }
 })
 handleVoiceBargeIn = (req) => {
   const sid = req.sessionId ?? currentSessionId
@@ -366,6 +384,7 @@ try {
   try { rmSync(endpointPath, { force: true }) } catch { /* 已被删 */ }
   detachToolFeed()
   offRouteChange()
+  offBackendHealth()
   offActionCards()
   offExploreActionCards?.()
   offExploreProgress?.()

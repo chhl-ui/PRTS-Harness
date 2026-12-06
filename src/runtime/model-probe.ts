@@ -353,3 +353,224 @@ export function attachDelayedModelReprobe(opts: DelayedModelReprobeOptions): Del
     },
   }
 }
+
+/** 运行期独立心跳默认周期（15s）：足够快发现崩掉的本地引擎，又不给 /models 造噪音。 */
+export const DEFAULT_BACKEND_HEARTBEAT_INTERVAL_MS = 15_000
+/** 运行期独立心跳连续失败阈值（默认 2 次）：防 512K 长预填期间单次探测超时误报。 */
+export const DEFAULT_BACKEND_HEARTBEAT_FAILURES = 2
+
+/**
+ * 解析 `PRTS_BACKEND_HEARTBEAT_MS`：
+ * - `0` / `off` / `false`：显式关闭运行期心跳；
+ * - 正有限数：按毫秒数使用（钳至 setTimeout 上限）；
+ * - 未设或非法值：回落默认 15,000ms。
+ */
+export function resolveBackendHeartbeatIntervalMs(
+  raw: string | undefined = process.env.PRTS_BACKEND_HEARTBEAT_MS,
+): number {
+  if (raw === undefined) return DEFAULT_BACKEND_HEARTBEAT_INTERVAL_MS
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '') return DEFAULT_BACKEND_HEARTBEAT_INTERVAL_MS
+  if (trimmed === 'off' || trimmed === 'false') return 0
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_BACKEND_HEARTBEAT_INTERVAL_MS
+  if (n === 0) return 0
+  return Math.min(2_147_483_647, Math.max(1, Math.floor(n)))
+}
+
+/**
+ * 解析 `PRTS_BACKEND_HEARTBEAT_FAILURES`：正整数（默认 2）；0 或非法值回落默认。
+ */
+export function resolveBackendHeartbeatFailureThreshold(
+  raw: string | undefined = process.env.PRTS_BACKEND_HEARTBEAT_FAILURES,
+): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_BACKEND_HEARTBEAT_FAILURES
+  const n = Number(raw.trim())
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_BACKEND_HEARTBEAT_FAILURES
+  return Math.max(1, Math.floor(n))
+}
+
+export type ModelBackendHealthState = 'disabled' | 'starting' | 'up' | 'down'
+
+export interface ModelBackendHealthSnapshot {
+  state: ModelBackendHealthState
+  baseUrl?: string
+  detail: string
+  consecutiveFailures: number
+  lastCheckedAt?: number
+  lastUpAt?: number
+  lastDownAt?: number
+  maxContext?: number
+}
+
+export interface ModelBackendHealthTransition {
+  from: ModelBackendHealthState
+  to: ModelBackendHealthState
+  status: ModelBackendStatus
+  snapshot: ModelBackendHealthSnapshot
+  at: number
+}
+
+export interface ModelBackendHeartbeatOptions {
+  initialStatus: ModelBackendStatus
+  probe: () => Promise<ModelBackendStatus>
+  /** 心跳周期（ms）；0 表示关闭，默认读 `PRTS_BACKEND_HEARTBEAT_MS`（15,000ms）。 */
+  intervalMs?: number
+  /** 连续失败几次才从 up 切到 down，默认读 `PRTS_BACKEND_HEARTBEAT_FAILURES`（2）。 */
+  failureThreshold?: number
+  now?: () => number
+}
+
+export interface ModelBackendHeartbeatHandle {
+  snapshot(): ModelBackendHealthSnapshot
+  onTransition(listener: (ev: ModelBackendHealthTransition) => void): () => void
+  probeNow(): Promise<ModelBackendHealthSnapshot>
+  dispose(): void
+}
+
+/**
+ * 运行期心跳状态跃迁文案：仅在真正需要提醒用户时返回一行文本，其余跃迁返回 null。
+ * - `up → down`：本地模型中途断开，提示下一轮发送时将按需重拉（不在空闲期偷偷抢显存）；
+ * - `down → up`：已恢复在线；
+ * - `starting → up`：由冷启动延迟重探活播报，这里不重复刷屏。
+ */
+export function heartbeatTransitionMessage(ev: ModelBackendHealthTransition): string | null {
+  const target = ev.snapshot.baseUrl ?? 'local'
+  if (ev.from === 'up' && ev.to === 'down') {
+    return `[prts] 警告：本地模型后端运行中途断开（${target}：${ev.snapshot.detail}）——`
+      + '下一轮发送消息时将尝试自动重拉，或请检查后端引擎日志。'
+  }
+  if (ev.from === 'down' && ev.to === 'up') {
+    const ctxNote = ev.snapshot.maxContext !== undefined ? `，n_ctx=${ev.snapshot.maxContext}` : ''
+    return `[prts] 本地模型后端已恢复在线（${target}${ctxNote}）。`
+  }
+  return null
+}
+
+/**
+ * 运行期模型后端独立心跳（检测「启动正常、运行中途挂掉」）：
+ * - 官方端点（`initialStatus.skipped`）或 `intervalMs === 0` 时纯 no-op，不建定时器；
+ * - 冷启动未就绪时初始为 `starting`，不误报中途断开，待首次就绪进入 `up` 后才监控掉线；
+ * - 连续失败达到 `failureThreshold` 才触发 `up → down`，单次成功即 `down → up`；
+ * - 绝不自动 `spawn`（避免抢占用户主动释放的显存），仅发跃迁事件与更新快照；
+ * - 定时器 `unref()`、并发防重入、`dispose()` 后彻底静默。
+ */
+export function attachModelBackendHeartbeat(opts: ModelBackendHeartbeatOptions): ModelBackendHeartbeatHandle {
+  const now = opts.now ?? Date.now
+  const intervalMs = opts.intervalMs !== undefined
+    ? (opts.intervalMs <= 0 || !Number.isFinite(opts.intervalMs) ? 0 : Math.min(2_147_483_647, Math.max(5, Math.floor(opts.intervalMs))))
+    : resolveBackendHeartbeatIntervalMs()
+  const failureThreshold = opts.failureThreshold !== undefined && Number.isFinite(opts.failureThreshold) && opts.failureThreshold > 0
+    ? Math.max(1, Math.floor(opts.failureThreshold))
+    : resolveBackendHeartbeatFailureThreshold()
+
+  const disabled = opts.initialStatus.skipped || intervalMs === 0
+  const initTs = now()
+  let state: ModelBackendHealthState = disabled
+    ? 'disabled'
+    : (opts.initialStatus.ok ? 'up' : 'starting')
+  let baseUrl = opts.initialStatus.baseUrl
+  let detail = opts.initialStatus.detail
+  let consecutiveFailures = !disabled && !opts.initialStatus.ok ? 1 : 0
+  let lastCheckedAt: number | undefined = disabled ? undefined : initTs
+  let lastUpAt: number | undefined = state === 'up' ? initTs : undefined
+  let lastDownAt: number | undefined
+  let maxContext = opts.initialStatus.maxContext
+
+  let disposed = false
+  let inflight: Promise<ModelBackendHealthSnapshot> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const listeners = new Set<(ev: ModelBackendHealthTransition) => void>()
+
+  const buildSnapshot = (): ModelBackendHealthSnapshot => ({
+    state,
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+    detail,
+    consecutiveFailures,
+    ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
+    ...(lastUpAt === undefined ? {} : { lastUpAt }),
+    ...(lastDownAt === undefined ? {} : { lastDownAt }),
+    ...(maxContext === undefined ? {} : { maxContext }),
+  })
+
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  const emitTransition = (from: ModelBackendHealthState, to: ModelBackendHealthState, status: ModelBackendStatus, at: number): void => {
+    const ev: ModelBackendHealthTransition = { from, to, status, snapshot: buildSnapshot(), at }
+    for (const fn of [...listeners]) {
+      try { fn(ev) } catch { /* 观测回调异常不阻断心跳 */ }
+    }
+  }
+
+  const runProbe = async (): Promise<ModelBackendHealthSnapshot> => {
+    if (disabled || disposed) return buildSnapshot()
+    if (inflight !== undefined) return inflight
+    inflight = (async () => {
+      try {
+        const st = await opts.probe()
+        if (disposed) return buildSnapshot()
+        const ts = now()
+        lastCheckedAt = ts
+        if (st.baseUrl !== undefined) baseUrl = st.baseUrl
+        detail = st.detail
+        if (st.skipped) return buildSnapshot()
+        if (st.ok) {
+          const prev = state
+          consecutiveFailures = 0
+          lastUpAt = ts
+          if (st.maxContext !== undefined) maxContext = st.maxContext
+          state = 'up'
+          if (prev !== 'up') emitTransition(prev, 'up', st, ts)
+        } else {
+          consecutiveFailures += 1
+          if (state === 'up' && consecutiveFailures >= failureThreshold) {
+            const prev = state
+            state = 'down'
+            lastDownAt = ts
+            emitTransition(prev, 'down', st, ts)
+          }
+        }
+        return buildSnapshot()
+      } catch {
+        return buildSnapshot()
+      } finally {
+        inflight = undefined
+      }
+    })()
+    return inflight
+  }
+
+  const scheduleNext = (): void => {
+    if (disabled || disposed) return
+    timer = setTimeout(() => {
+      timer = undefined
+      void runProbe().then(() => {
+        if (!disposed) scheduleNext()
+      })
+    }, intervalMs)
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref()
+    }
+  }
+
+  if (!disabled) scheduleNext()
+
+  return {
+    snapshot: buildSnapshot,
+    onTransition(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    probeNow: runProbe,
+    dispose() {
+      disposed = true
+      clearTimer()
+      listeners.clear()
+    },
+  }
+}

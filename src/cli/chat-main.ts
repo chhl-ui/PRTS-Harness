@@ -16,6 +16,7 @@ import { runChat, describeOpenTasks } from './chat.ts'
 import { buildOwnerChatDeps } from './owner-chat-deps.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
 import { ensureLocalBackend, ensureAndWaitForLocalBackend } from '../runtime/local-backend.ts'
+import { heartbeatTransitionMessage } from '../runtime/model-probe.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
 const workspace = process.env.PRTS_WORKSPACE
@@ -106,6 +107,11 @@ const app = await startRuntime({
   credentials,
 })
 
+const offBackendHealth = app.modelBackendHealth.onTransition((ev) => {
+  const msg = heartbeatTransitionMessage(ev)
+  if (msg !== null) console.error('\n' + msg)
+})
+
 // 启动线索：把未结任务列出来，让博士自己决定接不接——不自动恢复执行。
 const openTasksHint = describeOpenTasks(app.ledger)
 if (openTasksHint !== '') process.stdout.write(openTasksHint + '\n')
@@ -148,6 +154,7 @@ try {
   exitCode = 1
   console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
 } finally {
+  offBackendHealth()
   rl.close()
   await app.dispose()
 }

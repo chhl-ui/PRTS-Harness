@@ -40,7 +40,7 @@ import type { BackgroundActorPool } from '../runtime/background-actors.ts'
 import type { WakeClock } from '../runtime/wake-clock.ts'
 import type { CostStore } from '../cost/types.ts'
 import type { CostCapConfig } from '../cost/gate.ts'
-import type { ModelBackendStatus } from '../runtime/model-probe.ts'
+import type { ModelBackendHealthSnapshot, ModelBackendStatus } from '../runtime/model-probe.ts'
 import type { RouteController } from '../runtime/route-controller.ts'
 
 /** builder 需要的运行时句柄子集；`startRuntime()` 的返回值结构上满足它。 */
@@ -65,6 +65,8 @@ export interface OwnerChatApp {
   distillSessionCards?: (sessionId: string) => Promise<SessionDistillRow | undefined>
   /** 模型后端探活（回合停滞时用）；未提供则不探，只给通用提示。 */
   probeModelBackend?: () => Promise<ModelBackendStatus>
+  /** 运行期本地模型后端独立心跳快照（掉线时放行下一轮按需重拉）。 */
+  modelBackendHealth?: { snapshot(): ModelBackendHealthSnapshot }
   /** RSI Stage 1：演进资产瞬态注入句柄（验收/驳回时回写归因）。 */
   metaAssetInjection?: { recordTaskOutcome(taskId: string, success: boolean, sessionId?: string): unknown }
   /** RSI Stage 1：回合黑匣子句柄（验收/驳回时把 verifying 阶段的 partial 单调收敛为 pass/fail）。 */
@@ -151,6 +153,9 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     // 两处各建一个探针会给出互相矛盾的结论（一边说可达、一边说没起）。
     probeModelBackend: app.probeModelBackend,
     ...(awaitBackendReady === undefined ? {} : { awaitBackendReady }),
+    ...(app.modelBackendHealth === undefined ? {} : {
+      isBackendDown: () => app.modelBackendHealth!.snapshot().state === 'down',
+    }),
     dbPath: app.dbPath,
     authority: app.authority,
     approvalBridge: app.approvalBridge,

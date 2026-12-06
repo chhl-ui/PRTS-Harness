@@ -230,6 +230,21 @@ export const ENV_NUMERIC_REGISTRY: readonly EnvNumericRegistration[] = [
     reason: '本机后台 GPU 并发槽位数。0 不是「关闭后台」的合法语义——会让后台资源准入永久排队或静默失败；关闭互斥应用 PRTS_GPU_MUTEX=off。默认 1 保持旧硬互斥，正整数最大钳到本机已实测上限 2。',
     resolver: 'src/runtime/gpu-mutex.ts:resolveLocalGpuBackgroundSlots',
   },
+  // 2026-12-06：运行期模型后端独立心跳（`resolveBackendHeartbeatIntervalMs` / `resolveBackendHeartbeatFailureThreshold`）。
+  {
+    name: 'PRTS_BACKEND_HEARTBEAT_MS',
+    source: 'manual',
+    zero: 'means-off',
+    reason: '本地模型后端运行期独立心跳周期（ms）；0 或 off 表示显式关闭周期心跳，不创建后台定时器。',
+    resolver: 'src/runtime/model-probe.ts:resolveBackendHeartbeatIntervalMs',
+  },
+  {
+    name: 'PRTS_BACKEND_HEARTBEAT_FAILURES',
+    source: 'manual',
+    zero: 'invalid',
+    reason: '运行期心跳连续失败多少次才判 up→down（防长预填抖动误报，默认 2）；0 无意义，回落默认 2。',
+    resolver: 'src/runtime/model-probe.ts:resolveBackendHeartbeatFailureThreshold',
+  },
 ]
 
 /**
@@ -261,6 +276,9 @@ export const MANUAL_NUMERIC_ENV: readonly string[] = [
   'PRTS_COMPACT_HEADROOM_RATIO',
   // 2026-11-28：本机后台 GPU 槽位显式化（`resolveLocalGpuBackgroundSlots`）。
   'PRTS_GPU_BACKGROUND_SLOTS',
+  // 2026-12-06：运行期模型后端独立心跳。
+  'PRTS_BACKEND_HEARTBEAT_MS',
+  'PRTS_BACKEND_HEARTBEAT_FAILURES',
 ]
 
 /** 一次 `envNum('PRTS_...', ...)` 调用点的字面量命中。 */
