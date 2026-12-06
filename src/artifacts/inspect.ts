@@ -8,7 +8,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { extname, resolve } from 'node:path'
 import { verifyPdfArtifact } from './pdf.ts'
 import { verifyPngArtifact } from './png.ts'
-import { decodeXmlEntities, openZipArchive } from './zip.ts'
+import { decodeXmlEntities, openZipArchive, type ZipArchive } from './zip.ts'
+
+function readOptionalText(zip: ZipArchive, entryName: string): string | null {
+  return zip.has(entryName) ? zip.readText(entryName) : null
+}
 
 export interface DocInspectResult {
   ok: boolean
@@ -20,9 +24,9 @@ export interface DocInspectResult {
 
 function inspectXlsx(filePath: string): DocInspectResult {
   const zip = openZipArchive(filePath)
-  const wbXml = zip.readText('xl/workbook.xml')
-  const relsXml = zip.readText('xl/_rels/workbook.xml.rels')
-  const ssXml = zip.readText('xl/sharedStrings.xml')
+  const wbXml = readOptionalText(zip, 'xl/workbook.xml')
+  const relsXml = readOptionalText(zip, 'xl/_rels/workbook.xml.rels')
+  const ssXml = readOptionalText(zip, 'xl/sharedStrings.xml')
   if (wbXml === null) {
     return { ok: false, kind: 'xlsx', filePath, summary: '无效 .xlsx：缺少 xl/workbook.xml', structure: {} }
   }
@@ -54,7 +58,7 @@ function inspectXlsx(filePath: string): DocInspectResult {
     const name = decodeXmlEntities(attrs.match(/\bname="([^"]+)"/)?.[1] ?? `Sheet${sheets.length + 1}`)
     const rid = attrs.match(/\br:id="([^"]+)"/)?.[1]
     const entry = (rid !== undefined ? relMap.get(rid) : undefined) ?? `xl/worksheets/sheet${sheets.length + 1}.xml`
-    const xml = zip.readText(entry)
+    const xml = readOptionalText(zip, entry)
     if (xml === null) { sheets.push({ name, rows: 0, columns: 0, headers: [] }); continue }
     const rowMatches = [...xml.matchAll(/<(?:\w+:)?row\b[^>]*>([\s\S]*?)<\/(?:\w+:)?row>/g)]
     const headers: string[] = []
@@ -83,7 +87,7 @@ function inspectXlsx(filePath: string): DocInspectResult {
 
 function inspectDocx(filePath: string): DocInspectResult {
   const zip = openZipArchive(filePath)
-  const docXml = zip.readText('word/document.xml')
+  const docXml = readOptionalText(zip, 'word/document.xml')
   if (docXml === null) {
     return { ok: false, kind: 'docx', filePath, summary: '无效 .docx：缺少 word/document.xml', structure: {} }
   }

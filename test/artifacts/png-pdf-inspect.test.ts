@@ -163,3 +163,75 @@ test('AP4 prts_doc_inspect 工具工作区内放行，区外与受保护根一�
     tools.dispose()
   } finally { t.cleanup() }
 })
+
+/** 构造最小无压缩（method=0）ZIP 归档，用于复现不含 xl/sharedStrings.xml 的合法 OOXML .xlsx。 */
+function makeStoredZip(entries: Array<{ name: string; content: string }>): Buffer {
+  const localParts: Buffer[] = []
+  const centralParts: Buffer[] = []
+  let offset = 0
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8')
+    const dataBuf = Buffer.from(e.content, 'utf8')
+    const crc = crc32(dataBuf)
+
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0)
+    lh.writeUInt16LE(20, 4)
+    lh.writeUInt16LE(0, 6)
+    lh.writeUInt16LE(0, 8) // stored
+    lh.writeUInt32LE(crc, 14)
+    lh.writeUInt32LE(dataBuf.length, 18)
+    lh.writeUInt32LE(dataBuf.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    lh.writeUInt16LE(0, 28)
+    localParts.push(lh, nameBuf, dataBuf)
+
+    const ch = Buffer.alloc(46)
+    ch.writeUInt32LE(0x02014b50, 0)
+    ch.writeUInt16LE(20, 4)
+    ch.writeUInt16LE(20, 6)
+    ch.writeUInt16LE(0, 8)
+    ch.writeUInt16LE(0, 10)
+    ch.writeUInt32LE(crc, 16)
+    ch.writeUInt32LE(dataBuf.length, 20)
+    ch.writeUInt32LE(dataBuf.length, 24)
+    ch.writeUInt16LE(nameBuf.length, 28)
+    ch.writeUInt16LE(0, 30)
+    ch.writeUInt16LE(0, 32)
+    ch.writeUInt32LE(offset, 42)
+    centralParts.push(ch, nameBuf)
+
+    offset += lh.length + nameBuf.length + dataBuf.length
+  }
+  const centralBuf = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+  return Buffer.concat([...localParts, centralBuf, eocd])
+}
+
+test('AP5 inspectDocumentStructure 读取不含 xl/sharedStrings.xml 的 inlineStr .xlsx 不抛错', () => {
+  const t = makeTmp('prts-ap-xlsx-noss-')
+  try {
+    const xlsx = join(t.dir, 'inline-only.xlsx')
+    const wbXml = '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    const sheetXml = '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Region</t></is></c><c r="B1" t="inlineStr"><is><t>Revenue</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>North</t></is></c><c r="B2"><v>4200</v></c></row></sheetData></worksheet>'
+    writeFileSync(xlsx, makeStoredZip([
+      { name: 'xl/workbook.xml', content: wbXml },
+      { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
+    ]))
+
+    const res = inspectDocumentStructure(xlsx)
+    assert.equal(res.ok, true)
+    assert.equal(res.kind, 'xlsx')
+    const sheets = res.structure.sheets as Array<{ name: string; rows: number; headers: string[] }>
+    assert.equal(sheets.length, 1)
+    assert.equal(sheets[0]?.name, 'Sales')
+    assert.equal(sheets[0]?.rows, 2)
+    assert.deepEqual(sheets[0]?.headers, ['Region', 'Revenue'])
+  } finally { t.cleanup() }
+})
