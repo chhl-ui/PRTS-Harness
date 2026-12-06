@@ -97,6 +97,59 @@ describe('observer (M1 统一写入编译器与双时态)', () => {
     assert.equal(parsed.observations.length, 0)
   })
 
+  it('parseObserverOutput 剥离 <think> 思考段、免疫 [1] 干扰并提取代码块 JSON', () => {
+    const raw = [
+      '<think>Step [1]: checking turn {0} and user preference [2].</think>',
+      'Here is the extracted JSON:',
+      '```json',
+      JSON.stringify({
+        facts: [{ subject: 'user', predicate: 'quit', object: 'book club', slot: 'reading_group', mode: 'replace', source_index: 1 }],
+        preferences: [{ statement: 'Prefers self-paced reading', domain: 'reading', confidence: 0.9, source_index: 1 }],
+        observations: [{ eventDate: '2025-01-01', priority: 'P1', entity: 'book_club', summary: 'User quit structured book club', source_index: 1 }],
+      }),
+      '```',
+    ].join('\n')
+    const parsed = parseObserverOutput(raw)
+    assert.equal(parsed.facts.length, 1)
+    assert.equal(parsed.facts[0]?.object, 'book club')
+    assert.equal(parsed.preferences.length, 1)
+    assert.equal(parsed.observations.length, 1)
+  })
+
+  it('parseObserverOutput 对 max_tokens 截断的半截 JSON 逐条抢救完整条目', () => {
+    const truncated = `{
+  "facts": [
+    {"subject": "user", "predicate": "uses", "object": "Ableton Live", "slot": "daw", "mode": "replace", "source_index": 0},
+    {"subject": "user", "predicate": "likes", "object": "Pacific fusion", "slot": "music_style", "mode": "additive", "source_index": 1}
+  ],
+  "preferences": [
+    {"statement": "Prefers personal music production over public reviews", "domain": "music", "confidence": 0.9, "source_index": 2}
+  ],
+  "observations": [
+    {"eventDate": "2025-01-01", "priority": "P1", "entity": "music_review", "summary": "Stopped writing public album reviews", "source_index": 2},
+    {"eventDate": "2025-01-02", "priority": "P1", "entity": "broken_entry", "summary": "truncated mid-str`
+    const parsed = parseObserverOutput(truncated)
+    assert.equal(parsed.facts.length, 2)
+    assert.equal(parsed.preferences.length, 1)
+    assert.equal(parsed.observations.length, 1)
+    assert.equal(parsed.observations[0]?.entity, 'music_review')
+    assert.ok(parsed.skipped >= 1)
+  })
+
+  it('buildObserverPrompt 对英文对话自动切换英文模板，避免中文槽位污染', () => {
+    const enPrompt = buildObserverPrompt([
+      {
+        index: 0,
+        speaker: 'User',
+        text: 'I decided to quit my structured book club because rigid schedules ruined reading for me.',
+        occurredAtMs: Date.parse('2025-01-01T09:00:00Z'),
+      },
+    ])
+    assert.match(enPrompt, /You are PRTS's memory compiler/)
+    assert.match(enPrompt, /Preference evolution fidelity/)
+    assert.doesNotMatch(enPrompt, /博士|领域槽名/)
+  })
+
   it('consolidateFacts 支持 mode=replace 双时态退役（含 valid_to_ms 与 rebuild 一致）及 P0 importance 上浮', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prts-m1-obs-'))
     const dbPath = join(dir, 'memory.sqlite')
