@@ -106,6 +106,23 @@ function injectionsOf(dbPath, sessionId) {
   }
 }
 
+/** 清理某测试 session 写进基准库副本的临时 turn/session，避免前题问答污染后续题目检索。 */
+function purgeTestSessionTurns(dbPath, sessionId) {
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('BEGIN')
+    db.prepare('DELETE FROM mem_fts_turns WHERE rowid IN (SELECT rowid FROM mem_turns WHERE session_id = ?)').run(sessionId)
+    db.prepare('DELETE FROM mem_turns WHERE session_id = ?').run(sessionId)
+    db.prepare('DELETE FROM mem_fts_sessions WHERE rowid IN (SELECT rowid FROM mem_sessions WHERE session_id = ?)').run(sessionId)
+    db.prepare('DELETE FROM mem_sessions WHERE session_id = ?').run(sessionId)
+    db.exec('COMMIT')
+  } catch {
+    try { db.exec('ROLLBACK') } catch { /* ignore */ }
+  } finally {
+    db.close()
+  }
+}
+
 function loadProgress() {
   const done = new Map()
   if (FRESH || !existsSync(PROGRESS)) return done
@@ -153,8 +170,9 @@ let usageOut = 0
 const offUsage = app.ctx.events?.on?.('agent/assistant-stream', (payload) => {
   const chunk = payload?.frame?.chunk
   if (payload?.frame?.type !== 'chunk' || chunk?.type !== 'usage' || chunk.usage === undefined) return
-  usageIn += chunk.usage.inputTokens ?? 0
-  usageOut += chunk.usage.outputTokens ?? 0
+  const u = chunk.usage
+  usageIn += (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0)
+  usageOut += u.outputTokens ?? 0
 })
 
 // 计划口径：作答端 temperature=0。DSH 把温度放在 `agent/request` 瀑布的
@@ -239,6 +257,9 @@ try {
         ms: Date.now() - t0,
         error: String(error instanceof Error ? error.message : error),
       }
+    } finally {
+      // 每题完成后立刻清理该测试 session 写入副本库的问答，杜绝前题（2026-12）污染后题（2023）检索
+      purgeTestSessionTurns(dbCopy, sessionId)
     }
     done.set(row.qid, row)
     appendFileSync(PROGRESS, `${JSON.stringify(row)}\n`)
