@@ -25,9 +25,9 @@
  *   在对话中触发。它们的入口留待 CLI 子命令，见文末遗留。
  */
 import type { ToolRegistry } from './task-tools.ts'
-import { parseTime, renderReading } from '../memory/index.ts'
+import { parseTime, renderReading, visiblePersonaScopes } from '../memory/index.ts'
 import { applyRerank, type Reranker } from '../memory/rerank.ts'
-import type { Embedder, FactMeta, MemoryHit, MemoryStore, ReadingDeps } from '../memory/index.ts'
+import type { Embedder, FactMeta, MemoryHit, MemoryStore, PersonaScope, ReadingDeps } from '../memory/index.ts'
 import { summarizeSession } from '../memory/summarize.ts'
 import type { TextGenerator } from '../memory/generate.ts'
 
@@ -58,6 +58,8 @@ export interface MemoryToolDeps {
    * 不静默返回空——「摘要没写」和「摘要写了一篇空的」必须能区分。
    */
   generator?: () => Promise<TextGenerator | undefined>
+  /** P2-A：按会话解析当前人格域，用于隔离 `mem_observations` 检索。 */
+  personaScopeForSession?: (sessionId: string) => PersonaScope | undefined
 }
 
 /** 从工具执行上下文里取当前会话 id；取不到返回空串（调用方 fail-closed）。 */
@@ -122,10 +124,11 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
     name: 'prts_memory_recall',
     description:
       '检索长期记忆：过去对话的原文片段、事实、时间线、世界状态演进与观察日志。'
-      + '当问题涉及「之前 / 上次 / 曾经 / 一共多少 / 合计多少钱 / 我一向」等跨会话信息时使用。'
+      + '当问题涉及「之前 / 上次 / 曾经 / 一共多少 / 合计多少钱 / 我一向」或「推荐 / 建议 / 要不要买 / 怎么选 / 适合我」等个性化问题时使用。'
       + '默认优先用 mode="search" 查原文与事实；需要核对状态历史或时间线时再切 mode="world_state"/"timeline"/"observations"，'
       + '命中长会话后可用 prts_session_recall(sessionId, aroundTurnIndex) 核对前后原话。'
-      + '注意：计数、求和与多事件汇总类问题必须换用不同具体子类关键词多次交叉检索并核对原文，避免漏项或误把无关记录混入；不要编造未在结果中出现的内容。',
+      + '注意：① 计数、求和与多事件汇总类问题必须换用不同具体子类关键词多次交叉检索并核对原文，避免漏项；'
+      + '② 推荐、建议与决策类问题必须先检索用户已有装备/工具/通行证/预算原则与过往偏好原话，若首轮只命中泛化背景（未命中具体已有物品或偏好约束），须换具体子词再补查 1–2 次后再给个性化建议，禁止未查全就放弃检索或编造内容。',
     parameters: {
       type: 'object',
       properties: {
@@ -177,7 +180,7 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
         return [{ type: 'text', text: typeof v?.message === 'string' ? v.message : JSON.stringify(value) }]
       },
     },
-    execute: async (args: unknown): Promise<unknown> => {
+    execute: async (args: unknown, exec?: unknown): Promise<unknown> => {
       const a = (args ?? {}) as {
         query?: unknown
         mode?: unknown
@@ -195,6 +198,9 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
       const includeHistory = a.includeHistory === true
       const raw = typeof a.limit === 'number' && Number.isFinite(a.limit) ? Math.floor(a.limit) : defaultLimit
       const limit = Math.min(MAX_LIMIT, Math.max(1, raw))
+      const sid = readSessionId(exec)
+      const activeScope = sid !== '' ? deps.personaScopeForSession?.(sid) : undefined
+      const personaScopes = activeScope === undefined ? undefined : visiblePersonaScopes(activeScope)
 
       // ---- 模式 1：observations（全量/归档观察日志） ----
       if (mode === 'observations') {
@@ -204,6 +210,7 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
           ...(entity !== '' ? { entity } : {}),
           ...(fromMs !== undefined ? { fromMs } : {}),
           ...(toMs !== undefined ? { toMs } : {}),
+          ...(personaScopes === undefined ? {} : { personaScopes }),
           tiers: ['active', 'reflected', 'archived'],
           includeExternal: false,
         })
@@ -320,6 +327,7 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
         ...(policyQuota > 0 ? { policyQuota, policyMinSim } : {}),
         ...(timelineQuota > 0 ? { timelineQuota } : {}),
         ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
+        ...(personaScopes === undefined ? {} : { personaScopes }),
         ...(queryVector === undefined ? {} : { queryVector, semanticTopK: pool, semanticMinSim: deps.semanticMinSim ?? 0.25 }),
       })
 

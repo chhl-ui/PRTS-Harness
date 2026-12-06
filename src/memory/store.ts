@@ -274,6 +274,22 @@ export function turnEntitiesSql(idCount: number): string {
            WHERE m.turn_id IN (${Array.from({ length: idCount }, () => '?').join(',')}) AND e.scope = ?`
 }
 
+/** 将人格预设名映射为观察人格域（仅 prts / priestess 拥有专属域，其余归 shared）。 */
+export function resolvePersonaScope(preset: string | undefined): PersonaScope {
+  if (preset === undefined) return 'shared'
+  const norm = preset.trim().toLowerCase()
+  if (norm === 'prts') return 'prts'
+  if (norm === 'priestess') return 'priestess'
+  return 'shared'
+}
+
+/** 计算给定人格域可见的观察域列表：专属人格可见 shared + 自身，其余仅可见 shared。 */
+export function visiblePersonaScopes(scope: PersonaScope | undefined): readonly PersonaScope[] {
+  if (scope === 'prts') return ['shared', 'prts']
+  if (scope === 'priestess') return ['shared', 'priestess']
+  return ['shared']
+}
+
 export class MemoryStore {
   private readonly db: DatabaseSync
 
@@ -843,7 +859,12 @@ export class MemoryStore {
      * 入参 `atMs` 为该事实来源 turn 的发生时刻（`occurred_at_ms`）；未记录时为 `undefined`。
      */
     emotionValence?: (atMs?: number) => number | undefined
-  }): Promise<{
+    /**
+     * 将来源会话 id 映射到观察人格域（`shared | prts | priestess`）。
+     * 未提供时默认落 `'shared'`。
+     */
+    resolveSessionPersonaScope?: (sessionId: string) => PersonaScope
+}): Promise<{
     turns: number
     extracted: number
     added: number
@@ -860,7 +881,7 @@ export class MemoryStore {
     let cursor = this.factCursor()
     const before = this.countFacts()
     const rows = this.db.prepare(
-      `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker,
+      `SELECT t.rowid AS rid, t.turn_id AS tid, t.session_id AS session_id, t.speaker AS speaker,
               t.occurred_at_ms AS occurred_at_ms, t.source_trust AS source_trust, b.body AS body
          FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
         WHERE t.rowid > ? AND t.deleted_at_ms IS NULL AND t.origin = 'live'
@@ -869,6 +890,7 @@ export class MemoryStore {
     ).all(cursor, limit) as Array<{
       rid: number
       tid: string
+      session_id: string
       speaker: string
       occurred_at_ms: number | null
       source_trust: string
@@ -894,7 +916,7 @@ export class MemoryStore {
       const batchLastRid = origBatch[origBatch.length - 1]!.rid
       const placeholders = origRids.map(() => '?').join(',')
       const selectBatchSql =
-        `SELECT t.rowid AS rid, t.turn_id AS tid, t.speaker AS speaker,
+        `SELECT t.rowid AS rid, t.turn_id AS tid, t.session_id AS session_id, t.speaker AS speaker,
                 t.occurred_at_ms AS occurred_at_ms, t.source_trust AS source_trust, b.body AS body
            FROM mem_turns t JOIN mem_bodies b ON b.body_ref = t.body_ref
           WHERE t.rowid IN (${placeholders})
@@ -1046,10 +1068,25 @@ export class MemoryStore {
             ? minSourceTrust([coerceSourceTrust(srcTurn.source_trust), 'local'])
             : minSourceTrust([...batch.map((r) => coerceSourceTrust(r.source_trust)), 'local'])
           const sourceTurnIds = srcTurn !== undefined ? [srcTurn.tid] : batch.map((r) => r.tid)
+          const resolveBatchScope = (): PersonaScope => {
+            if (opts.resolveSessionPersonaScope === undefined) return 'shared'
+            if (srcTurn !== undefined && srcTurn.session_id !== '') {
+              return opts.resolveSessionPersonaScope(srcTurn.session_id)
+            }
+            const scopes = new Set(
+              batch
+                .map((r) => r.session_id)
+                .filter((sid) => sid !== '')
+                .map((sid) => opts.resolveSessionPersonaScope!(sid)),
+            )
+            return scopes.size === 1 ? [...scopes][0]! : 'shared'
+          }
+          const personaScope: PersonaScope = resolveBatchScope()
           this.recordObservation({
             entityKey: obs.entity,
             summary: obs.summary,
             priority: obs.priority,
+            personaScope,
             eventDateMs: obs.eventDateMs ?? turnAtMs ?? null,
             eventDateRaw: obs.eventDateRaw,
             sourceTrust: derivedTrust,
@@ -2295,6 +2332,7 @@ export class MemoryStore {
         limit: obsQuota,
         tiers: ['archived'],
         includeExternal: false,
+        ...(q.personaScopes === undefined ? {} : { personaScopes: q.personaScopes }),
       }).map((o, idx) => ({
         kind: 'observation' as const,
         id: o.obsId,
@@ -2416,6 +2454,7 @@ export class MemoryStore {
   listHotObservations(opts: {
     limit?: number
     personaScope?: PersonaScope
+    personaScopes?: readonly PersonaScope[]
     includeArchived?: boolean
     includeExternal?: boolean
     entity?: string
@@ -2434,7 +2473,10 @@ export class MemoryStore {
     if (opts.includeExternal !== true) {
       where.push("source_trust <> 'external'")
     }
-    if (opts.personaScope !== undefined) {
+    if (opts.personaScopes !== undefined && opts.personaScopes.length > 0) {
+      where.push(`persona_scope IN (${opts.personaScopes.map(() => '?').join(',')})`)
+      args.push(...opts.personaScopes)
+    } else if (opts.personaScope !== undefined) {
       where.push('persona_scope = ?')
       args.push(opts.personaScope)
     }
@@ -2466,6 +2508,7 @@ export class MemoryStore {
     text: string
     limit?: number
     tiers?: ObservationTier[]
+    personaScopes?: readonly PersonaScope[]
     entity?: string
     fromMs?: number
     toMs?: number
@@ -2483,6 +2526,10 @@ export class MemoryStore {
     ]
     const baseArgs: Array<string | number> = [SCOPE, ...tiers]
     if (opts.includeExternal !== true) whereBase.push("o.source_trust <> 'external'")
+    if (opts.personaScopes !== undefined && opts.personaScopes.length > 0) {
+      whereBase.push(`o.persona_scope IN (${opts.personaScopes.map(() => '?').join(',')})`)
+      baseArgs.push(...opts.personaScopes)
+    }
     if (opts.entity !== undefined && opts.entity.trim() !== '') {
       whereBase.push('lower(o.entity_key) LIKE ?')
       baseArgs.push(`%${opts.entity.trim().toLowerCase()}%`)

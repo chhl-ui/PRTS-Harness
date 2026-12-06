@@ -23,10 +23,10 @@
  * 注入 runtime context 时用的同一条通道。
  */
 import { randomUUID } from 'node:crypto'
-import { renderReading } from '../memory/index.ts'
+import { renderReading, visiblePersonaScopes } from '../memory/index.ts'
 import { applyRerank, type Reranker } from '../memory/rerank.ts'
 import { fitToBudget } from './token-budget.ts'
-import type { Embedder, MemoryHit, MemoryStore, ReadingDeps } from '../memory/index.ts'
+import type { Embedder, MemoryHit, MemoryStore, PersonaScope, ReadingDeps } from '../memory/index.ts'
 
 export interface MemoryInjectionDeps {
   store: MemoryStore
@@ -123,6 +123,8 @@ export interface MemoryInjectionDeps {
   worldStateQuota?: number
   /** M2：温层归档观察（`mem_observations.tier='archived'`）独立名额，默认 0。 */
   obsQuota?: number
+  /** P2-A：按会话解析当前人格域，用于隔离 `mem_observations` 检索。 */
+  personaScopeForSession?: (sessionId: string) => PersonaScope | undefined
   policyMinSim?: number
   worldStateMinSim?: number
   /** 在注入消息前拼入相关 PolicyMem / WorldModel / Timeline 紧凑摘要，默认 false。 */
@@ -405,6 +407,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           if (emb !== undefined) queryVector = (await emb.embed([query]))[0]
         } catch { /* 嵌入失败降级为纯字面检索，不阻断对话 */ }
       }
+      const sessionPersonaScope = deps.personaScopeForSession?.(sessionId)
       const ranked = deps.store
         .search({
           text: query, limit: limit * 3, includeOrigin: ['live'],
@@ -417,6 +420,7 @@ export function attachMemoryInjection(hookCtx: HookContext, deps: MemoryInjectio
           ...(timelineQuota > 0 ? { timelineQuota } : {}),
           ...(worldStateQuota > 0 ? { worldStateQuota, worldStateMinSim } : {}),
           ...(obsQuota > 0 ? { obsQuota } : {}),
+          ...(sessionPersonaScope === undefined ? {} : { personaScopes: visiblePersonaScopes(sessionPersonaScope) }),
           ...(queryVector === undefined ? {} : { queryVector, semanticTopK: limit * 3, semanticMinSim }),
         })
         .filter((h) => h.kind !== 'turn' || !isSyntheticSessionId(h.sessionId))

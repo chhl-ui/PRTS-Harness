@@ -6,7 +6,7 @@
  * 会话中途不再改写前缀，保持 Prompt Cache 命中率。
  */
 import { sha256hex } from '../chain/index.ts'
-import type { MemoryStore } from '../memory/index.ts'
+import { visiblePersonaScopes, type MemoryStore, type PersonaScope } from '../memory/index.ts'
 import { defaultEstimateTokens } from './token-budget.ts'
 
 export interface Tier1SnapshotEntry {
@@ -43,6 +43,8 @@ export interface BuildTier1SnapshotOptions {
   includeInferred?: boolean
   /** M2：收录热层观察日志（mem_observations active/reflected，硬拦截 external）并渲染时间脚手架。 */
   includeObservations?: boolean
+  /** P2-A：当前会话所属人格域；提供时仅收录 `shared + 该人格` 的观察日志。 */
+  personaScope?: PersonaScope
   /** 用于生成确定性相对时间脚手架的锚点时间戳，默认 Date.now()。 */
   nowMs?: number
   estimateTokens?: (text: string) => number
@@ -144,7 +146,11 @@ export function buildTier1SnapshotFromMemory(
   if (includeObservations && typeof store.listHotObservations === 'function') {
     try {
       observations = store
-        .listHotObservations({ limit: opts.maxObservations ?? 60, includeExternal: false })
+        .listHotObservations({
+          limit: opts.maxObservations ?? 60,
+          includeExternal: false,
+          ...(opts.personaScope === undefined ? {} : { personaScopes: visiblePersonaScopes(opts.personaScope) }),
+        })
         .filter((o) => o.sourceTrust !== 'external')
     } catch {
       observations = []

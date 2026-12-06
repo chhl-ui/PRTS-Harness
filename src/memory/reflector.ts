@@ -153,20 +153,27 @@ export async function runReflector(
   let createdCount = 0
   let archivedCount = 0
 
-  // 1) 若提供生成器且存在多条同 entity_key 碎片，尝试语义合并（受 baseSeq 乐观锁保护）
+  // 1) 若提供生成器且存在多条同 (personaScope, entity_key) 碎片，按人格域分桶语义合并（受 baseSeq 乐观锁保护）
   if (opts.generator !== undefined) {
-    const byEntity = new Map<string, ObservationRow[]>()
+    const byScope = new Map<ObservationRow['personaScope'], ObservationRow[]>()
     for (const o of hot) {
-      const list = byEntity.get(o.entityKey) ?? []
+      const list = byScope.get(o.personaScope) ?? []
       list.push(o)
-      byEntity.set(o.entityKey, list)
+      byScope.set(o.personaScope, list)
     }
-    const candidates = [...byEntity.entries()]
-      .filter(([, items]) => items.length >= 2)
-      .slice(0, 8)
-      .map(([entity, items]) => ({ entity, items }))
+    for (const [personaScope, scopeHot] of byScope.entries()) {
+      const byEntity = new Map<string, ObservationRow[]>()
+      for (const o of scopeHot) {
+        const list = byEntity.get(o.entityKey) ?? []
+        list.push(o)
+        byEntity.set(o.entityKey, list)
+      }
+      const candidates = [...byEntity.entries()]
+        .filter(([, items]) => items.length >= 2)
+        .slice(0, 8)
+        .map(([entity, items]) => ({ entity, items }))
 
-    if (candidates.length > 0) {
+      if (candidates.length === 0) continue
       const baseSeq = store.headSeq()
       const allSourceTurnIds = [...new Set(candidates.flatMap((c) => c.items.flatMap((i) => i.sourceTurnIds)))]
       let raw = ''
@@ -176,59 +183,59 @@ export async function runReflector(
         raw = ''
       }
       const parsed = raw === '' ? [] : parseReflectorOutput(raw)
-      if (parsed.length > 0) {
-        const archiveIds: string[] = []
-        const create: RecordObservationInput[] = []
-        const groupMap = new Map(candidates.map((c) => [c.entity, c.items]))
-        for (const m of parsed) {
-          const items = groupMap.get(m.entity)
-          if (items === undefined || items.length < 2) continue
-          const bestPriority = items.reduce<ObservationPriority>(
-            (acc, cur) => (priorityRank(cur.priority) < priorityRank(acc) ? cur.priority : acc),
-            m.priority,
-          )
-          const unionTurnIds = [...new Set(items.flatMap((i) => i.sourceTurnIds))]
-          const unionFactIds = [...new Set(items.flatMap((i) => i.sourceFactIds))]
-          const latestEventMs = m.eventDateMs ?? items.reduce<number | null>(
-            (acc, cur) => (cur.eventDateMs !== null && (acc === null || cur.eventDateMs > acc) ? cur.eventDateMs : acc),
-            null,
-          )
-          archiveIds.push(...items.map((i) => i.obsId))
-          create.push({
-            entityKey: m.entity,
-            summary: m.summary,
-            priority: bestPriority,
-            tier: 'reflected',
-            eventDateMs: latestEventMs,
-            eventDateRaw: m.eventDateRaw,
-            sourceTurnIds: unionTurnIds,
-            sourceFactIds: unionFactIds,
-            supersedesObsId: items[items.length - 1]?.obsId ?? null,
-          })
-          mergedGroups++
-        }
-        if (create.length > 0) {
-          const commit = store.applyReflectionCommit({
-            baseSeq,
-            sourceTurnIds: allSourceTurnIds,
-            archiveIds,
-            create,
-          })
-          if (commit.conflicted) {
-            const afterConflict = estimateObsTokens(store.listHotObservations({ limit: 500 }), estimate)
-            return {
-              triggered: true,
-              mergedGroups: 0,
-              createdCount: 0,
-              archivedCount: 0,
-              abortedOnConflict: true,
-              tokensBefore,
-              tokensAfter: afterConflict,
-            }
+      if (parsed.length === 0) continue
+      const archiveIds: string[] = []
+      const create: RecordObservationInput[] = []
+      const groupMap = new Map(candidates.map((c) => [c.entity, c.items]))
+      for (const m of parsed) {
+        const items = groupMap.get(m.entity)
+        if (items === undefined || items.length < 2) continue
+        const bestPriority = items.reduce<ObservationPriority>(
+          (acc, cur) => (priorityRank(cur.priority) < priorityRank(acc) ? cur.priority : acc),
+          m.priority,
+        )
+        const unionTurnIds = [...new Set(items.flatMap((i) => i.sourceTurnIds))]
+        const unionFactIds = [...new Set(items.flatMap((i) => i.sourceFactIds))]
+        const latestEventMs = m.eventDateMs ?? items.reduce<number | null>(
+          (acc, cur) => (cur.eventDateMs !== null && (acc === null || cur.eventDateMs > acc) ? cur.eventDateMs : acc),
+          null,
+        )
+        archiveIds.push(...items.map((i) => i.obsId))
+        create.push({
+          entityKey: m.entity,
+          summary: m.summary,
+          priority: bestPriority,
+          personaScope,
+          tier: 'reflected',
+          eventDateMs: latestEventMs,
+          eventDateRaw: m.eventDateRaw,
+          sourceTurnIds: unionTurnIds,
+          sourceFactIds: unionFactIds,
+          supersedesObsId: items[items.length - 1]?.obsId ?? null,
+        })
+        mergedGroups++
+      }
+      if (create.length > 0) {
+        const commit = store.applyReflectionCommit({
+          baseSeq,
+          sourceTurnIds: allSourceTurnIds,
+          archiveIds,
+          create,
+        })
+        if (commit.conflicted) {
+          const afterConflict = estimateObsTokens(store.listHotObservations({ limit: 500 }), estimate)
+          return {
+            triggered: true,
+            mergedGroups: 0,
+            createdCount: 0,
+            archivedCount: 0,
+            abortedOnConflict: true,
+            tokensBefore,
+            tokensAfter: afterConflict,
           }
-          createdCount += create.length
-          archivedCount += archiveIds.length
         }
+        createdCount += create.length
+        archivedCount += archiveIds.length
       }
     }
   }

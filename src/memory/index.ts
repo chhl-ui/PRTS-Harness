@@ -1,6 +1,6 @@
 /** 记忆模块入口。设计见 `docs/design-memory-v1.md`。 */
 export {
-  MemoryStore, escapeLike, resolveFactMinImportance,
+  MemoryStore, escapeLike, resolveFactMinImportance, resolvePersonaScope, visiblePersonaScopes,
   BASELINE_FACT_IMPORTANCE, DEFAULT_FACT_MIN_IMPORTANCE,
 } from './store.ts'
 export { MemVectorIndex, type VectorEntry, type VectorHit } from './vector-index.ts'

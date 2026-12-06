@@ -112,7 +112,9 @@ import {
   distillSessionOnEnd,
   extractSlideOutConstraints,
   OpenAIGenerator,
+  resolvePersonaScope,
   type MemoryStore,
+  type PersonaScope,
   type SessionDistillRow,
 } from '../memory/index.ts'
 import type { MetaAssetGraph, PolicyBundle, SkillStore } from '../skills/index.ts'
@@ -586,11 +588,20 @@ async function wireBootedRuntime(params: {
   })
   disposables.add('hooks', () => taskTools.dispose(), 'taskTools')
 
+  const sessionPersonaBindings = new Map<string, string>()
+  const bindSessionPersona = (sessionId: string, preset: string): void => {
+    if (sessionId !== '' && preset !== '') sessionPersonaBindings.set(sessionId, preset)
+  }
+  const personaForSession = (sessionId: string): string | undefined => sessionPersonaBindings.get(sessionId)
+  const personaScopeForSession = (sessionId: string): PersonaScope =>
+    resolvePersonaScope((sessionId !== '' ? personaForSession(sessionId) : undefined) ?? persona?.activePreset())
+
   const retrieval = setupMemoryRetrieval({
     tools,
     memory,
     meterGeneration,
     disposables,
+    personaScopeForSession,
   })
   const { memoryTools, embedderResolver, reranker, cognitiveRecall, cognitiveRecallOpts } = retrieval
 
@@ -669,12 +680,6 @@ async function wireBootedRuntime(params: {
     : undefined
   if (ephemeralTail !== undefined) disposables.add('hooks', () => ephemeralTail.dispose(), 'ephemeralTail')
 
-  const sessionPersonaBindings = new Map<string, string>()
-  const bindSessionPersona = (sessionId: string, preset: string): void => {
-    if (sessionId !== '' && preset !== '') sessionPersonaBindings.set(sessionId, preset)
-  }
-  const personaForSession = (sessionId: string): string | undefined => sessionPersonaBindings.get(sessionId)
-
   const tier1IncludedBySession = new Map<string, Set<string>>()
   const assembly = attachAssembly(
     ctx as unknown as {
@@ -734,6 +739,7 @@ async function wireBootedRuntime(params: {
               const snap = buildTier1SnapshotFromMemory(memory, {
                 includeInferred: true,
                 includeObservations: true,
+                personaScope: personaScopeForSession(sid),
               })
               if (snap?.includedIds !== undefined) {
                 tier1IncludedBySession.set(sid, new Set([
@@ -1043,6 +1049,7 @@ async function wireBootedRuntime(params: {
       includeOwnSession: (sessionId: string) => compactedSessions.has(sessionId),
       ...cognitiveRecallOpts,
       obsQuota: 3,
+      personaScopeForSession,
       ...(cognitiveRecall ? { includeCognitiveContext: true } : {}),
       ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
       ...(reranker === undefined ? {} : { reranker }),
@@ -1317,6 +1324,7 @@ async function wireBootedRuntime(params: {
     meterGeneration,
     disposables,
     deferStartupProbe: deferLocalColdStartProbe,
+    resolveSessionPersonaScope: personaScopeForSession,
   })
   const memoryScheduler = memorySchedulerSetup.scheduler
 

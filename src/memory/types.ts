@@ -224,6 +224,8 @@ export interface MemoryQuery {
   profileQuota?: number
   /** M2：温层归档观察（`mem_observations.tier='archived'`）的独立名额，默认 0（保 479 题基线不变）。 */
   obsQuota?: number
+  /** P2-A：可见的观察人格域（如 `['shared', 'prts']`）；缺省不按人格过滤，保持全量向后兼容。 */
+  personaScopes?: readonly PersonaScope[]
   /**
    * 阶段一（v2.12）：先按 session 级索引取多少个会话，默认 10。
    *

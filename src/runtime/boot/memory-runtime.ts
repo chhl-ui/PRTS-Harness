@@ -14,6 +14,7 @@ import {
   OpenAiCompatibleEmbedder,
   OpenAIGenerator,
   resolveEmbedGpuLayers,
+  type PersonaScope,
   type TextGenerator,
 } from '../../memory/index.ts'
 import { PythonReranker } from '../../memory/rerank.ts'
@@ -189,8 +190,9 @@ export function setupMemoryRetrieval(input: {
   memory?: MemoryStore
   meterGeneration: (g: TextGenerator) => TextGenerator
   disposables: DisposeRegistry
+  personaScopeForSession?: (sessionId: string) => PersonaScope | undefined
 }): MemoryRetrievalSetup {
-  const { tools, memory, meterGeneration, disposables } = input
+  const { tools, memory, meterGeneration, disposables, personaScopeForSession } = input
   const ollamaUrl = process.env.PRTS_OLLAMA_URL ?? 'http://127.0.0.1:11434'
   const ollamaProbe = createOllamaProbe({ baseUrl: ollamaUrl })
   const embedBackend = process.env.PRTS_EMBED_BACKEND ?? 'ollama'
@@ -251,6 +253,7 @@ export function setupMemoryRetrieval(input: {
     store: memory,
     ...(embedderResolver === undefined ? {} : { embedder: embedderResolver }),
     ...(reranker === undefined ? {} : { reranker }),
+    ...(personaScopeForSession === undefined ? {} : { personaScopeForSession }),
     ...cognitiveRecallOpts,
     generator: async () => {
       const summaryTarget = resolveSummaryOpenAiTarget(process.env)
@@ -291,8 +294,9 @@ export function setupMemoryScheduler(input: {
   disposables: DisposeRegistry
   /** 本地主模型正处于冷启动延迟重探活期时推迟事实抽取首探，避免启动瞬间误报不可达。 */
   deferStartupProbe?: boolean
+  resolveSessionPersonaScope?: (sessionId: string) => PersonaScope
 }): MemorySchedulerSetupResult {
-  const { memory, emotion, gpuMutex, arbiter, events, retrieval, meterGeneration, disposables } = input
+  const { memory, emotion, gpuMutex, arbiter, events, retrieval, meterGeneration, disposables, resolveSessionPersonaScope } = input
   const consolidateModel = process.env.PRTS_CONSOLIDATE_MODEL
   const consolidateBackend = process.env.PRTS_CONSOLIDATE_BACKEND ?? 'ollama'
   const consolidateOpenAi = resolveConsolidateOpenAiTarget(process.env)
@@ -332,6 +336,7 @@ export function setupMemoryScheduler(input: {
     rulesMaxTurns: parseRulesMaxTurns(process.env.PRTS_CONSOLIDATE_RULES_MAX),
     factsLimit: parseFactsLimit(process.env.PRTS_CONSOLIDATE_FACTS_MAX),
     compileCognitive: retrieval.cognitiveCompile,
+    ...(resolveSessionPersonaScope === undefined ? {} : { resolveSessionPersonaScope }),
     ...(emotion === undefined ? {} : {
       currentValence: (atMs?: number) => {
         const windowMs = envNum('PRTS_EMOTION_PEAK_WINDOW_MS', 6 * 3_600_000)

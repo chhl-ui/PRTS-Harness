@@ -26,7 +26,7 @@
  * 所有失败只写 stderr——巩固是后台事，绝不能影响前台对话。
  */
 import type { CostArbiter } from '../cost/index.ts'
-import { runReflector, type Embedder, type MemoryStore, type TextGenerator } from '../memory/index.ts'
+import { runReflector, type Embedder, type MemoryStore, type PersonaScope, type TextGenerator } from '../memory/index.ts'
 import type { LocalGpuMutex } from './gpu-mutex.ts'
 
 export interface MemorySchedulerDeps {
@@ -52,6 +52,8 @@ export interface MemorySchedulerDeps {
    * 见 `memory/lifecycle.ts:importanceFromValence`。
    */
   currentValence?: (atMs?: number) => number | undefined
+  /** P2-A：将来源会话 id 映射为观察人格域（未提供时落 'shared'）。 */
+  resolveSessionPersonaScope?: (sessionId: string) => PersonaScope
   /** 回合结束后多少毫秒视为空闲，默认 3000。 */
   idleMs?: number
   /**
@@ -274,6 +276,7 @@ export function attachMemoryScheduler(deps: MemorySchedulerDeps): MemorySchedule
               // 启动 kick 补历史时拿到的是当下的情绪，属已知近似——
               // 取舍写在 `memory/lifecycle.ts:importanceFromValence` 的注释里。
               ...(deps.currentValence === undefined ? {} : { emotionValence: deps.currentValence }),
+              ...(deps.resolveSessionPersonaScope === undefined ? {} : { resolveSessionPersonaScope: deps.resolveSessionPersonaScope }),
             })
             stats.factsTurns += r.turns
             stats.factsAdded += r.added
