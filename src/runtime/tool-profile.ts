@@ -20,6 +20,14 @@ export interface SessionToolProfileState {
   isExplorationSession: boolean
   /** 当前会话是否为受深度=1 约束的子会话。 */
   isSubagent: boolean
+  /** 知识库是否存在 ≥1 篇文档（缺省 true，向后兼容）。 */
+  hasKbDocuments?: boolean
+  /** 技能库是否存在 candidate 候选技能（缺省 true，向后兼容）。 */
+  hasCandidateSkills?: boolean
+  /** 技能库是否存在 active 活跃技能（缺省 true，向后兼容）。 */
+  hasActiveSkills?: boolean
+  /** 技能库是否存在 retired 已退役技能（缺省 true，向后兼容）。 */
+  hasRetiredSkills?: boolean
 }
 
 /** 仅在会话已绑定未终结任务时才可调用的 11 个任务执行工具（无绑定任务时调用必报错）。 */
@@ -59,10 +67,37 @@ export const PRIMARY_ONLY_TOOLS: readonly string[] = [
   'prts_fanout',
 ]
 
+/** 知识库工具：仅在知识库存在 ≥1 篇已导入文档时可见（空库时隐藏）。 */
+export const KB_TOOLS: readonly string[] = [
+  'prts_kb_search',
+  'prts_kb_read_chunk',
+]
+
+/** 技能候选评估/采纳/否决工具：仅在技能库存在 candidate 技能时可见。 */
+export const SKILL_CANDIDATE_TOOLS: readonly string[] = [
+  'prts_skill_evaluate',
+  'prts_skill_adopt',
+  'prts_skill_reject',
+]
+
+/** 技能退役工具：仅在技能库存在 active 技能时可见。 */
+export const SKILL_ACTIVE_TOOLS: readonly string[] = [
+  'prts_skill_retire',
+]
+
+/** 技能恢复工具：仅在技能库存在 retired 技能时可见。 */
+export const SKILL_RETIRED_TOOLS: readonly string[] = [
+  'prts_skill_restore',
+]
+
 const TASK_EXEC_SET: ReadonlySet<string> = new Set(TASK_EXECUTION_TOOLS)
 const EXP_START_SET: ReadonlySet<string> = new Set(EXPLORATION_START_TOOLS)
 const EXP_ACTIVE_SET: ReadonlySet<string> = new Set(EXPLORATION_ACTIVE_TOOLS)
 const PRIMARY_ONLY_SET: ReadonlySet<string> = new Set(PRIMARY_ONLY_TOOLS)
+const KB_SET: ReadonlySet<string> = new Set(KB_TOOLS)
+const SKILL_CANDIDATE_SET: ReadonlySet<string> = new Set(SKILL_CANDIDATE_TOOLS)
+const SKILL_ACTIVE_SET: ReadonlySet<string> = new Set(SKILL_ACTIVE_TOOLS)
+const SKILL_RETIRED_SET: ReadonlySet<string> = new Set(SKILL_RETIRED_TOOLS)
 
 export function resolveToolProfileMode(raw: string | undefined = process.env.PRTS_TOOL_PROFILE): ToolProfileMode {
   return (raw ?? '').trim().toLowerCase() === 'full' ? 'full' : 'adaptive'
@@ -73,11 +108,27 @@ export function isToolGatedByProfile(toolName: string): boolean {
     || EXP_START_SET.has(toolName)
     || EXP_ACTIVE_SET.has(toolName)
     || PRIMARY_ONLY_SET.has(toolName)
+    || KB_SET.has(toolName)
+    || SKILL_CANDIDATE_SET.has(toolName)
+    || SKILL_ACTIVE_SET.has(toolName)
+    || SKILL_RETIRED_SET.has(toolName)
 }
 
 export function isToolVisibleInProfile(toolName: string, state: SessionToolProfileState): boolean {
   if (PRIMARY_ONLY_SET.has(toolName)) {
     return !state.isSubagent
+  }
+  if (KB_SET.has(toolName)) {
+    return state.hasKbDocuments !== false
+  }
+  if (SKILL_CANDIDATE_SET.has(toolName)) {
+    return state.hasCandidateSkills !== false
+  }
+  if (SKILL_ACTIVE_SET.has(toolName)) {
+    return state.hasActiveSkills !== false
+  }
+  if (SKILL_RETIRED_SET.has(toolName)) {
+    return state.hasRetiredSkills !== false
   }
   if (TASK_EXEC_SET.has(toolName)) {
     return state.hasBoundTask

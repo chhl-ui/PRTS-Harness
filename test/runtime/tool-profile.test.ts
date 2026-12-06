@@ -12,7 +12,11 @@ import {
   EXPLORATION_ACTIVE_TOOLS,
   EXPLORATION_START_TOOLS,
   isToolVisibleInProfile,
+  KB_TOOLS,
   resolveToolProfileMode,
+  SKILL_ACTIVE_TOOLS,
+  SKILL_CANDIDATE_TOOLS,
+  SKILL_RETIRED_TOOLS,
   TASK_EXECUTION_TOOLS,
 } from '../../src/runtime/tool-profile.ts'
 import { makeTmp } from '../support/tmp.ts'
@@ -35,8 +39,25 @@ test('TP1 纯策略矩阵：Chat / Task / Exploration 三档工具可见性精�
     assert.equal(isToolVisibleInProfile(name, chatState), false, `Chat 档应隐藏 ${name}`)
   }
   for (const keep of ['prts_task_create', 'prts_task_list', 'prts_task_get', 'prts_memory_recall', 'prts_kb_search', 'prts_doc_inspect']) {
-    assert.equal(isToolVisibleInProfile(keep, chatState), true, `Chat 档必须保留 ${keep}`)
+    assert.equal(isToolVisibleInProfile(keep, chatState), true, `Chat 档（缺省数据标志）必须保留 ${keep}`)
   }
+  // 空知识库 & 空技能库：隐藏 2 个 KB 工具与 5 个技能后段管理工具
+  const emptyDataChat = {
+    ...chatState,
+    hasKbDocuments: false,
+    hasCandidateSkills: false,
+    hasActiveSkills: false,
+    hasRetiredSkills: false,
+  }
+  for (const name of [...KB_TOOLS, ...SKILL_CANDIDATE_TOOLS, ...SKILL_ACTIVE_TOOLS, ...SKILL_RETIRED_TOOLS]) {
+    assert.equal(isToolVisibleInProfile(name, emptyDataChat), false, `空库 Chat 档应隐藏 ${name}`)
+  }
+  assert.equal(isToolVisibleInProfile('prts_skill_list', emptyDataChat), true)
+  assert.equal(isToolVisibleInProfile('prts_skill_propose', emptyDataChat), true)
+  assert.equal(isToolVisibleInProfile('prts_kb_search', { ...emptyDataChat, hasKbDocuments: true }), true)
+  assert.equal(isToolVisibleInProfile('prts_skill_evaluate', { ...emptyDataChat, hasCandidateSkills: true }), true)
+  assert.equal(isToolVisibleInProfile('prts_skill_retire', { ...emptyDataChat, hasActiveSkills: true }), true)
+  assert.equal(isToolVisibleInProfile('prts_skill_restore', { ...emptyDataChat, hasRetiredSkills: true }), true)
 
   // Task 档（无探索单）：激活 11 个任务执行工具 + prts_explore_start，继续隐藏 8 个探索中后段工具
   const taskState = { hasBoundTask: true, hasExplorationRun: false, isExplorationSession: false, isSubagent: false }
@@ -139,14 +160,64 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
       }
     }
 
-    // 1) Chat 档
+    // 1) Chat 档（空 KB + 空技能库）：隐藏 11 任务执行 + 9 探索 + 2 KB + 5 技能后段 = 45 → 18（含 2 firecrawl 联网工具）
     const chat = await resolvePrts()
-    assert.equal(chat.names.length, 25, `Chat 档应可见 25 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
+    assert.equal(chat.names.length, 18, `空库 Chat 档应可见 18 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
     assert.ok(chat.names.includes('prts_academic_search'), 'Chat 档应可直接调用免 Key 学术检索')
     assert.ok(chat.names.includes('prts_fanout'), 'Chat 档应可直接调用轻量并行扇出 prts_fanout')
     assert.ok(!chat.names.includes('prts_task_claim_done'))
     assert.ok(!chat.names.includes('prts_explore_start'))
+    assert.ok(!chat.names.includes('prts_kb_search'), '空 KB 时应隐藏 prts_kb_search')
+    assert.ok(!chat.names.includes('prts_skill_evaluate'), '无候选技能时应隐藏 prts_skill_evaluate')
+    assert.ok(!chat.names.includes('prts_skill_retire'), '无活跃技能时应隐藏 prts_skill_retire')
+    assert.ok(chat.names.includes('prts_skill_propose'), '空技能库仍须保留 prts_skill_propose')
     assert.ok(chat.names.includes('prts_task_create'))
+
+    // 1b) 导入 1 篇 KB 文档 + 提议/采纳/退役技能，验证数据驱动动态解锁
+    assert.ok(app.kb !== undefined)
+    app.kb.ingest({
+      uri: 'local://tp3-test',
+      title: 'TP3 测试文档',
+      content: '用于验证空库→有文档动态解锁 KB 工具。',
+      sourceTrust: 'owner',
+    })
+    assert.ok(app.skills !== undefined)
+    const sk1Id = app.skills.propose({ kind: 'model', sessionId: sid }, {
+      title: '候选技能',
+      trigger: '测试',
+      steps: ['step 1'],
+    })
+    const sk2Id = app.skills.propose({ kind: 'model', sessionId: sid }, {
+      title: '活跃技能',
+      trigger: '测试',
+      steps: ['step 1'],
+    })
+    const sk2Snap = app.skills.get(sk2Id)!
+    const sk2AfterEval = app.skills.evaluate({ kind: 'model', sessionId: sid }, { id: sk2Snap.id, revision: sk2Snap.revision }, {
+      verdict: 'adopt',
+      basis: 'ok',
+    })
+    app.skills.adopt({ kind: 'model', sessionId: sid }, { id: sk2AfterEval.id, revision: sk2AfterEval.revision })
+    const sk3Id = app.skills.propose({ kind: 'model', sessionId: sid }, {
+      title: '退役技能',
+      trigger: '测试',
+      steps: ['step 1'],
+    })
+    const sk3Snap = app.skills.get(sk3Id)!
+    const sk3AfterEval = app.skills.evaluate({ kind: 'model', sessionId: sid }, { id: sk3Snap.id, revision: sk3Snap.revision }, {
+      verdict: 'adopt',
+      basis: 'ok',
+    })
+    const sk3Active = app.skills.adopt({ kind: 'model', sessionId: sid }, { id: sk3AfterEval.id, revision: sk3AfterEval.revision })
+    app.skills.retire({ kind: 'model', sessionId: sid }, { id: sk3Active.id, revision: sk3Active.revision }, '验证退役解锁 restore')
+    assert.ok(sk1Id !== '')
+
+    const chatWithData = await resolvePrts()
+    assert.equal(chatWithData.names.length, 25, `KB+全态技能激活后 Chat 档应为 25 个 prts_* 工具，实得 ${chatWithData.names.length}`)
+    assert.ok(chatWithData.names.includes('prts_kb_search'))
+    assert.ok(chatWithData.names.includes('prts_skill_evaluate'))
+    assert.ok(chatWithData.names.includes('prts_skill_retire'))
+    assert.ok(chatWithData.names.includes('prts_skill_restore'))
 
     // 2) 绑定任务 → Task 档
     const owner = { kind: 'owner' as const }

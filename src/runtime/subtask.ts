@@ -436,29 +436,26 @@ export function createSubtaskTool(
   const off = tools.register({
     name: 'prts_subtask',
     description:
-      '把一件独立工作交给子会话执行，只拿回摘要。子会话有自己受限的工作目录（'
-      + deps.workspace + ' 下的 .prts-subtask/），看不到主会话的对话上下文；'
-      + '可通过 contextFiles 传入主工作区参考文件（只读），或传 mode="verify" + denyReadPaths 启用 Clean-Room 独立核验模式。'
-      + '它跑完只回一段文本，不把中间过程带回来。',
+      '委派独立工作给隔离目录子会话并只返回摘要；支持 contextFiles 只读参考，或 mode="verify"+denyReadPaths 盲验。',
     parameters: {
       type: 'object',
       properties: {
-        task: { type: 'string', description: '交给子会话的任务，写清楚要产出什么' },
-        taskId: { type: 'string', description: '可选短标识（字母数字下划线连字符，≤64）' },
+        task: { type: 'string', description: '任务目标与预期产出' },
+        taskId: { type: 'string', description: '可选短标识（≤64）' },
         contextFiles: {
           type: 'array',
           items: { type: 'string' },
-          description: '可选：主工作区内供子会话只读参考的文件路径列表（绝对或相对工作区）',
+          description: '工作区内只读参考路径列表',
         },
         mode: {
           type: 'string',
           enum: ['general', 'verify'],
-          description: "可选：'general' 普通分工（默认），'verify' Clean-Room 独立核验模式",
+          description: "'general'（默认）或 'verify' 盲验",
         },
         denyReadPaths: {
           type: 'array',
           items: { type: 'string' },
-          description: "可选（仅 mode='verify' 有效）：禁止核验子会话读取的求解源码/草稿路径",
+          description: "仅 mode='verify'：禁止读取的求解源码路径",
         },
       },
       required: ['task'],

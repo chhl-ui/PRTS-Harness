@@ -141,7 +141,13 @@ function resolvePatchPath(rawPath: string, cwd: string | undefined): string {
   return normalizePath(target)
 }
 
-export function classify(tool: string, args: unknown, opts?: { cwd?: string }): Capability[] {
+export interface ClassifyOptions {
+  cwd?: string
+  /** 由所有者显式声明为只读无副作用的 MCP 工具判定回调（无 URL 参数时避免被 NET_TOOL 词根误归为 net:*）。 */
+  isReadOnlyMcpTool?: (toolName: string) => boolean
+}
+
+export function classify(tool: string, args: unknown, opts?: ClassifyOptions): Capability[] {
   switch (tool) {
     case 'read':
     case 'read_image':
@@ -195,7 +201,15 @@ export function classify(tool: string, args: unknown, opts?: { cwd?: string }): 
         : undefined
       if (proxyHost !== undefined) return [cap.net(proxyHost)]
       if (LOCAL_NON_NET_TOOLS.has(tool)) return [cap.tool(tool)]
-      if (NET_TOOL.test(tool)) return [cap.net(netHost(args))]
+      if (NET_TOOL.test(tool)) {
+        const host = netHost(args)
+        // 含显式 URL/host 时一律归 net:<host>（守住 SSRF 与域名出境控制）；
+        // 仅当无 URL 参数且已由所有者显式声明为只读 MCP 工具时归 tool:<name>（保留 K2a Grant 语义，避免被 search 词根误判为 net:*）。
+        if (host === '*' && tool.startsWith('mcp__') && opts?.isReadOnlyMcpTool?.(tool) === true) {
+          return [cap.tool(tool)]
+        }
+        return [cap.net(host)]
+      }
       return [cap.tool(tool)]
   }
 }

@@ -43,6 +43,12 @@ export interface McpServerEntry {
   trust: McpTrustLevel
   /** 调用命中后是否给会话自动打 `external` 污点（默认 false，同学术检索/网页工具一致）。 */
   taintOnHit?: boolean
+  /**
+   * 由所有者显式声明为只读无副作用的原始工具名列表（如 `['read_info', 'get_balance']`）。
+   * 命中列表的工具在受污染会话中保留已有持久 Grant（仍受 K2a 授权与 EgressFirewall 约束）；
+   * 未列入的 MCP 工具一律 fail-closed 视为高危变更，受污染时强制旁路持久 Grant 升为逐次 Ask。
+   */
+  readOnlyTools?: string[]
   /** 单次工具调用超时（ms），默认 60_000。 */
   toolCallTimeoutMs?: number
   /** 人类可读说明（桌面端与 `/mcp` 展示）。 */
@@ -134,7 +140,33 @@ function cloneEntry(e: McpServerEntry): McpServerEntry {
     ...(e.env === undefined ? {} : { env: { ...e.env } }),
     ...(e.envSecretKeys === undefined ? {} : { envSecretKeys: { ...e.envSecretKeys } }),
     ...(e.headers === undefined ? {} : { headers: { ...e.headers } }),
+    ...(e.readOnlyTools === undefined ? {} : { readOnlyTools: [...e.readOnlyTools] }),
   }
+}
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+function sanitizeReadOnlyTools(raw: unknown, serverName: string): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new Error(`mcp(${serverName}): readOnlyTools 必须是字符串数组`)
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new Error(`mcp(${serverName}): readOnlyTools 元素必须是字符串`)
+    }
+    const name = item.trim()
+    if (name === '' || name.length > 128 || CONTROL_CHAR_RE.test(name)) {
+      throw new Error(`mcp(${serverName}): readOnlyTools 含非法工具名 "${String(item)}"`)
+    }
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push(name)
+    }
+  }
+  return out
 }
 
 function sanitizeStringRecord(raw: unknown, field: string): Record<string, string> | undefined {
@@ -169,6 +201,7 @@ export function validateMcpServerEntry(raw: unknown): McpServerEntry {
   const enabled = typeof o.enabled === 'boolean' ? o.enabled : false
   const trust: McpTrustLevel = o.trust === 'owner' ? 'owner' : 'external'
   const taintOnHit = typeof o.taintOnHit === 'boolean' ? o.taintOnHit : false
+  const readOnlyTools = sanitizeReadOnlyTools(o.readOnlyTools, serverName)
   const description = typeof o.description === 'string' && o.description.trim() !== ''
     ? o.description.trim().slice(0, 240)
     : undefined
@@ -216,6 +249,7 @@ export function validateMcpServerEntry(raw: unknown): McpServerEntry {
       ...(envSecretKeys === undefined ? {} : { envSecretKeys }),
       trust,
       taintOnHit,
+      ...(readOnlyTools === undefined ? {} : { readOnlyTools }),
       toolCallTimeoutMs: toolCallTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
       ...(description === undefined ? {} : { description }),
     }
@@ -241,6 +275,7 @@ export function validateMcpServerEntry(raw: unknown): McpServerEntry {
     ...(envSecretKeys === undefined ? {} : { envSecretKeys }),
     trust,
     taintOnHit,
+    ...(readOnlyTools === undefined ? {} : { readOnlyTools }),
     toolCallTimeoutMs: toolCallTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
     ...(description === undefined ? {} : { description }),
   }

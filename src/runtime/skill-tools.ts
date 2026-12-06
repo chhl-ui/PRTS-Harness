@@ -73,23 +73,20 @@ export function createSkillTools(tools: ToolRegistry, deps: SkillToolDeps): Skil
   register({
     name: 'prts_skill_propose',
     description:
-      '把一条可复用的做事经验提成**候选技能**。适合记：下次遇到同类情况该怎么做、'
-      + '上次踩了什么坑。提出后仍是 candidate——可以自己评估并采用'
-      + '（prts_skill_evaluate → prts_skill_adopt），也可以留给博士看。'
-      + 'trigger 要写「什么时候该想起它」，写不出触发条件的经验等于没记。',
+      '提议一条可复用经验为候选技能（candidate），之后可评估并采用；trigger 须写明适用触发条件。',
     parameters: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: '一句话说清这条经验是什么' },
-        trigger: { type: 'string', description: '什么时候该想起它（触发条件/适用场景）' },
-        steps: { type: 'array', items: { type: 'string' }, description: '做法，有序' },
+        title: { type: 'string', description: '经验标题' },
+        trigger: { type: 'string', description: '触发条件/适用场景' },
+        steps: { type: 'array', items: { type: 'string' }, description: '有序步骤' },
         pitfalls: {
           type: 'array', items: { type: 'string' },
-          description: '可选：反例、失效条件、下次别再这么做的地方',
+          description: '可选：反例或失效条件',
         },
         source_refs: {
           type: 'array', items: { type: 'string' },
-          description: '可选：这条经验来自哪里（任务 id / turn id / commit sha）',
+          description: '可选：来源引用（任务/turn/commit）',
         },
       },
       required: ['title', 'trigger', 'steps'],

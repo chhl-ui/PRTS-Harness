@@ -577,11 +577,19 @@ async function wireBootedRuntime(params: {
     const hasExplorationRun = hasBoundTask
       && explorationStore !== undefined
       && explorationStore.listRuns({ taskId: bound.id }).length > 0
+    const hasKbDocuments = kb !== undefined && kb.listDocuments().length > 0
+    const hasCandidateSkills = skills !== undefined && skills.list({ phase: 'candidate' }).length > 0
+    const hasActiveSkills = skills !== undefined && skills.list({ phase: 'active' }).length > 0
+    const hasRetiredSkills = skills !== undefined && skills.list({ phase: 'retired' }).length > 0
     return {
       hasBoundTask,
       hasExplorationRun,
       isExplorationSession,
       isSubagent: authority.isSubagentSession(sid),
+      hasKbDocuments,
+      hasCandidateSkills,
+      hasActiveSkills,
+      hasRetiredSkills,
     }
   }
   const profiledTools = createProfiledToolRegistry(tools as never, {
@@ -813,10 +821,10 @@ async function wireBootedRuntime(params: {
     },
   }
 
-  const skillTools = skills === undefined ? undefined : createSkillTools(tools, { store: skills })
+  const skillTools = skills === undefined ? undefined : createSkillTools(profiledTools, { store: skills })
   if (skillTools !== undefined) disposables.add('hooks', () => skillTools.dispose(), 'skillTools')
 
-  const kbTools = kb === undefined ? undefined : createKbTools(tools, { store: kb, authority })
+  const kbTools = kb === undefined ? undefined : createKbTools(profiledTools, { store: kb, authority })
   if (kbTools !== undefined) disposables.add('hooks', () => kbTools.dispose(), 'kbTools')
 
   const artifactTools = createArtifactTools(tools, { workspace: o.workspace, authority })

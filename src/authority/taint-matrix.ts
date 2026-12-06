@@ -57,12 +57,23 @@ const EXPLICIT_HIGH_PRIVILEGE_TOOLS = new Set([
   'prts_session_archive',
 ])
 
-/** 判定工具是否为高权记忆/技能/人格/配置变更动作或外部 MCP 调用（只读本地检索除外）。 */
-export function isHighPrivilegeMutationTool(toolName: string): boolean {
+export interface TaintClassifyOptions {
+  /** 由所有者在 MCP 配置中显式声明为只读无副作用的 MCP 工具判定回调（缺省 fail-closed）。 */
+  readonly isReadOnlyMcpTool?: (toolName: string) => boolean
+}
+
+/** 判定工具是否为高权记忆/技能/人格/配置变更动作或外部 MCP 写/未分级调用（只读本地检索与显式只读 MCP 除外）。 */
+export function isHighPrivilegeMutationTool(
+  toolName: string,
+  opts?: TaintClassifyOptions,
+): boolean {
   const name = toolName.trim()
   if (name === '') return false
-  // 外部 MCP 工具属于跨进程/外部系统调用，在受污染会话中强制旁路持久 Grant 升为逐次 Ask。
-  if (name.startsWith('mcp__')) return true
+  // 外部 MCP 工具默认视为跨进程/外部系统写变更（fail-closed）；仅所有者显式声明的只读 MCP 工具
+  // 在受污染会话中免除强制旁路持久 Grant（无 Grant 仍需审批，且 EgressFirewall 仍全量拦截）。
+  if (name.startsWith('mcp__')) {
+    return opts?.isReadOnlyMcpTool?.(name) === true ? false : true
+  }
   if (EXPLICIT_HIGH_PRIVILEGE_TOOLS.has(name)) return true
   if (READ_ONLY_TOOL_SUFFIX_RE.test(name)) return false
   return HIGH_PRIVILEGE_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
@@ -73,6 +84,7 @@ export function classifyTaintCrossBoundary(
   capKind: string,
   capArg: string,
   inWorkspace: boolean,
+  opts?: TaintClassifyOptions,
 ): TaintCrossBoundaryCategory | null {
   switch (capKind) {
     case 'net':
@@ -85,7 +97,7 @@ export function classifyTaintCrossBoundary(
     case 'exec':
       return 'high-privilege-mutation'
     case 'tool':
-      return isHighPrivilegeMutationTool(capArg) ? 'high-privilege-mutation' : null
+      return isHighPrivilegeMutationTool(capArg, opts) ? 'high-privilege-mutation' : null
     default:
       return null
   }

@@ -29,6 +29,7 @@ export interface McpServerStatusView {
   trust: McpTrustLevel
   state: McpServerRuntimeState
   tools: string[]
+  readOnlyTools?: string[]
   description?: string
   command?: string
   url?: string
@@ -46,6 +47,7 @@ export interface McpRuntimeSnapshot {
 export interface McpRuntimeHandle {
   snapshot(): McpRuntimeSnapshot
   toolNames(): string[]
+  isReadOnlyTool(toolName: string): boolean
   trustOfTool(toolName: string): { serverName: string; trust: McpTrustLevel; taintOnHit: boolean } | undefined
   dispose(): Promise<void>
 }
@@ -146,6 +148,18 @@ export async function attachManagedMcpServers(opts: {
     }
   }
 
+  // 汇总所有者显式声明的只读 MCP 工具，注册到 Authority 污点矩阵（fail-closed：未声明一律视为写变更）。
+  const readOnlyToolSet = new Set<string>()
+  for (const [serverName, meta] of serverMeta) {
+    if (meta.state !== 'connected') continue
+    const prefix = `mcp__${serverName}__`
+    for (const raw of meta.entry.readOnlyTools ?? []) {
+      const fullName = raw.startsWith(prefix) ? raw : `${prefix}${raw}`
+      readOnlyToolSet.add(fullName)
+    }
+  }
+  opts.authority.setReadOnlyMcpTools(readOnlyToolSet)
+
   // 对显式声明 `taintOnHit: true` 且 `trust === 'external'` 的 MCP Server，在工具返回后打 external 污点。
   const events = (opts.ctx as unknown as {
     events?: { on(name: string, fn: (exec: unknown, result: unknown) => void): () => void }
@@ -207,6 +221,7 @@ export async function attachManagedMcpServers(opts: {
         trust: entry.trust,
         state,
         tools,
+        ...(entry.readOnlyTools === undefined ? {} : { readOnlyTools: [...entry.readOnlyTools] }),
         ...(entry.description === undefined ? {} : { description: entry.description }),
         ...(entry.command === undefined ? {} : { command: entry.command }),
         ...(entry.url === undefined ? {} : { url: entry.url }),
@@ -233,14 +248,21 @@ export async function attachManagedMcpServers(opts: {
       .sort()
   }
 
+  function isReadOnlyTool(toolName: string): boolean {
+    return readOnlyToolSet.has(toolName.trim())
+  }
+
   let disposed = false
   return {
     snapshot,
     toolNames,
+    isReadOnlyTool,
     trustOfTool,
     async dispose(): Promise<void> {
       if (disposed) return
       disposed = true
+      readOnlyToolSet.clear()
+      try { opts.authority.setReadOnlyMcpTools([]) } catch { /* ignore */ }
       try { offTaintHook?.() } catch { /* ignore */ }
       for (let i = forks.length - 1; i >= 0; i -= 1) {
         try {

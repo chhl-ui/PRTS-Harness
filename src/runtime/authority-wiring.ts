@@ -145,7 +145,11 @@ function guardedCapabilitiesFor(
   sessionCwd?: string,
 ): string[] {
   const tainted = sessionId !== '' && authority.isSessionTainted(sessionId)
-  return classify(toolName, args, sessionCwd === undefined ? undefined : { cwd: sessionCwd }).filter((c) => {
+  const classifyOpts = {
+    ...(sessionCwd === undefined ? {} : { cwd: sessionCwd }),
+    isReadOnlyMcpTool: (name: string) => authority.isReadOnlyMcpTool(name),
+  }
+  return classify(toolName, args, classifyOpts).filter((c) => {
     if (isGuardedCapability(c)) return true
     return tainted && c.startsWith('tool:') && isHighPrivilegeMutationTool(c.slice('tool:'.length))
   })

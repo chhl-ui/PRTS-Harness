@@ -95,18 +95,16 @@ export function createSessionTools(tools: ToolRegistry, deps: SessionToolDeps = 
   register({
     name: 'prts_session_recall',
     description:
-      '回看历史会话。'
-      + '不给 sessionId 时列出有过对话的会话目录（支持 fromDate/toDate 按日期过滤）；'
-      + '给了 sessionId 返回该会话原文，并支持 aroundTurnIndex + radius 直接展开长会话任意位置的邻域上下文。',
+      '回看历史会话：省略 sessionId 列目录（支持 fromDate/toDate）；传入 sessionId 读原文，配合 aroundTurnIndex+radius 展开长会话邻域。',
     parameters: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: '要读的会话 id；省略则只列目录' },
-        aroundTurnIndex: { type: 'integer', description: '长会话邻域回读中心轮次编号（配合 sessionId 使用）' },
-        radius: { type: 'integer', description: '邻域半径（默认 6，上限 20），返回 [aroundTurnIndex-radius, aroundTurnIndex+radius]' },
-        fromDate: { type: 'string', description: '目录模式起始日期（ISO 如 2026-11-01）' },
-        toDate: { type: 'string', description: '目录模式结束日期（ISO 如 2026-11-30）' },
-        limit: { type: 'integer', description: '读轮数上限（默认 40）或目录条数上限（默认 20）' },
+        sessionId: { type: 'string', description: '会话 id；省略列目录' },
+        aroundTurnIndex: { type: 'integer', description: '邻域回读中心轮次' },
+        radius: { type: 'integer', description: '邻域半径（默认 6，上限 20）' },
+        fromDate: { type: 'string', description: '目录起始日期（ISO）' },
+        toDate: { type: 'string', description: '目录结束日期（ISO）' },
+        limit: { type: 'integer', description: '轮数上限（默认 40）或目录条数（默认 20）' },
       },
       additionalProperties: false,
     },

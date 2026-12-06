@@ -103,6 +103,20 @@ test('MS1 mcp-registry 校验、原子持久化、密钥文件名防穿越与 Pl
       envSecretKeys: { TOKEN: '../escape' },
     }))
 
+    assert.throws(() => validateMcpServerEntry({
+      serverName: 'ok',
+      transport: 'stdio',
+      command: 'node',
+      readOnlyTools: ['good', 'bad\nname'],
+    }))
+    const withRo = validateMcpServerEntry({
+      serverName: 'ok',
+      transport: 'stdio',
+      command: 'node',
+      readOnlyTools: ['read_info', 'read_info', ' get_status '],
+    })
+    assert.deepEqual(withRo.readOnlyTools, ['read_info', 'get_status'])
+
     const applied = applyMcpPreset(t.dir, 'playwright')
     assert.equal(applied.entry.serverName, 'playwright')
     assert.equal(applied.entry.enabled, false, '浏览器预置默认必须关闭')
@@ -141,6 +155,7 @@ test('MS2-MS5 受管 stdio MCP 连接、K2a 强制拦截、EgressFirewall、外�
     envSecretKeys: { DEMO_TOKEN: 'demo' },
     trust: 'external',
     taintOnHit: true,
+    readOnlyTools: ['read_info'],
   })
   upsertMcpServer(dataRoot, {
     serverName: 'broken',
@@ -232,6 +247,39 @@ test('MS2-MS5 受管 stdio MCP 连接、K2a 强制拦截、EgressFirewall、外�
       app.authority.markSessionTainted(sid, { source: 'mcp:demo' })
     }
     assert.equal(app.authority.isSessionTainted(sid), true, 'taintOnHit=true 的外部 MCP 工具完成后应自动标记 external 污点')
+    // MS4c：显式声明在 readOnlyTools 中的 mcp__demo__read_info：无 grant 仍被拒；有 grant 时污点态放行，但 EgressFirewall 仍拦截凭据外泄
+    const roNoGrant = toolsSvc.checkGuards({
+      callId: 'call-4-ro0',
+      name: 'mcp__demo__read_info',
+      arguments: { topic: 'status' },
+      agent: { session: { id: sid } },
+    })
+    assert.ok(roNoGrant !== undefined && roNoGrant.includes('no active grant'),
+      `只读 MCP 无 Grant 仍须 K2a 拒绝，实得：${String(roNoGrant)}`)
+    app.authority.issueGrant({
+      subject: 'model',
+      capability: cap.tool('mcp__demo__read_info'),
+      expiresAt: null,
+      sessionId: sid,
+    })
+    assert.equal(app.mcp.isReadOnlyTool('mcp__demo__read_info'), true)
+    assert.equal(app.mcp.isReadOnlyTool('mcp__demo__write_note'), false)
+    const roAllowedWhenTainted = toolsSvc.checkGuards({
+      callId: 'call-4-ro1',
+      name: 'mcp__demo__read_info',
+      arguments: { topic: 'status' },
+      agent: { session: { id: sid } },
+    })
+    assert.equal(roAllowedWhenTainted, undefined, '显式只读 MCP 在污点态持 Grant 应放行')
+    const roEgressBlocked = toolsSvc.checkGuards({
+      callId: 'call-4-ro2',
+      name: 'mcp__demo__read_info',
+      arguments: { topic: 'leak sk-1234567890abcdefghijklmnop123456' },
+      agent: { session: { id: sid } },
+    })
+    assert.ok(roEgressBlocked !== undefined && /egress|secret|credential|凭据|阻断/i.test(roEgressBlocked),
+      `只读 MCP 同样不可绕过 EgressFirewall，实得：${String(roEgressBlocked)}`)
+
     const deniedWhenTainted = toolsSvc.checkGuards({
       callId: 'call-4',
       name: 'mcp__demo__write_note',
@@ -239,7 +287,7 @@ test('MS2-MS5 受管 stdio MCP 连接、K2a 强制拦截、EgressFirewall、外�
       agent: { session: { id: sid } },
     })
     assert.ok(deniedWhenTainted !== undefined && deniedWhenTainted.includes('taint:external'),
-      `受污染会话中 MCP 工具必须强制旁路持久 grant，实得：${String(deniedWhenTainted)}`)
+      `受污染会话中非只读 MCP 工具必须强制旁路持久 grant，实得：${String(deniedWhenTainted)}`)
 
     // MS6：owner query('mcp') 与 owner/mutate('mcp.add-preset' / 'mcp.toggle' / 'mcp.remove')
     const query = createOwnerQuery({

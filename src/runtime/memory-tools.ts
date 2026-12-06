@@ -123,43 +123,38 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
   register({
     name: 'prts_memory_recall',
     description:
-      '检索长期记忆：过去对话的原文片段、事实、时间线、世界状态演进与观察日志。'
-      + '当问题涉及「之前 / 上次 / 曾经 / 一共多少 / 合计多少钱 / 我一向」或「推荐 / 建议 / 要不要买 / 怎么选 / 适合我」等个性化问题时使用。'
-      + '默认优先用 mode="search" 查原文与事实；需要核对状态历史或时间线时再切 mode="world_state"/"timeline"/"observations"，'
-      + '命中长会话后可用 prts_session_recall(sessionId, aroundTurnIndex) 核对前后原话。'
-      + '注意：① 计数、求和与多事件汇总类问题必须换用不同具体子类关键词多次交叉检索并核对原文，避免漏项；'
-      + '② 推荐、建议与决策类问题必须先检索用户已有装备/工具/通行证/预算原则与过往偏好原话，若首轮只命中泛化背景（未命中具体已有物品或偏好约束），须换具体子词再补查 1–2 次后再给个性化建议，禁止未查全就放弃检索或编造内容。',
+      '检索长期记忆（对话原文、事实、时间线、状态演进、观察日志）。默认 mode="search"，核对状态/时间线再切其他模式；长会话用 prts_session_recall(sessionId, aroundTurnIndex) 回读原文。计数/求和/多事件汇总须换子词多次交叉查；推荐/决策类先查已有物品、预算与偏好原话，首轮泛化则换具体子词补查，禁止未查全就编造。',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: '检索词，用问题里的关键实体或话题（mode=search 时必填；其他模式可省略并改用 entity/fromDate）',
+          description: '检索词（mode=search 必填；其他模式可改用 entity/fromDate）',
         },
         mode: {
           type: 'string',
           enum: ['search', 'timeline', 'world_state', 'observations'],
-          description: '检索视图：search（默认综合检索）、timeline（时间线事件）、world_state（当前与历史状态槽）、observations（全量/归档观察日志）',
+          description: 'search（默认）/ timeline / world_state / observations',
         },
         entity: {
           type: 'string',
-          description: '精确锚定的实体或槽位名（如 Zemax、主力镜头），用于绕开分词噪声',
+          description: '精确实体或槽位名',
         },
         fromDate: {
           type: 'string',
-          description: '起始日期（ISO 如 2026-11-01），闭区间过滤',
+          description: '起始日期（ISO 闭区间）',
         },
         toDate: {
           type: 'string',
-          description: '结束日期（ISO 如 2026-11-30），闭区间过滤',
+          description: '结束日期（ISO 闭区间）',
         },
         includeHistory: {
           type: 'boolean',
-          description: '是否包含已退役/被取代的旧事实与旧状态（默认 false）',
+          description: '是否含已退役旧事实/旧状态（默认 false）',
         },
         limit: {
           type: 'integer',
-          description: `返回条数上限，1-${MAX_LIMIT}，默认 ${DEFAULT_LIMIT}。实际条数可能更少（内部分配 fact/turn 名额）`,
+          description: `条数上限 1-${MAX_LIMIT}（默认 ${DEFAULT_LIMIT}）`,
         },
       },
       required: ['query'],

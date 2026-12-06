@@ -155,24 +155,22 @@ export function createFanoutTools(
   reg({
     name: 'prts_fanout',
     description:
-      '免建账本任务的轻量并行专才扇出（最多 4 个子任务，支持 parallel / race 竞速）。'
-      + '可选专才：researcher（只读调研，本地优先）、analyst（数值脚本分析）、coder（隔离目录改码测试）、verifier（盲验）。'
-      + '仅主会话可用（深度=1），子会话污点会自动传染回父会话。',
+      '轻量并行专才扇出（≤4 子任务，支持 parallel/race；角色：researcher/analyst/coder/verifier；仅主会话可用）。',
     parameters: {
       type: 'object',
       properties: {
         mode: {
           type: 'string',
           enum: ['parallel', 'race'],
-          description: 'parallel=全部收集（默认）；race=首个有效完成即胜出并取消其余',
+          description: 'parallel（默认）或 race',
         },
         timeoutMs: {
           type: 'number',
-          description: '整批等待超时 ms（受父回合剩余时间裁剪）',
+          description: '总超时 ms',
         },
         tasks: {
           type: 'array',
-          description: '1..4 个并发子任务（自动按 profile+objective 去重）',
+          description: '1..4 个子任务',
           items: {
             type: 'object',
             properties: {

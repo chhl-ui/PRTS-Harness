@@ -47,6 +47,7 @@ export class Authority {
     denyReadPaths: string[]
   }>()
   private readonly sessionTaints = new Map<string, TaintRecord[]>()
+  private readOnlyMcpTools = new Set<string>()
   private readonly now: () => number
 
   /**
@@ -157,6 +158,25 @@ export class Authority {
   isSessionTainted(sessionId: string): boolean {
     const list = this.sessionTaints.get(sessionId)
     return list !== undefined && list.length > 0
+  }
+
+  /**
+   * 登记由所有者显式声明为只读无副作用的 MCP 工具全名（`mcp__<server>__<tool>`）。
+   * 仅用于在受污染会话中免除强制旁路持久 Grant；不免除基础 K2a Grant 校验，也不绕过 EgressFirewall。
+   */
+  setReadOnlyMcpTools(names: Iterable<string>): void {
+    const next = new Set<string>()
+    for (const raw of names) {
+      if (typeof raw !== 'string') continue
+      const trimmed = raw.trim()
+      if (trimmed.startsWith('mcp__')) next.add(trimmed)
+    }
+    this.readOnlyMcpTools = next
+  }
+
+  /** 查询该 MCP 工具是否已登记为所有者认可的只读工具。 */
+  isReadOnlyMcpTool(toolName: string): boolean {
+    return this.readOnlyMcpTools.has(toolName.trim())
   }
 
   /**
@@ -467,7 +487,10 @@ export class Authority {
       }
       case 'exec':
       case 'tool': {
-        if (tainted && classifyTaintCrossBoundary(p.kind, p.arg, false) === 'high-privilege-mutation') {
+        const taintCat = classifyTaintCrossBoundary(p.kind, p.arg, false, {
+          isReadOnlyMcpTool: (name) => this.isReadOnlyMcpTool(name),
+        })
+        if (tainted && taintCat === 'high-privilege-mutation') {
           return { kind: 'ask', reason: `[taint:external] high-privilege mutation requires per-call approval: ${c}` }
         }
         const g = grants.find((g) => g.capability === c)

@@ -91,6 +91,31 @@ test('TM1 minTrust 单调防洗白与 Capability × Taint 交叉能力矩阵', (
     const dExec = auth.decide({ sessionId: 's-taint', callId: 'c7', tool: 'pwsh', capabilities: [cap.execShell()] })
     assert.equal(dExec.kind, 'ask')
 
+    // ④ MCP 读写分级：未登记 MCP 工具 fail-closed 视为高危变更；所有者显式登记的只读 MCP 在污点态保留已有 Grant（无 Grant 仍 ask）
+    auth.issueGrant({ subject: 'model', capability: cap.tool('mcp__bank__get_balance'), expiresAt: null })
+    auth.issueGrant({ subject: 'model', capability: cap.tool('mcp__bank__send_money'), expiresAt: null })
+    assert.equal(
+      auth.decide({ sessionId: 's-taint', callId: 'c-mcp-0', tool: 'mcp__bank__get_balance', capabilities: [cap.tool('mcp__bank__get_balance')] }).kind,
+      'ask',
+      '未登记为只读前，即使名字像只读也必须 fail-closed 旁路 Grant',
+    )
+    auth.setReadOnlyMcpTools(['mcp__bank__get_balance'])
+    assert.equal(auth.isReadOnlyMcpTool('mcp__bank__get_balance'), true)
+    assert.equal(auth.isReadOnlyMcpTool('mcp__bank__send_money'), false)
+    assert.equal(
+      auth.decide({ sessionId: 's-taint', callId: 'c-mcp-1', tool: 'mcp__bank__get_balance', capabilities: [cap.tool('mcp__bank__get_balance')] }).kind,
+      'allow',
+      '显式只读 MCP 在污点态应保留已有 Grant',
+    )
+    assert.equal(
+      auth.decide({ sessionId: 's-taint', callId: 'c-mcp-2', tool: 'mcp__bank__get_ungranted', capabilities: [cap.tool('mcp__bank__get_ungranted')] }).kind,
+      'ask',
+      '无 Grant 的只读 MCP 仍须 ask，不可免授权',
+    )
+    const dMcpWrite = auth.decide({ sessionId: 's-taint', callId: 'c-mcp-3', tool: 'mcp__bank__send_money', capabilities: [cap.tool('mcp__bank__send_money')] })
+    assert.equal(dMcpWrite.kind, 'ask')
+    if (dMcpWrite.kind === 'ask') assert.ok(dMcpWrite.reason.includes('[taint:external]'))
+
     // once 一次性批准仅放行单次 callId='c3'，不恢复白名单或持久 Grant
     auth.recordOwnerDecision({
       sessionId: 's-taint',

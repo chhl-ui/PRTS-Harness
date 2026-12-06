@@ -14,7 +14,7 @@ export { AuthorityError } from './errors.ts'
 export { cap, parseCapability, capabilityKey } from './capability.ts'
 export { normalizePath, realpathBestEffort, isWithin, resolveWorkspacePath } from './paths.ts'
 export type { WorkspacePathBounds } from './paths.ts'
-export { classify, parseApplyPatchOps, type ApplyPatchOp } from './classify.ts'
+export { classify, parseApplyPatchOps, type ApplyPatchOp, type ClassifyOptions } from './classify.ts'
 export { isBlockedPrivateHost, blockedPrivateHostReason } from './net-guard.ts'
 export {
   HIGH_PRIVILEGE_TOOL_PREFIXES,
@@ -24,6 +24,7 @@ export {
   type TrustLevel,
   type TaintRecord,
   type TaintCrossBoundaryCategory,
+  type TaintClassifyOptions,
 } from './taint-matrix.ts'
 export { DEFAULT_READ_ONLY_SUBPATHS } from './types.ts'
 export type { AuthorityErrorCode } from './errors.ts'

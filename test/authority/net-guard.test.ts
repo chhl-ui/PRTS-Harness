@@ -55,10 +55,19 @@ test('K1c 白名单配 api.firecrawl.dev 后，两个联网工具都直接放行
   } finally { a.close(); t.cleanup() }
 })
 
-test('K1d 本地只读工具 prts_kb_search 不误判为 net:*，未知 *_search 仍走 net:*', () => {
+test('K1d 本地只读工具 prts_kb_search 不误判为 net:*，未知 *_search 仍走 net:*；显式只读 MCP 无 URL 走 tool:*，含 URL 仍走 net:<host>', () => {
   assert.deepEqual(classify('prts_kb_search', { query: 'singlet' }), [cap.tool('prts_kb_search')])
   assert.deepEqual(classify('prts_kb_read_chunk', { chunkId: 'kbdoc-1#c0' }), [cap.tool('prts_kb_read_chunk')])
   assert.deepEqual(classify('mcp_doc_search', { query: 'x' }), [cap.net('*')])
+  assert.deepEqual(classify('mcp__cal__search_events', { query: 'meeting' }), [cap.net('*')])
+  assert.deepEqual(
+    classify('mcp__cal__search_events', { query: 'meeting' }, { isReadOnlyMcpTool: (n) => n === 'mcp__cal__search_events' }),
+    [cap.tool('mcp__cal__search_events')],
+  )
+  assert.deepEqual(
+    classify('mcp__cal__search_events', { url: 'http://127.0.0.1/secret' }, { isReadOnlyMcpTool: (n) => n === 'mcp__cal__search_events' }),
+    [cap.net('127.0.0.1')],
+  )
 })
 
 test('K1e 学术检索工具 prts_academic_search 按参数静态映射到精确出站域名，绝不退化为 net:*', () => {
