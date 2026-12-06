@@ -1160,6 +1160,18 @@ export class MemoryStore {
    * - `occurred_at_ms` 为 NULL 的排最后（`COALESCE(..., 0) DESC`）——时间缺失
    *   不等于「很早」，但更不等于「刚刚」，排最后是唯一不撒谎的位置
    */
+  /** 返回指定会话最新写入的一条未删除 turn_id（供 prts_memory_recall 过滤当前提问自回声，保留同会话早期轮次）。 */
+  latestTurnIdOfSession(sessionId: string, scope = SCOPE): string | null {
+    if (sessionId.trim() === '') return null
+    const row = this.db.prepare(
+      `SELECT turn_id FROM mem_turns
+        WHERE scope = ? AND session_id = ? AND deleted_at_ms IS NULL
+        ORDER BY turn_index DESC, rowid DESC
+        LIMIT 1`,
+    ).get(scope, sessionId) as { turn_id?: string } | undefined
+    return typeof row?.turn_id === 'string' ? row.turn_id : null
+  }
+
   recentTurns(opts: {
     limit?: number
     sinceMs?: number
@@ -2134,6 +2146,7 @@ export class MemoryStore {
         .map(() => `(CASE WHEN b.body LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`)
         .join(' + ')
 
+      const hasFtsHits = ftsFacts.length > 0 || ftsTurns.length > 0
       const likeFacts = (this.db.prepare(
         `SELECT f.fact_id, f.provenance, f.origin, f.importance, f.recorded_at_ms, f.access_count, b.body,
                 (${factHitExpr}) AS hit_count
@@ -2158,7 +2171,7 @@ export class MemoryStore {
         id: r.fact_id,
         score: (1 + RECENCY_WEIGHT * recency(r.recorded_at_ms, nowMs))
           * (0.5 + rowImportance(r, nowMs))
-          * (1 + countHits(r.body, likeTokens)),
+          * (hasFtsHits ? 1 : 1 + countHits(r.body, likeTokens)),
         provenance: r.provenance,
         origin: r.origin,
         text: r.body ?? '',
@@ -2189,7 +2202,9 @@ export class MemoryStore {
       }>).map((r) => ({
         kind: 'turn' as const,
         id: r.turn_id,
-        score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs))) * (1 + countHits(r.body, likeTokens)) * temporalBoostFor(r.occurred_at_ms),
+        score: (1 + RECENCY_WEIGHT * (r.occurred_at_ms === null ? 0.5 : recency(r.occurred_at_ms, nowMs)))
+          * (hasFtsHits ? 1 : 1 + countHits(r.body, likeTokens))
+          * temporalBoostFor(r.occurred_at_ms),
         origin: r.origin,
         sessionId: r.session_id,
         turnIndex: r.turn_index,
@@ -2200,8 +2215,12 @@ export class MemoryStore {
         recallPath: 'like' as RecallPath,
       }))
 
-      rank(likeFacts, 'like')
-      rank(likeTurns, 'like')
+      // 当长词 FTS5 已命中时，对 2 字中文 LIKE 兜底降权（0.35）且不叠乘无界 countHits：
+      // 避免高频 2 字词（如「安装/设置」）在长文里重复出现把稀缺高 IDF 长词（如「iConnect」）挤出 top-K；
+      // 纯短词查询（FTS 无命中）保持原权重 1.0 与 countHits。
+      const likeWeight = hasFtsHits ? 0.35 : 1
+      rank(likeFacts, 'like', likeWeight)
+      rank(likeTurns, 'like', likeWeight)
     }
 
     // ---- 路 4：扩散激活（Wave 4）----

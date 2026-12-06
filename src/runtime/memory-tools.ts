@@ -310,9 +310,13 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
           if (emb !== undefined) queryVector = (await emb.embed([effectiveQuery]))[0]
         } catch { /* 嵌入失败降级纯字面检索，不吞工具的可用性 */ }
       }
-      // 有精排器时先扩池（limit*3）再重排截回；没有则维持原口径，一行不变。
+      // 有精排器或时间过滤时先扩池再截回；同会话存在最新提问时多取 1 条以抵消去自回声后的扣减。
+      const latestOwnTurnId = sid !== '' && typeof deps.store.latestTurnIdOfSession === 'function'
+        ? deps.store.latestTurnIdOfSession(sid)
+        : null
+      const selfEchoPad = latestOwnTurnId === null ? 0 : 1
       const pool = deps.reranker === undefined && fromMs === undefined && toMs === undefined
-        ? limit
+        ? Math.min(MAX_LIMIT + 1, limit + selfEchoPad)
         : Math.min(MAX_LIMIT * 3, limit * 3)
       const policyQuota = deps.policyQuota ?? 0
       const timelineQuota = deps.timelineQuota ?? 0
@@ -330,6 +334,10 @@ export function createMemoryTools(tools: ToolRegistry, deps: MemoryToolDeps): Me
         ...(personaScopes === undefined ? {} : { personaScopes }),
         ...(queryVector === undefined ? {} : { queryVector, semanticTopK: pool, semanticMinSim: deps.semanticMinSim ?? 0.25 }),
       })
+
+      if (latestOwnTurnId !== null) {
+        hits = hits.filter((h) => !(h.kind === 'turn' && h.id === latestOwnTurnId))
+      }
 
       if (fromMs !== undefined || toMs !== undefined) {
         hits = hits.filter((h) => {

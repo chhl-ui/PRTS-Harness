@@ -122,4 +122,60 @@ describe('prts_memory_recall structured modes (M3 冷层结构化翻查)', () =>
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('prts_memory_recall 过滤当前会话刚写入的最新提问（消除自回声），但保留同会话早期轮次与跨会话记忆', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prts-m3-selfecho-'))
+    const store = MemoryStore.open(join(dir, 'memory.sqlite'))
+    try {
+      const oldAnsId = store.recordTurn({
+        actor: 'system',
+        sessionId: 'sess-archive',
+        turnIndex: 0,
+        speaker: 'user',
+        occurredAtMs: Date.parse('2025-01-01T08:00:00Z'),
+        text: '王小明介绍智能办公工具 iConnect 只需要下载并配置基本信息。',
+      })
+      const earlierSameSessId = store.recordTurn({
+        actor: 'system',
+        sessionId: 'sess-live',
+        turnIndex: 1,
+        speaker: 'user',
+        occurredAtMs: Date.parse('2026-12-06T01:00:00Z'),
+        text: '我们刚才讨论了 iConnect 的架构约束：必须保留旧协议。',
+      })
+      const currentQuestionId = store.recordTurn({
+        actor: 'system',
+        sessionId: 'sess-live',
+        turnIndex: 2,
+        speaker: 'user',
+        occurredAtMs: Date.parse('2026-12-06T06:00:00Z'),
+        text: '请问 iConnect 的安装过程如何？',
+      })
+
+      let recallExec: ((args: unknown, exec?: unknown) => Promise<unknown>) | undefined
+      const tools = {
+        register(def: Record<string, unknown>) {
+          if (def.name === 'prts_memory_recall') recallExec = def.execute as (args: unknown, exec?: unknown) => Promise<unknown>
+          return () => {}
+        },
+      }
+      const handle = createMemoryTools(tools as never, { store })
+      assert.ok(recallExec)
+
+      const res = await recallExec(
+        { query: 'iConnect', limit: 8 },
+        { agent: { session: { id: 'sess-live' } } },
+      ) as { hits: Array<Record<string, unknown>> }
+      const hitIds = res.hits.map((h) => String(h.id))
+
+      assert.ok(!hitIds.includes(currentQuestionId), '不得把当前正在作答的最新提问自回声返回')
+      assert.ok(hitIds.includes(oldAnsId), '应命中跨会话历史答案')
+      assert.ok(hitIds.includes(earlierSameSessId), '同会话早期轮次（V1-08 长上下文）必须仍可召回')
+
+      handle.dispose()
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

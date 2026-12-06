@@ -195,3 +195,39 @@ test('H8 纯短词查询在 FTS 颗粒无收时仍走 LIKE 兜底（英文 2 字
     t.cleanup(m)
   }
 })
+
+test('H9 中英/长短混合查询：高区分度 FTS 长词（iConnect）不得被高频 2 字中文短词（安装/设置）的近期无关记录淹没', () => {
+  const t = makeTmp('prts-mem-hybrid-cjk-weight-')
+  const m = MemoryStore.open(t.db('memory.sqlite'))
+  try {
+    // 早期目标记录：命中稀缺长词 iConnect + 王小明（但不含「安装/设置」两个高频 2 字词，模拟标题/事件摘要）
+    const targetId = m.recordTurn({
+      actor: 'system',
+      sessionId: 'perltqa-0-dlg',
+      turnIndex: 0,
+      speaker: 'user',
+      occurredAtMs: Date.parse('2025-01-01T08:00:00Z'),
+      text: '【历史对话 王小明 / 1_6_1#18】王小明向李明介绍智能办公方案 iConnect，流程非常简单，下载后填些基本信息就行。',
+    })
+    // 10 条更晚近的无关人物记录，全部同时命中两个高频 2 字中文词「安装」「设置」
+    for (let i = 0; i < 10; i += 1) {
+      m.recordTurn({
+        actor: 'system',
+        sessionId: `perltqa-noise-${i}`,
+        turnIndex: 0,
+        speaker: 'user',
+        occurredAtMs: Date.parse(`2025-05-${String(10 + i).padStart(2, '0')}T08:00:00Z`),
+        text: `【历史对话 无关人物${i}】书房装修时重新安装灯具并设置北欧风格布局，还讨论了家居安装与参数设置。`,
+      })
+    }
+
+    const hits = m.search({ text: '王小明 iConnect 安装 设置', limit: 8 })
+    const top2Ids = hits.slice(0, 2).map((h) => h.id)
+    assert.ok(
+      top2Ids.includes(targetId),
+      `高区分度 FTS 命中应进入 top-2，实际 top-3: ${hits.slice(0, 3).map((h) => `${h.recallPath}:${h.text.slice(0, 24)}`).join(' | ')}`,
+    )
+  } finally {
+    t.cleanup(m)
+  }
+})
