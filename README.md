@@ -42,7 +42,7 @@ Node 24（本机实测 24.19.0）。持久化依赖 `node:sqlite`，低于 22.5 
 ```sh
 npm install
 npm run typecheck      # tsc -p .（strict + noEmit + erasableSyntaxOnly）
-npm test               # 分层测试运行器（scripts/run-tests.mjs）：367 个测试文件（1893 用例）
+npm test               # 分层测试运行器（scripts/run-tests.mjs）：367 个测试文件（1896 用例）
 npm run test:unit      # 仅跑 Tier 1 并行单元/集成套件（358 个文件，1842 用例）
 npm run test:os        # 仅跑 Tier 2 串行 OS/PTY/沙箱套件（9 个文件，51 用例，需避开嵌套 ConPTY）
 npm run verify:memory  # V1-17 检索回归：低于冻结基线即退出码 1（零容差）
