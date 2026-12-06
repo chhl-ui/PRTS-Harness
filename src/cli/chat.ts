@@ -192,6 +192,12 @@ export interface ChatDeps {
   /** 模型后端探活（`app.probeModelBackend`）；未提供时停滞提示只给通用文案。 */
   probeModelBackend?: () => Promise<ModelBackendStatus>
   /**
+   * 首轮之前等本地模型后端就绪（PRTS 刚拉起后端的加载窗口，实测 20–120s）。
+   * 只在会话内第一次发消息前调用一次；未提供时行为不变。
+   * 不就绪也**不拦这一轮**——调用方自己打提示，回合照发（否则模型晚起就永远发不出消息）。
+   */
+  awaitBackendReady?: () => Promise<{ ready: boolean; detail: string }>
+  /**
    * 本会话最近一次模型创建的 draft 任务（来自 startRuntime）。
    * 无参 /task-approve 靠它寻址——draft 不绑定会话，指针是唯一入口。
    * 未注入时 /task-approve 只接受显式 id，不崩。
@@ -305,6 +311,8 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
   let offApproval: (() => void) | undefined
   /** 本回合已写到终端的流式文本（跨 attempt 只增不减，用来判断要不要走日志兜底）。 */
   let streamed = ''
+  /** 首轮是否已等过本地后端就绪：只等一次，不给每轮加一次探测。 */
+  let backendWaitDone = false
   /** 当前 attempt 累积到的完整文本；换 attempt 即重置（重试会从头重发 delta）。 */
   let attemptText = ''
   /**
@@ -786,6 +794,15 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       if (costBlocked()) {
         deps.onIdle?.()
         continue
+      }
+      // 本地后端冷启动窗口：PRTS 刚拉起模型时先等它就绪，否则这一轮会挂到回合超时。
+      // 不就绪也照发——只打一行原因，把「还在加载」和「端点起不来」分开。
+      if (!backendWaitDone && deps.awaitBackendReady !== undefined) {
+        backendWaitDone = true
+        const backend = await deps.awaitBackendReady()
+        if (!backend.ready) {
+          deps.out(`[prts] 本地模型后端未就绪（${backend.detail}）；本轮可能等到回合超时。${NL}`)
+        }
       }
       streamed = ''
       attemptText = ''

@@ -1321,6 +1321,7 @@ async function wireBootedRuntime(params: {
     const delayedReprobe = attachDelayedModelReprobe({
       initialStatus: startupProbe,
       probe: modelProbe,
+      maxDurationMs: process.env.PRTS_LOCAL_BACKEND_STARTING === '1' ? 180_000 : 60_000,
       onReady: (st) => {
         const ctxNote = st.maxContext !== undefined ? `, n_ctx=${st.maxContext}` : ''
         console.error(`[prts] 本地模型后端延迟重探活已就绪（${st.baseUrl ?? 'local'}${ctxNote}）`)

@@ -311,7 +311,8 @@ test('CS4 owner-query model 与 owner-mutate model.effort / model.select：热�
       assert.equal(d.profile, 'deepseek')
       assert.equal(d.model, 'deepseek-chat')
       assert.equal(d.reasoningEffort, 'high')
-      assert.deepEqual(d.profiles.map((p) => p.id), ['deepseek', 'llama-qwen4-35b', 'llama-sage-q4', 'llama-sage-q8'])
+      // strata 已纳入可选预设（2026-12-05 接入本地 Strata 512K · q4_0 KV · MTP）。
+      assert.deepEqual(d.profiles.map((p) => p.id), ['deepseek', 'strata', 'llama-qwen4-35b', 'llama-sage-q4', 'llama-sage-q8'])
     }
 
     const mBad = await mutate({ type: 'owner/mutate', id: 'm-bad', op: 'model.effort', args: { effort: 'turbo' } })

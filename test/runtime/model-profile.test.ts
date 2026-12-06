@@ -50,7 +50,7 @@ test('MP3 写入后读回同一个预设（strata）', () => {
     const written = writeProfile(t.dir, 'strata')
     assert.equal(written.id, 'strata')
     assert.equal(written.baseUrl, 'http://127.0.0.1:8080')
-    assert.equal(written.model, 'qwen3.8-flash-next-iq3_xxs')
+    assert.equal(written.model, 'qwen4-35b-a3b-ud-q4_k_xl')
     assert.equal(readProfile(t.dir).id, 'strata')
   } finally { t.cleanup() }
 })
@@ -71,9 +71,9 @@ test('MP5 contextWindow 可在 profile 文件里覆盖（以实测为准）', ()
 
     // 非法的窗口值被忽略，回落预设默认——不能变成 0（0 会让装配预算归零）
     writeFileSync(join(t.dir, MODEL_PROFILE_FILE), JSON.stringify({ profile: 'strata', contextWindow: 0 }), 'utf8')
-    assert.equal(readProfile(t.dir).contextWindow, 131_072)
+    assert.equal(readProfile(t.dir).contextWindow, 524_288)
     writeFileSync(join(t.dir, MODEL_PROFILE_FILE), JSON.stringify({ profile: 'strata', contextWindow: -5 }), 'utf8')
-    assert.equal(readProfile(t.dir).contextWindow, 131_072)
+    assert.equal(readProfile(t.dir).contextWindow, 524_288)
   } finally { t.cleanup() }
 })
 
@@ -101,8 +101,8 @@ test('MP7 profileEnv：官方清空本地专属变量，本地设齐四个', () 
     const local = profileEnv(resolveProfile('strata'))
     assert.equal(local.DEEPSEEK_BASE_URL, 'http://127.0.0.1:8080')
     assert.equal(local.DEEPSEEK_API_KEY, 'strata-local')
-    assert.equal(local.PRTS_LLM_MODEL, 'qwen3.8-flash-next-iq3_xxs')
-    assert.equal(local.DSH_CONTEXT_WINDOW, '131072')
+    assert.equal(local.PRTS_LLM_MODEL, 'qwen4-35b-a3b-ud-q4_k_xl')
+    assert.equal(local.DSH_CONTEXT_WINDOW, '524288')
   } finally { t.cleanup() }
 })
 
@@ -158,7 +158,7 @@ test('MP10 llama-sage-q4 / llama-sage-q8 读写、env 映射与 localFallback ta
   } finally { t.cleanup() }
 })
 
-test('MP11 DEFAULT_LOCAL_FALLBACK 默认目标预设不得指向已退役的 strata，应指向可选本地主力 llama-qwen4-35b', () => {
+test('MP11 DEFAULT_LOCAL_FALLBACK 目标是可选本地主力 llama-qwen4-35b', () => {
   const selectableIds = listSelectableProfiles().map((p) => p.id)
   assert.equal(DEFAULT_LOCAL_FALLBACK.targetProfile, 'llama-qwen4-35b')
   assert.ok(

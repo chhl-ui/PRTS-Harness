@@ -15,6 +15,7 @@ import { startRuntime } from '../runtime/start.ts'
 import { runChat, describeOpenTasks } from './chat.ts'
 import { buildOwnerChatDeps } from './owner-chat-deps.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
+import { ensureLocalBackend, ensureAndWaitForLocalBackend } from '../runtime/local-backend.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
 const workspace = process.env.PRTS_WORKSPACE
@@ -28,8 +29,26 @@ if (!dataRoot || !workspace || !configPath) {
 // 跑的是 `npm run chat`（本文件）——桌面/`/model` 切到 Strata 后，.cmd 仍打官方端点。
 // 没有 profile 文件时不接管，手动 env 仍然有效。
 const activeProfile = applyProfileEnv(dataRoot)
+/** 首轮等就绪的入口：只在刚拉起（或另一活实例正在拉起）时提供，否则首轮不额外探测。 */
+let awaitBackendReady: (() => Promise<{ ready: boolean; detail: string }>) | undefined
 if (activeProfile !== undefined) {
   console.error(`prts chat — 模型：${activeProfile.label}（窗口 ${activeProfile.contextWindow}）`)
+  const lockPath = join(dataRoot, 'local-backend.start.lock')
+  const ensured = await ensureLocalBackend(activeProfile, {
+    lockPath,
+    log: (line) => console.error(line),
+  })
+  if (ensured.action === 'started' || ensured.action === 'starting') {
+    process.env.PRTS_LOCAL_BACKEND_STARTING = '1'
+    console.error(`prts chat — ${ensured.action === 'started' ? '已拉起本地模型后端' : '本地模型后端正由另一实例拉起'}（加载约 20–120s；首条消息会等它就绪；PRTS 退出时模型随之停止）`)
+  }
+  if (activeProfile.startCommand !== undefined && activeProfile.startCommand.length > 0 && activeProfile.baseUrl !== '') {
+    const profile = activeProfile
+    awaitBackendReady = () => ensureAndWaitForLocalBackend(profile, {
+      lockPath,
+      log: (line) => console.error(line),
+    })
+  }
 }
 
 // 密钥来源按「被随手读到的门槛」排序：凭据管理器 → 环境变量（读到即清除）→ 文件。
@@ -105,6 +124,7 @@ try {
     // `/dispatch` 的分派参数与 chat-serve 同一取法：跟随 PRTS_LLM_MODEL。
     provider: 'deepseek-official',
     model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+    ...(awaitBackendReady === undefined ? {} : { awaitBackendReady }),
     // 回合结束先换行再打提示符，保证提示符另起一行（流式文本本身不带尾换行）。
     onIdle: () => process.stdout.write('\nprts> '),
     // T1-a：会话结束自动蒸馏（默认开；PRTS_DISTILL_ON_EXIT=0 关）。

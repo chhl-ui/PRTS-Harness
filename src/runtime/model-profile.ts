@@ -1,5 +1,5 @@
 /**
- * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」「本地 Strata（128K 工作窗口）」与
+ * 模型后端 profile：桌面端在「DeepSeek 官方（1M）」「本地 Strata · Qwen4（512K）」与
  * 「本地 llama.cpp · Sage-A1.5（Q4 128K / Q8 128K）」之间选。
  *
  * 为什么是「切 profile + 重启」而不是热切：`dsh-llm-deepseek-api-key` 把 provider id
@@ -24,15 +24,21 @@ export interface ModelProfile {
   keyFile: string
   /** 本地后端不校验真 key，写一个占位值即可；`''` 表示不设。 */
   placeholderKey: string
+  /**
+   * 本地后端的启动 argv：PRTS 启动时若 `baseUrl` 不可达，就派生它把模型拉起来。
+   * 只有代码内固定的值（不接受模型/用户拼接）；官方与手动管理的预设不设。
+   */
+  startCommand?: readonly string[]
 }
 
 /**
  * 模型后端预设列表。
  *
- * - **Strata 的 131072 是 2026-11-14 实测决定的「工作窗口」**：引擎容量是 262144
- *   （`--max-context` 与 `/health` 的 `max_context` 同值），但本机多轮在 66K 级 prompt 上
- *   停滞并触发过三次 0x116。当天按博士决定取 128K、只做**一次**分级真机试用：短请求、
- *   44.8k 冷预填、多轮从 44k 涨到 127,188 token，全部通过后才定这个值。
+ * - **Strata · Qwen4 的 524288 是 2026-12-05 实测决定的「工作窗口」**：
+ *   `shapes/q4_lite 0.1.74` + `packs/qwen4-35b-a3b-ud-q4_k_xl`，`--kv q4_0` +
+ *   `--kv-resident 32768` + `--vram-reserve-mib 1024` + `--ple-io direct` + MTP；
+ *   498K token 冷预填 152 s、针命中，KV 常驻 RAM 2.81 GiB、显存空闲 1109 MiB。
+ *   启动：`strata serve --profile C:\local-llm\strata-qwen4-512k.json`。
  * - **llama-qwen4-35b**：本机 `llama.cpp b12977 (CUDA 13.5)` + `Qwen4-35B-A3B UD-Q4_K_XL`
  *   动态 GPU MoE 专家缓存（`-cmoe --moe-cache-mib 5500`）+ `DFlash2 Q8_0` 投机草稿 + PLE 查表卸载预设
  *   （对应 `C:\local-llm\start-llama-qwen4-35b.cmd`，默认 `18080` 端口，256K + `q8_0` KV 主力档；草稿缺失自动回退 `draft-mtp`）。
@@ -54,12 +60,19 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
   },
   {
     id: 'strata',
-    label: '本地 Strata（128K 工作窗口）',
+    label: '本地 Strata · Qwen4-35B-A3B（512K · q4_0 KV · MTP）',
     baseUrl: 'http://127.0.0.1:8080',
-    model: 'qwen3.8-flash-next-iq3_xxs',
-    contextWindow: 131_072,
+    model: 'qwen4-35b-a3b-ud-q4_k_xl',
+    contextWindow: 524_288,
     keyFile: '',
     placeholderKey: 'strata-local',
+    startCommand: [
+      'C:\\Users\\Administrator\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
+      'serve',
+      '--profile',
+      'C:\\local-llm\\strata-qwen4-512k.json',
+      '--quiet',
+    ],
   },
   {
     id: 'llama-qwen4-35b',
@@ -69,6 +82,7 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     contextWindow: 262_144,
     keyFile: '',
     placeholderKey: 'llama-local',
+    startCommand: ['C:\\local-llm\\start-llama-qwen4-35b.cmd'],
   },
   {
     id: 'llama-sage-q4',
@@ -78,6 +92,7 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'llama-local',
+    startCommand: ['C:\\local-llm\\start-llama-sage-q4.cmd'],
   },
   {
     id: 'llama-sage-q8',
@@ -87,6 +102,7 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     contextWindow: 131_072,
     keyFile: '',
     placeholderKey: 'llama-local',
+    startCommand: ['C:\\local-llm\\start-llama-sage-q8.cmd'],
   },
 ]
 
@@ -123,11 +139,11 @@ export function listProfiles(): readonly ModelProfile[] {
 }
 
 /**
- * 可在工作台与 `/model` 列表里展示的模型预设：已退役的 `strata` 不再列出，
- * 但保留 `MODEL_PROFILES` / `resolveProfile('strata')` 以兼容既有配置与测试。
+ * 可在工作台与 `/model` 列表里展示的模型预设：2026-12-05 起 Strata · Qwen4（512K）
+ * 重新纳入可选；`resolveProfile('strata')` 的兼容语义不变。
  */
 export function listSelectableProfiles(): readonly ModelProfile[] {
-  return MODEL_PROFILES.filter((p) => p.id !== 'strata')
+  return MODEL_PROFILES
 }
 
 /** 按 id 取预设；未知/非字符串一律回落默认，不抛。 */

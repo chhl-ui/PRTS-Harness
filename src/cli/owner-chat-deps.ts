@@ -102,12 +102,18 @@ export interface OwnerChatDepsInput {
   onSessionEnd?: (sessionId: string) => Promise<void> | void
   /** T1-a `/new` 或归档切走旧会话时的钩子；未传且 `app.distillSessionCards` 存在时自动绑定。 */
   onSessionRollover?: (endedSessionId: string) => Promise<void> | void
+  /**
+   * 首轮之前等本地模型后端就绪（入口在自动拉起后端时提供）。
+   * 两侧入口同源：chat-serve 与 chat-main 都从 `waitForLocalBackend` 取。
+   */
+  awaitBackendReady?: () => Promise<{ ready: boolean; detail: string }>
 }
 
 export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
   const {
     app, out, term, lines, sessionId, workspace, dataRoot, provider, model,
     onIdle, onSessionChange, onExternalSwitchRegister, switchPersonaChannel, onSessionEnd, onSessionRollover,
+    awaitBackendReady,
   } = input
   const resolvedRollover = onSessionRollover ?? (
     app.distillSessionCards === undefined
@@ -144,6 +150,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     // 后端探活也走这一处：chat.ts 的停滞提示与启动自检必须是同一口径，
     // 两处各建一个探针会给出互相矛盾的结论（一边说可达、一边说没起）。
     probeModelBackend: app.probeModelBackend,
+    ...(awaitBackendReady === undefined ? {} : { awaitBackendReady }),
     dbPath: app.dbPath,
     authority: app.authority,
     approvalBridge: app.approvalBridge,

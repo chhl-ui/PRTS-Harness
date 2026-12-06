@@ -41,6 +41,7 @@ import { createOwnerMutate, type OwnerMutateAgentRegistry } from '../runtime/own
 import { createPersonaChannelManager, type ChannelAgentLike, type ChannelAgentRegistryLike } from '../runtime/persona-channels.ts'
 import type { QueryAgentRegistry } from '../runtime/owner-query.ts'
 import { applyProfileEnv } from '../runtime/model-profile.ts'
+import { ensureLocalBackend, ensureAndWaitForLocalBackend } from '../runtime/local-backend.ts'
 import { installServeFileLogger } from '../runtime/serve-log.ts'
 
 const dataRoot = process.env.PRTS_DATA_ROOT
@@ -82,8 +83,34 @@ const serveLogger = installServeFileLogger({ dataRoot, attachConsoleError: true 
 // 模型后端 profile（桌面端可切）：**只在 profile 文件存在时**接管环境变量。
 // 手动调试（`DEEPSEEK_BASE_URL=... node src/cli/chat-serve.ts`）不会被默认预设默默覆盖。
 const activeProfile = applyProfileEnv(dataRoot)
+/** 首轮等就绪的入口：只在刚拉起（或另一活实例正在拉起）时提供，否则首轮不额外探测。 */
+let awaitBackendReady: (() => Promise<{ ready: boolean; detail: string }>) | undefined
 if (activeProfile !== undefined) {
   console.error(`prts chat:serve — 模型：${activeProfile.label}（窗口 ${activeProfile.contextWindow}）`)
+  // 本地预设的自动拉起：端点不可达且 profile 配了 startCommand 时派生启动进程。
+  // 必须先于这里完成 connectControl（上方），且忘掉「已就绪」的情况（不重复拉起）。
+  // 后端在 PRTS 的 kill-on-close Job 内：PRTS 退出即随之停止（见 local-backend.ts 文件头）。
+  const lockPath = join(dataRoot, 'local-backend.start.lock')
+  const ensured = await ensureLocalBackend(activeProfile, {
+    lockPath,
+    log: (line) => console.error(line),
+  })
+  if (ensured.action === 'started' || ensured.action === 'starting') {
+    // 启动自检那句「模型后端不可达…发消息会一直等到回合超时」在这里是误导（我们自己刚拉起，
+    // 正在加载），让 preflight 改打「加载中」。
+    process.env.PRTS_LOCAL_BACKEND_STARTING = '1'
+    console.error(`prts chat:serve — ${ensured.action === 'started' ? '已拉起本地模型后端' : '本地模型后端正由另一实例拉起'}（加载约 20–120s；首条消息会等它就绪；PRTS 退出时模型随之停止）`)
+  }
+  if (activeProfile.startCommand !== undefined && activeProfile.startCommand.length > 0 && activeProfile.baseUrl !== '') {
+    const profile = activeProfile
+    awaitBackendReady = () => ensureAndWaitForLocalBackend(profile, {
+      lockPath,
+      log: (line) => {
+        console.error(line)
+        term.pushHostOutput(line + '\n')
+      },
+    })
+  }
 }
 
 const loaded = loadApiKey({
@@ -296,6 +323,7 @@ try {
       // PRTS_LLM_MODEL，不硬编码官方模型名。
       provider: 'deepseek-official',
       model: process.env.PRTS_LLM_MODEL ?? 'deepseek-chat',
+      ...(awaitBackendReady === undefined ? {} : { awaitBackendReady }),
       // 只读查询的 boundTaskId 与频道槽位要跟着当前会话走。
       onSessionChange: (id) => {
         currentSessionId = id

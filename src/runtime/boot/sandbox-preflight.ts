@@ -241,7 +241,17 @@ export async function runBootPreflight(o: BootPreflightOptions): Promise<BootPre
   const modelProbe = (): Promise<ModelBackendStatus> => probeModelBackend()
   const startupProbe = await modelProbe()
   const probeWarning = startupProbeWarning(startupProbe)
-  if (probeWarning !== null) console.error(probeWarning)
+  // 入口刚自动拉起本地后端时（PRTS_LOCAL_BACKEND_STARTING=1），「不可达」是**加载中**而不是
+  // 「端点没起」：那句「发消息会一直等到回合超时 / 修复：启动该端点」会把博士引到错误的动作上
+  // （2026-12-05 实测：模型 19s 后就绪，但启动日志只留下这条警告，用户据此判断「模型根本没被拉起」）。
+  if (process.env.PRTS_LOCAL_BACKEND_STARTING === '1' && !startupProbe.skipped && !startupProbe.ok) {
+    console.error(
+      `[prts] 本地模型后端加载中（${startupProbe.baseUrl ?? 'local'}，已由 PRTS 拉起）：`
+      + '就绪前发出的第一条消息会等它加载完成；PRTS 退出时模型随之停止。',
+    )
+  } else if (probeWarning !== null) {
+    console.error(probeWarning)
+  }
 
   const windowClamp = clampContextWindow(Number(process.env.DSH_CONTEXT_WINDOW ?? '1000000'), startupProbe)
   if (windowClamp.note !== null) {

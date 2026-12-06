@@ -229,7 +229,16 @@ test('MP7 运行时启动时探一次并暴露同一个探针（源码守卫）'
   const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
   const preflight = readFileSync(fileURLToPath(new URL('../../src/runtime/boot/sandbox-preflight.ts', import.meta.url)), 'utf8')
   assert.match(preflight, /await modelProbe\(\)/, '启动必须真的探一次')
-  assert.match(preflight, /if \(probeWarning !== null\) console\.error\(probeWarning\)/)
+  assert.match(
+    preflight,
+    /else if \(probeWarning !== null\) \{\s*console\.error\(probeWarning\)/,
+    '不可达仍要打警告（刚自动拉起后端的加载窗口除外）',
+  )
+  assert.match(
+    preflight,
+    /PRTS_LOCAL_BACKEND_STARTING/,
+    'PRTS 自己刚拉起后端时不能打「端点没起 / 去启动它」那句——那是加载中',
+  )
   assert.match(start, /probeModelBackend: modelProbe/, 'chat 的停滞提示要复用同一个探针')
 })
 
