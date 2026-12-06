@@ -24,7 +24,7 @@
 
 - **费用双账户（V1-16）**：`cost.sqlite` 分 `model`（流式 usage chunk）与 `consolidation`（`withGenerationCost` 包裹摘要工具与巩固调度器，使用 `PRTS_PRICE_CONSOLIDATION_*`）。`CostBucket` 单列 `cacheReadTokens` / `cacheWriteTokens`，不估算未回报 usage。
 - **费用闸门（`src/cost/gate.ts`）**：仅显式配置 `PRTS_COST_CAP_USD` 时启用；消费点在 `chat.ts` `followup` 前与 `attachWakeClock` `canSpend`。费用库故障时**放行 + 告警**（观测账故障不阻断对话，区别于 K2a fail-closed）。混合路由与自动进化另有月度硬上限 `$5.00`（`DEFAULT_HYBRID_MONTHLY_CAP_USD = 5`、`DEFAULT_EVOLUTION_MONTHLY_CAP_USD = 5`）。
-- **模型后端探活（`src/runtime/model-probe.ts`）**：仅探显式配置的本地/自定义 `DEEPSEEK_BASE_URL`；沿 `cause` / `AggregateError.errors` 取根因；启动探一次（不阻断），停滞（`PRTS_TURN_PROGRESS_MS` 默认 20s）时再探一次区分「后端未起」与「正在生成」。
+- **模型后端探活（`src/runtime/model-probe.ts`）**：仅探显式配置的本地/自定义 `DEEPSEEK_BASE_URL`；沿 `cause` / `AggregateError.errors` 取根因；启动探一次（不阻断），冷启动未就绪时由 `attachDelayedModelReprobe` 异步轮询至就绪，运行期由 `attachModelBackendHeartbeat` 每 `15s`（`PRTS_BACKEND_HEARTBEAT_MS`，`0`/`off` 可关）轻量心跳，连续 `2` 次失败（`PRTS_BACKEND_HEARTBEAT_FAILURES`）判定 `up → down` 并推送告警/状态补丁（空闲期只告警不偷偷重拉占显存，`chat.ts` 在下一轮发消息前按需重触发 `awaitBackendReady`），停滞（`PRTS_TURN_PROGRESS_MS` 默认 20s）时再探一次区分「后端未起」与「正在生成」。
 - **会话日志保留（`src/runtime/session-retention.ts`）**：**只提示、不自动删**。`/sessions` 汇总过期（默认 30 天，按 `session.v4.jsonl` mtime 判，live 永不参与），`/sessions prune [--yes]` 经 `purgeSessions` 写锁复核后删除。
 - **「惦记着的事」阈值**：保持 `DEFAULT_FACT_MIN_IMPORTANCE = 0.6` 不变；`/clock` 通过 `resolveFactMinImportance()` 与 `MemoryStore.factImportanceStats` 输出可观测统计，区分「没事可惦记」与「阈值够不着」。
 
