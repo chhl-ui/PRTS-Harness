@@ -185,3 +185,40 @@ test('MA3b 哨兵阈值：Tier1 漂移/装配裁剪升 critical，原 warn 口�
   const drift = r.alerts.find((a) => a.metric === 'tier1-drift')!
   assert.equal(drift.severity, 'warn', '仅 1 个会话漂移仍为 warn')
 })
+
+test('MA4 antipattern 精准注入守卫：无近期错误且仅命中单个泛标签时不误注入；双标签命中或出现错误时正常注入', async () => {
+  const t = makeTmp('prts-ma-4-')
+  const graph = MetaAssetGraph.open(t.db('meta.sqlite'))
+  const handlers: Handler[] = []
+  let recentErrs: string[] = []
+  try {
+    const anti = activate(graph, proposal('内联脚本含多行字符串未做语法预检', ['error-recovery', 'multi-step-script', 'cross-check'], {
+      kind: 'antipattern',
+      summary: '在 pwsh 中执行 python -c 多行脚本时易触发 SyntaxError',
+    }), 'canary')
+    const inj = attachMetaAssetInjection(
+      { on: (_n: string, fn: Handler) => { handlers.push(fn); return () => {} } },
+      {
+        graph,
+        taskForSession: (sid) => ({ id: `task-${sid}`, title: sid === 's-doc' ? '整理会议纪要索引' : '运行脚本并交叉核对' }),
+        recentErrorTags: () => recentErrs,
+      },
+    )
+
+    // 1) 纯文档写作任务仅在文案中偶发出现 1 个泛标签（error/fail），且无真实工具错误 → 不应误注入 antipattern
+    const docMsg = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Create a searchable index.md of meeting notes and failed action items' }] }
+    await compose(handlers, { agent: { session: { id: 's-doc' } }, messages: [docMsg] }, { kind: 'enter', messages: [docMsg] })
+    assert.deepEqual(inj.injectedAssetIdsForTask('task-s-doc'), [], '无近期错误且仅 1 个泛标签重叠时禁止误注入 antipattern')
+
+    // 2) 同任务若发生真实工具错误 → 允许反例资产及时介入纠偏
+    recentErrs = ['SYNTAX_ERROR']
+    await compose(handlers, { agent: { session: { id: 's-doc-err' } }, messages: [docMsg] }, { kind: 'enter', messages: [docMsg] })
+    assert.deepEqual(inj.injectedAssetIdsForTask('task-s-doc-err'), [anti.id], '出现近期工具错误时应放行 antipattern')
+
+    // 3) 无错误但结构标签命中 >= 2（multi-step-script + cross-check）→ 精准命中，正常注入
+    recentErrs = []
+    const scriptMsg = { id: 'u3', role: 'user', content: [{ type: 'text', text: '写一个 python 脚本处理数据并交叉核对 verify 结果' }] }
+    await compose(handlers, { agent: { session: { id: 's-script' } }, messages: [scriptMsg] }, { kind: 'enter', messages: [scriptMsg] })
+    assert.deepEqual(inj.injectedAssetIdsForTask('task-s-script'), [anti.id], '双结构标签命中时应精准注入 antipattern')
+  } finally { t.cleanup(graph) }
+})

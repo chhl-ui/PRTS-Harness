@@ -165,12 +165,27 @@ export function attachMetaAssetInjection(
       if (tags.length === 0 && queryText.length < 6) return decision
       if (task === undefined && userText.length < 4) return decision
 
-      const hits = deps.graph.searchByStructure(tags, {
+      const queryTagSet = new Set(tags)
+      const hasRecentErrors = errors.length > 0
+      const rawHits = deps.graph.searchByStructure(tags, {
         phases: ['active', 'canary'],
         kinds: ['methodology', 'antipattern', 'skill'],
-        limit,
+        limit: Math.max(limit * 3, 6),
         ...(queryText === '' ? {} : { queryText }),
-      }).filter((h) => h.similarity >= minSimilarity)
+      })
+      const hits = rawHits.filter((h) => {
+        if (h.similarity < minSimilarity) return false
+        // 反例/纠偏类资产（antipattern）若带有多个结构标签，在尚未出现真实工具错误时，
+        // 要求至少命中 2 个结构标签，防止仅凭单个泛标签（分母小导致 Jaccard 虚高）误注入无关任务。
+        if (h.asset.kind === 'antipattern' && h.asset.structuralTags.length >= 2 && !hasRecentErrors) {
+          let tagOverlap = 0
+          for (const t of h.asset.structuralTags) {
+            if (queryTagSet.has(t)) tagOverlap += 1
+          }
+          if (tagOverlap < 2) return false
+        }
+        return true
+      }).slice(0, limit)
       if (hits.length === 0) return decision
 
       const sig = hits.map((h) => `${h.asset.id}@${h.asset.revision}`).join('|')
