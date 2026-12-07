@@ -48,6 +48,12 @@ export interface ModelProfile {
  * 它不是引擎上限：引擎上限由启动探针从 `/models` 的 `meta.n_ctx` 读取并 clamp
  * （`docs/strata-local-integration-2026-11-14.md`）；profile 文件仍可覆盖，以实测为准。
  */
+const DEFAULT_STRATA_CMD =
+  process.env.PRTS_STRATA_CMD?.trim() ||
+  (process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'Strata', 'terminal', 'current', 'bin', 'strata.cmd')
+    : 'strata.cmd')
+
 export const MODEL_PROFILES: readonly ModelProfile[] = [
   {
     id: 'deepseek',
@@ -67,7 +73,7 @@ export const MODEL_PROFILES: readonly ModelProfile[] = [
     keyFile: '',
     placeholderKey: 'strata-local',
     startCommand: [
-      'C:\\Users\\Administrator\\AppData\\Local\\Strata\\terminal\\current\\bin\\strata.cmd',
+      DEFAULT_STRATA_CMD,
       'serve',
       '--profile',
       'C:\\local-llm\\strata-qwen4-512k.json',

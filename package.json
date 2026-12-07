@@ -3,7 +3,12 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "PRTS 受保护核心：K1 任务账本（纯 TypeScript 库，node:sqlite 存储）",
+  "license": "Apache-2.0",
+  "description": "PRTS 受保护核心与运行时：任务账本、审计链、权限守卫、沙箱、记忆/人格/情感/演进机制（纯 TypeScript + node:sqlite）",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chhl-ui/PRTS-Harness.git"
+  },
   "scripts": {
     "chat": "node src/cli/chat-main.ts",
     "chat:serve": "node src/cli/chat-serve.ts",

@@ -3,10 +3,10 @@ rem PRTS owner terminal launcher (machine-local paths).
 rem Double-click this file, or run it from any terminal.
 rem If your directories differ, edit the three lines below.
 
-set "PRTS_DATA_ROOT=C:\prts-data"
-set "PRTS_WORKSPACE=C:\prts-workspace"
-set "PRTS_CONFIG=C:\prts-system\config\prts.yml"
-set "PRTS_SANDBOX_BACKEND=appcontainer"
+if not defined PRTS_DATA_ROOT set "PRTS_DATA_ROOT=C:\prts-data"
+if not defined PRTS_WORKSPACE set "PRTS_WORKSPACE=C:\prts-workspace"
+if not defined PRTS_CONFIG set "PRTS_CONFIG=%~dp0config\prts.yml"
+if not defined PRTS_SANDBOX_BACKEND set "PRTS_SANDBOX_BACKEND=appcontainer"
 if not defined PRTS_PRICE_INPUT_PER_M set "PRTS_PRICE_INPUT_PER_M=0.28"
 if not defined PRTS_PRICE_OUTPUT_PER_M set "PRTS_PRICE_OUTPUT_PER_M=0.42"
 if not defined PRTS_PRICE_CACHE_READ_PER_M set "PRTS_PRICE_CACHE_READ_PER_M=0.028"
@@ -22,7 +22,7 @@ if not exist "%PRTS_DATA_ROOT%\secrets\deepseek.key" (
   echo.
 )
 
-cd /d "C:\prts-system"
+cd /d "%~dp0"
 npm run chat
 
 echo.
