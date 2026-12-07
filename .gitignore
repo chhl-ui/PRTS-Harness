@@ -23,3 +23,5 @@ prototypes/
 # 各段工作交接：内部工作痕迹（本机路径、调试实录、未公开判据），只在本地保留
 docs/HANDOFF-*.md
 docs/handoffs/
+# 内部待办与进度记账：只在本地保留，不进公开仓库
+docs/TODO.md

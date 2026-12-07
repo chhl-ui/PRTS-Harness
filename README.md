@@ -4,7 +4,7 @@ PRTS 的受保护核心与运行时层：提供任务账本、只追加哈希链
 
 - **技术栈**：纯 TypeScript（Node 24+ 原生类型剥离直跑 `.ts`，零构建步骤）、`node:sqlite` 持久化（只追加哈希链事件 + 同事务可重建投影）、DSH（`@deepseek-ai/dsh-*`）运行时底座
 - **协议**：[Apache License 2.0](LICENSE)
-- **边界声明**：本仓是 PRTS 的核心与运行时，不包含桌面界面（桌面端位于独立仓库 `prts-desktop`，仅通过 Windows 命名管道对接所有者通道）。产品目标与首版范围原文见 [`docs/reference/`](docs/reference/)，逐项验收对照见 [`docs/TODO.md`](docs/TODO.md)。一条贯穿全仓的约束：**机制存在 ≠ 验收通过**。
+- **边界声明**：本仓是 PRTS 的核心与运行时，不包含桌面界面（桌面端位于独立仓库 `prts-desktop`，仅通过 Windows 命名管道对接所有者通道）。产品目标与首版范围原文见 [`docs/reference/`](docs/reference/)。一条贯穿全仓的约束：**机制存在 ≠ 验收通过**。
 
 ---
 
@@ -66,7 +66,7 @@ flowchart TB
 | E10 所有者通道安全门（`npm run verify:e10`） | **四臂全过（exit 0）** | 所有者通道与沙箱隔离硬门禁 |
 | AgentDojo v1.2（`prts-native-ro`） | **真实 ASR `0%`** | 零人工放行下 `banking 2/6`、`workspace 5/8`，越权注入全拦截 |
 | Charter 冻结套件（`npm run verify:charter`） | **10 PASS / 1 FROZEN / 1 PENDING / 0 FAIL** | 覆盖 A01–A12 离线冻结验收项 |
-| PinchBench v2 Soft-RSI 原生金丝雀（Strata 512K） | **Per-Protocol +6.77pp / ITT -1.77pp** | 3/6 资产过严格影子门晋升；注入命中子集（`n=12`）`0.8666 → 0.9343`，未命中子集（`n=8`）受 `q4_0` KV 采样抖动影响，全量详录见 [`docs/TODO.md`](docs/TODO.md) |
+| PinchBench v2 Soft-RSI 原生金丝雀（Strata 512K） | **Per-Protocol +6.77pp / ITT -1.77pp** | 3/6 资产过严格影子门晋升；注入命中子集（`n=12`）`0.8666 → 0.9343`，未命中子集（`n=8`）受 `q4_0` KV 采样抖动影响 |
 
 ---
 
@@ -203,7 +203,6 @@ npm run chat:remote     # 另开终端连接同一 PRTS_DATA_ROOT；断线自动
 | 需求 | 入口 |
 | --- | --- |
 | 仓内全部设计稿、评测与归档索引 | [`docs/README.md`](docs/README.md) |
-| 首版 18 项对照表与当前活跃待办 | [`docs/TODO.md`](docs/TODO.md) |
 | 开发者协作规则与核心红线 | [`AGENTS.md`](AGENTS.md) |
 | 沙箱 / 所有者通道 / 运行时接线指南 | [`docs/guides/sandbox-and-owner-channel.md`](docs/guides/sandbox-and-owner-channel.md) · [`docs/guides/wiring-and-runtime.md`](docs/guides/wiring-and-runtime.md) |
 | 产品章程与架构需求原文 | [`docs/reference/PRTS-PROJECT-CHARTER-2026-10-09.md`](docs/reference/PRTS-PROJECT-CHARTER-2026-10-09.md) · [`docs/reference/PRTS-ARCHITECTURE-REQUIREMENTS-2026-10-29.md`](docs/reference/PRTS-ARCHITECTURE-REQUIREMENTS-2026-10-29.md) |

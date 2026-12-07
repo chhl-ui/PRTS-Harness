@@ -17,7 +17,6 @@
 
 ## 3. 账本、挂账与归档
 
-- [`TODO.md`](TODO.md) — 活跃待办清单、初版 18 项实现/验收对照表、阶段里程碑与冻结决策
 - [`PENDING-2026-11-05.md`](PENDING-2026-11-05.md) — 首版待验收项详细判据与恢复命令
 - [`external-reference-research.md`](external-reference-research.md) — 外部参考库规范与归档项目清单
 - [`archive/todo-closed-2026-11.md`](archive/todo-closed-2026-11.md) — 2026-11 月度已闭环历史项、G2 缺口闭环、DSH 升级记录与 env 守卫审计详录
