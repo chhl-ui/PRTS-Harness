@@ -63,6 +63,11 @@ export interface AuthorityGuardOptions {
   egressFirewall?: EgressFirewall
   /** 无法从会话对象取到 cwd 时的兜底工作区根目录。 */
   defaultCwd?: string
+  /**
+   * 执行前单调循环断路检查（仅在返回非空拒绝理由时直接 `{ kind: 'deny' }` 拦截，绝不放行）。
+   * 位于审批之前，防止已熔断的拒权工具继续触发无意义审批与重试死循环。
+   */
+  checkLoopBlock?: (sessionId: string, toolName: string, args: unknown) => string | undefined
 }
 
 export interface AuthorityWiring {
@@ -261,6 +266,12 @@ export function attachAuthorityGuard(
         readonly agent?: { session?: { id?: string } }
       }
       const sessionId = exec.agent?.session?.id ?? ''
+      if (sessionId !== '' && options.checkLoopBlock !== undefined) {
+        const loopDenyReason = options.checkLoopBlock(sessionId, exec.name, exec.arguments)
+        if (loopDenyReason !== undefined && loopDenyReason !== '') {
+          return { kind: 'deny', reason: loopDenyReason }
+        }
+      }
       const sessionCwd = resolveSessionCwd(ctx, exec.agent?.session, options.defaultCwd)
       const effectiveArgs = resolveRelativeFsArgs(
         exec.name,

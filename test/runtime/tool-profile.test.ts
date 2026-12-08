@@ -41,7 +41,7 @@ test('TP1 纯策略矩阵：Chat / Task / Exploration 三档工具可见性精�
   for (const keep of ['prts_task_create', 'prts_task_list', 'prts_task_get', 'prts_memory_recall', 'prts_kb_search', 'prts_doc_inspect']) {
     assert.equal(isToolVisibleInProfile(keep, chatState), true, `Chat 档（缺省数据标志）必须保留 ${keep}`)
   }
-  // 空知识库 & 空技能库：隐藏 2 个 KB 工具与 5 个技能后段管理工具
+  // 空知识库 & 空技能库：隐藏 2 个 KB 工具 + 5 个技能后段管理工具 + prts_skill_list
   const emptyDataChat = {
     ...chatState,
     hasKbDocuments: false,
@@ -49,21 +49,37 @@ test('TP1 纯策略矩阵：Chat / Task / Exploration 三档工具可见性精�
     hasActiveSkills: false,
     hasRetiredSkills: false,
   }
-  for (const name of [...KB_TOOLS, ...SKILL_CANDIDATE_TOOLS, ...SKILL_ACTIVE_TOOLS, ...SKILL_RETIRED_TOOLS]) {
+  for (const name of [...KB_TOOLS, ...SKILL_CANDIDATE_TOOLS, ...SKILL_ACTIVE_TOOLS, ...SKILL_RETIRED_TOOLS, 'prts_skill_list']) {
     assert.equal(isToolVisibleInProfile(name, emptyDataChat), false, `空库 Chat 档应隐藏 ${name}`)
   }
-  assert.equal(isToolVisibleInProfile('prts_skill_list', emptyDataChat), true)
   assert.equal(isToolVisibleInProfile('prts_skill_propose', emptyDataChat), true)
+  assert.equal(isToolVisibleInProfile('prts_skill_list', { ...emptyDataChat, hasActiveSkills: true }), true)
   assert.equal(isToolVisibleInProfile('prts_kb_search', { ...emptyDataChat, hasKbDocuments: true }), true)
   assert.equal(isToolVisibleInProfile('prts_skill_evaluate', { ...emptyDataChat, hasCandidateSkills: true }), true)
   assert.equal(isToolVisibleInProfile('prts_skill_retire', { ...emptyDataChat, hasActiveSkills: true }), true)
   assert.equal(isToolVisibleInProfile('prts_skill_restore', { ...emptyDataChat, hasRetiredSkills: true }), true)
 
-  // Task 档（无探索单）：激活 11 个任务执行工具 + prts_explore_start，继续隐藏 8 个探索中后段工具
-  const taskState = { hasBoundTask: true, hasExplorationRun: false, isExplorationSession: false, isSubagent: false }
-  for (const name of TASK_EXECUTION_TOOLS) {
-    assert.equal(isToolVisibleInProfile(name, taskState), true, `Task 档应激活 ${name}`)
+  // Task 档（active、无探索单、无失败步骤）：
+  // - 隐藏当前 phase/状态不可用的 prts_task_unblock / prts_task_resume / prts_task_step_retry
+  // - 保留核心任务执行工具（含 E8 显式步骤工具）+ prts_explore_start
+  const taskState = {
+    hasBoundTask: true,
+    taskPhase: 'active' as const,
+    hasRetryableSteps: false,
+    hasExplorationRun: false,
+    isExplorationSession: false,
+    isSubagent: false,
   }
+  for (const hidden of ['prts_task_step_retry', 'prts_task_unblock', 'prts_task_resume']) {
+    assert.equal(isToolVisibleInProfile(hidden, taskState), false, `active Task 档应隐藏 ${hidden}`)
+  }
+  for (const keep of ['prts_task_note', 'prts_task_set_resume', 'prts_task_step_begin', 'prts_task_step_end', 'prts_task_add_evidence', 'prts_task_claim_done', 'prts_task_block', 'prts_task_pause']) {
+    assert.equal(isToolVisibleInProfile(keep, taskState), true, `active Task 档应保留 ${keep}`)
+  }
+  assert.equal(isToolVisibleInProfile('prts_task_unblock', { ...taskState, taskPhase: 'blocked' }), true, 'blocked 阶段应激活 prts_task_unblock')
+  assert.equal(isToolVisibleInProfile('prts_task_resume', { ...taskState, taskPhase: 'paused' }), true, 'paused 阶段应激活 prts_task_resume')
+  assert.equal(isToolVisibleInProfile('prts_task_step_retry', { ...taskState, hasRetryableSteps: true }), true, '有可重试步骤时应激活 prts_task_step_retry')
+  assert.equal(isToolVisibleInProfile('prts_task_claim_done', { ...taskState, taskPhase: 'verifying' }), false, 'verifying 阶段应隐藏 prts_task_claim_done')
   assert.equal(isToolVisibleInProfile('prts_explore_start', taskState), true, 'Task 档应保留 prts_explore_start')
   for (const name of EXPLORATION_ACTIVE_TOOLS) {
     assert.equal(isToolVisibleInProfile(name, taskState), false, `无探索单时应隐藏 ${name}`)
@@ -160,14 +176,15 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
       }
     }
 
-    // 1) Chat 档（空 KB + 空技能库）：隐藏 11 任务执行 + 9 探索 + 2 KB + 5 技能后段 = 45 → 18（含 2 firecrawl 联网工具）
+    // 1) Chat 档（空 KB + 空技能库）：隐藏 11 任务执行 + 9 探索 + 2 KB + 6 技能管理工具（含空库 skill_list）= 45 → 17（含 2 firecrawl 联网工具）
     const chat = await resolvePrts()
-    assert.equal(chat.names.length, 18, `空库 Chat 档应可见 18 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
+    assert.equal(chat.names.length, 17, `空库 Chat 档应可见 17 个 prts_* 工具，实得 ${chat.names.length}: ${chat.names.join(', ')}`)
     assert.ok(chat.names.includes('prts_academic_search'), 'Chat 档应可直接调用免 Key 学术检索')
     assert.ok(chat.names.includes('prts_fanout'), 'Chat 档应可直接调用轻量并行扇出 prts_fanout')
     assert.ok(!chat.names.includes('prts_task_claim_done'))
     assert.ok(!chat.names.includes('prts_explore_start'))
     assert.ok(!chat.names.includes('prts_kb_search'), '空 KB 时应隐藏 prts_kb_search')
+    assert.ok(!chat.names.includes('prts_skill_list'), '空技能库时应隐藏 prts_skill_list')
     assert.ok(!chat.names.includes('prts_skill_evaluate'), '无候选技能时应隐藏 prts_skill_evaluate')
     assert.ok(!chat.names.includes('prts_skill_retire'), '无活跃技能时应隐藏 prts_skill_retire')
     assert.ok(chat.names.includes('prts_skill_propose'), '空技能库仍须保留 prts_skill_propose')
@@ -230,12 +247,16 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
     app.ledger.activate(owner, { id: bound.id, revision: bound.revision })
 
     const task = await resolvePrts()
-    assert.equal(task.names.length, 37, `Task 档应可见 37 个 prts_* 工具，实得 ${task.names.length}`)
+    // active Task 档（全库，无探索单、无失败步骤）：隐藏 8 探索中后段 + 3 非当前状态任务工具（step_retry/unblock/resume）= 45 → 34
+    assert.equal(task.names.length, 34, `Task 档应可见 34 个 prts_* 工具，实得 ${task.names.length}: ${task.names.join(', ')}`)
     assert.ok(task.names.includes('prts_task_claim_done'))
     assert.ok(task.names.includes('prts_explore_start'))
+    assert.ok(!task.names.includes('prts_task_step_retry'))
+    assert.ok(!task.names.includes('prts_task_unblock'))
+    assert.ok(!task.names.includes('prts_task_resume'))
     assert.ok(!task.names.includes('prts_explore_adjudicate'))
 
-    // 3) 建探索单 → Exploration 档
+    // 3) 建探索单 → Exploration 档（active 阶段仍隐藏 3 个非当前状态任务工具 = 42）
     assert.ok(app.explorationStore !== undefined)
     const now = Date.now()
     app.explorationStore.upsertRun({
@@ -250,7 +271,7 @@ test('TP3 真实 startRuntime + DSH tools.resolve()：Chat→Task→Exploration 
       updatedAtMs: now,
     })
     const exp = await resolvePrts()
-    assert.equal(exp.names.length, 45, `Exploration 档应可见全部 45 个 prts_* 工具，实得 ${exp.names.length}`)
+    assert.equal(exp.names.length, 42, `Exploration 档（active）应可见 42 个 prts_* 工具，实得 ${exp.names.length}`)
     assert.ok(exp.names.includes('prts_explore_adjudicate'))
 
     // 确认真实 schema 字符减重显著（Chat 档至少比 Exploration 档少 40%）

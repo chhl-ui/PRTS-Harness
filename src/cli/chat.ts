@@ -254,6 +254,11 @@ export interface ChatDeps {
    * 对已完结的旧会话触发蒸馏钩子（普通 `/switch` 浏览切换不触发）。
    */
   onSessionRollover?: (endedSessionId: string) => Promise<void> | void
+  /**
+   * Wave 2A：取出并清除该会话因 `onLoopAbort` 自动熔断而记录的一次性回执。
+   * 用于防止熔断强杀本轮时上游收到静默空串。
+   */
+  consumeLoopAbortNotice?: (sessionId: string) => string | undefined
 }
 
 export interface ChatResult {
@@ -924,10 +929,22 @@ export async function runChat(deps: ChatDeps): Promise<ChatResult> {
       }
       // replies 仍存整段（不是逐片）：最后一次 attempt 的文本优先，其次终端所见，再其次日志。
       const turnText = attemptText || streamed || fromLog.text
-      // 超时（settled=false）且三路都没内容时**不许 push 空串**：上游会把空串当成
-      // 「模型无话可说」，而不是「回合没跑完」——V1-18 正是这样白跑掉 15 题的
-      // （端点崩了，runChat 不抛错，只把每题跑成空回复）。
-      const text = turnText === "" && !settled ? "[回合未收敛：等待超时且无任何输出]" : turnText
+      const abortNotice = deps.consumeLoopAbortNotice?.(sessionId)
+      let text: string
+      if (turnText !== '') {
+        text = turnText
+      } else if (abortNotice !== undefined && abortNotice.trim() !== '') {
+        text = `[${abortNotice.trim()}]`
+        if (deps.onAssistantDelta !== undefined) deps.onAssistantDelta(text)
+        else deps.out(text)
+      } else if (!settled) {
+        // 超时（settled=false）且三路都没内容时**不许 push 空串**：上游会把空串当成
+        // 「模型无话可说」，而不是「回合没跑完」——V1-18 正是这样白跑掉 15 题的
+        // （端点崩了，runChat 不抛错，只把每题跑成空回复）。
+        text = '[回合未收敛：等待超时且无任何输出]'
+      } else {
+        text = ''
+      }
       replies.push(text)
       deps.onTurnEnd?.({ sessionId, turn: replies.length, text, settled })
       deps.onIdle?.()

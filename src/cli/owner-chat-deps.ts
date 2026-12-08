@@ -73,6 +73,8 @@ export interface OwnerChatApp {
   metaAssetInjection?: { recordTaskOutcome(taskId: string, success: boolean, sessionId?: string): unknown }
   /** RSI Stage 1：回合黑匣子句柄（验收/驳回时把 verifying 阶段的 partial 单调收敛为 pass/fail）。 */
   episodeRecorder?: { finalizeTaskOutcome(taskId: string, verdict: 'pass' | 'fail' | 'cancelled'): unknown }
+  /** Wave 2A：消费本会话因防死循环自动熔断而写入的一次性回执。 */
+  consumeLoopAbortNotice?: (sessionId: string) => string | undefined
 }
 
 /** builder 需要的终端子集；`createTerminalServer()` 的返回值结构上满足它。 */
@@ -180,6 +182,7 @@ export function buildOwnerChatDeps(input: OwnerChatDepsInput): ChatDeps {
     ...(switchPersonaChannel === undefined ? {} : { switchPersonaChannel }),
     onSessionEnd,
     onSessionRollover: resolvedRollover,
+    ...(app.consumeLoopAbortNotice === undefined ? {} : { consumeLoopAbortNotice: app.consumeLoopAbortNotice }),
     dispatch: { workspace, provider, model },
   }
   // 远端形态才接的通道：本地缺省即「增量走 out、审批走 [y/N]」（见文件头）。

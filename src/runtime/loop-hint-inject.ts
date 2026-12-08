@@ -19,7 +19,13 @@ export interface LoopHintInjection {
 }
 
 function formatLoopHint(hint: LoopHintEvent): string {
+  if (hint.kind === 'consecutive-denials') {
+    return `[防空转提示] 工具 ${hint.tool} 在本轮已连续被权限/审批拒绝 ${hint.count} 次并已熔断。严禁更换 URL 或参数继续重试该工具；请立刻改用本地工具、基于已有信息直接给出最终答案，或诚实说明缺少权限并结束本轮。`
+  }
   if (hint.kind === 'identical-repeat') {
+    if (hint.count >= 5) {
+      return `[防空转提示] 工具 ${hint.tool} 已被硬拦截（第 ${hint.count} 次重复相同参数）。请立刻停止再调用该工具，直接基于前序已获得的数据做出决策并输出最终答案；若确实缺关键条件请调用 prts_task_block 说明原因。`
+    }
     return `[防空转提示] 工具 ${hint.tool} 已被连续以相同参数调用 ${hint.count} 次。请勿重复相同调用；请检查前序输出、更换方法/参数，或若缺关键条件请调用 prts_task_block 说明原因。`
   }
   if (hint.kind === 'consecutive-errors') {

@@ -242,6 +242,8 @@ export async function startRuntime(o: StartRuntimeOptions): Promise<{
   explorationBlackboard?: ExplorationBlackboard
   explorationRunner?: ExplorationRunner
   ownerUiReceipts: OwnerUiReceiptQueue
+  /** Wave 2A：取出并清除该会话最近一次防死循环自动熔断回执。 */
+  consumeLoopAbortNotice(sessionId: string): string | undefined
   probeModelBackend(): Promise<ModelBackendStatus>
   modelBackendHealth: ModelBackendHeartbeatHandle
   sandboxBackend: 'local' | 'appcontainer'
@@ -458,18 +460,22 @@ async function wireBootedRuntime(params: {
   disposables.add('hooks', () => compactionGuard.dispose(), 'compactionGuard')
 
   const egressFirewall = createEgressFirewall({ dataRoot: o.dataRoot })
+  let checkLoopBlockRef: ((sessionId: string, toolName: string, args: unknown) => string | undefined) | undefined
   const authorityWiring = attachAuthorityGuard(ctx, tools, authority, {
     onBackgroundUnauthorized: (req) =>
       (explorationRunner?.handleUnauthorized(req) ?? false) || backgroundActors.handleUnauthorized(req),
     egressFirewall,
     defaultCwd: o.workspace,
+    checkLoopBlock: (sid, toolName, args) => checkLoopBlockRef?.(sid, toolName, args),
   })
   disposables.add('hooks', () => authorityWiring.dispose(), 'authorityWiring')
   const { approvalBridge } = authorityWiring
 
   const stepAllocator = createStepAllocator(ledger)
   const lastCacheReadBySession = new Map<string, number>()
+  const lastLoopAbortNoticeBySession = new Map<string, string>()
   disposables.add('hooks', () => lastCacheReadBySession.clear(), 'lastCacheReadBySession')
+  disposables.add('hooks', () => lastLoopAbortNoticeBySession.clear(), 'lastLoopAbortNoticeBySession')
 
   const ledgerHooks = attachLedgerHooks({
     ctx: ctx as unknown as { on(name: string, fn: (exec: unknown, next: () => unknown) => unknown): () => void },
@@ -527,13 +533,18 @@ async function wireBootedRuntime(params: {
           ?? agents?.list?.().find((a) => a.session?.id === ev.sessionId)
         target?.cancel?.({ kind: 'user' })
       } catch { /* 取消失败不阻断工具结果 */ }
-      const notice = `已触发防死循环熔断：工具 ${ev.tool} 连续重复同参达 ${ev.count} 次（且连续忽略硬拦截），已自动中止本轮执行`
+      const notice = `已触发防死循环熔断：工具 ${ev.tool} 触发循环/拒权上限（第 ${ev.count} 次），已自动中止本轮执行`
       console.error(`[prts] ${notice} (session ${ev.sessionId})`)
+      lastLoopAbortNoticeBySession.set(ev.sessionId, notice)
       try { ownerUiReceiptsRef?.enqueue(ev.sessionId, notice) } catch { /* ignore */ }
     },
     enforceLoopHardStop: process.env.PRTS_LOOP_HARD_STOP !== 'off',
   })
-  disposables.add('hooks', () => ledgerHooks.dispose(), 'ledgerHooks')
+  checkLoopBlockRef = (sid, toolName, args) => ledgerHooks.checkPreExecuteLoopBlock(sid, toolName, args)
+  disposables.add('hooks', () => {
+    checkLoopBlockRef = undefined
+    ledgerHooks.dispose()
+  }, 'ledgerHooks')
 
   const pwshErrorGuard = process.platform === 'win32'
     ? attachPwshErrorGuard(
@@ -573,6 +584,9 @@ async function wireBootedRuntime(params: {
   const toolProfileStateFor = (sid: string): SessionToolProfileState => {
     const bound = ledger.taskForSession(sid)
     const hasBoundTask = bound !== undefined && bound.phase !== 'done' && bound.phase !== 'cancelled'
+    const taskPhase = hasBoundTask ? bound.phase as SessionToolProfileState['taskPhase'] : undefined
+    const hasRetryableSteps = hasBoundTask
+      && ledger.steps(bound.id).some((s) => s.status === 'failed' || s.status === 'unknown')
     const isExplorationSession = explorationRunner?.isExplorationSession(sid) ?? false
     const hasExplorationRun = hasBoundTask
       && explorationStore !== undefined
@@ -583,6 +597,8 @@ async function wireBootedRuntime(params: {
     const hasRetiredSkills = skills !== undefined && skills.list({ phase: 'retired' }).length > 0
     return {
       hasBoundTask,
+      ...(taskPhase === undefined ? {} : { taskPhase }),
+      hasRetryableSteps,
       hasExplorationRun,
       isExplorationSession,
       isSubagent: authority.isSubagentSession(sid),
@@ -1556,6 +1572,11 @@ async function wireBootedRuntime(params: {
     explorationBlackboard,
     explorationRunner,
     ownerUiReceipts,
+    consumeLoopAbortNotice: (sessionId: string): string | undefined => {
+      const msg = lastLoopAbortNoticeBySession.get(sessionId)
+      if (msg !== undefined) lastLoopAbortNoticeBySession.delete(sessionId)
+      return msg
+    },
     probeModelBackend: modelProbe,
     modelBackendHealth: modelBackendHeartbeat,
     sandboxBackend: backend,

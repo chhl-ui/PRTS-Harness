@@ -12,9 +12,9 @@ import { priceOf, type CostStore, type PriceTable } from '../cost/index.ts'
 import { usageExceeded, type Ledger, type TaskId, type TaskSnapshot } from '../ledger/index.ts'
 import { isToolCallError } from './pwsh-error-guard.ts'
 import { isLedgerTool, type StepAllocator } from './task-tools.ts'
-import { isSandboxDenial } from './tool-denial.ts'
+import { isPermissionOrApprovalDenial, isSandboxDenial } from './tool-denial.ts'
 import { attachToolLoopAudit } from './tool-loop-audit.ts'
-import { ToolLoopGuard, type LoopHintEvent, type SuspectEvent } from './tool-loop-guard.ts'
+import { ToolLoopGuard, type LoopBlockDecision, type LoopHintEvent, type SuspectEvent } from './tool-loop-guard.ts'
 
 export interface LedgerHooksDeps {
   ctx: {
@@ -56,8 +56,29 @@ export interface LedgerHooksDeps {
 
 export interface LedgerHooks {
   consumeLoopHint(sessionId: string): LoopHintEvent | undefined
+  /** `tools/pre-execute` 阶段的只拒绝断路检查（命中返回拒绝理由串，未命中返回 undefined）。 */
+  checkPreExecuteLoopBlock(sessionId: string, toolName: string, args: unknown): string | undefined
   turnStartedAtMs(sessionId: string): number | undefined
   dispose(): void
+}
+
+function formatLoopBlockMessage(toolName: string, block: LoopBlockDecision): string {
+  if (block.reason === 'denied') {
+    return (
+      `LOOP_GUARD_DENIAL_BLOCKED: 工具 ${toolName} 在本轮已连续被权限/审批拒绝（第 ${block.count} 次）并已熔断，`
+      + `严禁更换 URL 或参数继续重试。请立刻改用本地工具、基于已有信息直接给出最终答案，或诚实说明缺少权限。`
+    )
+  }
+  if (block.reason === 'cycle') {
+    return (
+      `LOOP_GUARD_BLOCKED: 工具 ${toolName} 已陷入交替乒乓循环（连续 ${block.count} 步）并已被硬拦截，`
+      + `严禁继续重复。请立刻停止调用该工具，基于已有结果直接输出最终答案或向用户说明卡点。`
+    )
+  }
+  return (
+    `LOOP_GUARD_BLOCKED: 工具 ${toolName} 与前序调用参数完全相同（第 ${block.count} 次重复）并已被硬拦截，`
+    + `严禁再次重复此调用。请立刻停止重复调用，核对已有输出并直接给出最终答案，或更换方法/向用户说明卡点。`
+  )
 }
 
 function sessionOf(payload: unknown): string | undefined {
@@ -92,14 +113,12 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
     if (enforceLoopHardStop && typeof exec.name === 'string' && sessionId !== undefined && sessionId !== '') {
       const block = toolLoopGuard.shouldBlock(sessionId, exec.name, exec.arguments)
       if (block.blocked) {
-        const message =
-          `LOOP_GUARD_BLOCKED: 工具 ${exec.name} 与前序调用参数完全相同（第 ${block.count} 次重复）并已被硬拦截，`
-          + `严禁再次重复此调用。请立即核对前序结果、更换方法/参数，或直接向用户说明卡点。`
+        const message = formatLoopBlockMessage(exec.name, block)
         return {
           isError: true,
           error: {
             name: 'LoopGuardBlockedError',
-            code: 'LOOP_GUARD_BLOCKED',
+            code: block.reason === 'denied' ? 'LOOP_GUARD_DENIAL_BLOCKED' : 'LOOP_GUARD_BLOCKED',
             message,
           },
           content: [{ type: 'text', text: message }],
@@ -150,6 +169,7 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
             toolName: exec.name,
             args: exec.arguments,
             isError: isToolCallError(exec.name, result),
+            isPermissionDenial: isPermissionOrApprovalDenial(result),
           })
           if (verdict.kind === 'suspect') {
             console.error(
@@ -296,6 +316,13 @@ export function attachLedgerHooks(deps: LedgerHooksDeps): LedgerHooks {
 
   return {
     consumeLoopHint: (sessionId: string): LoopHintEvent | undefined => toolLoopGuard.consumeHint(sessionId),
+    checkPreExecuteLoopBlock: (sessionId: string, toolName: string, args: unknown): string | undefined => {
+      if (!enforceLoopHardStop || sessionId === '' || toolName === '' || isLedgerTool(toolName)) {
+        return undefined
+      }
+      const block = toolLoopGuard.shouldBlock(sessionId, toolName, args)
+      return block.blocked ? formatLoopBlockMessage(toolName, block) : undefined
+    },
     turnStartedAtMs: (sessionId: string): number | undefined => turnUsage.get(sessionId)?.startedAtMs,
     dispose() {
       offToolExecute()

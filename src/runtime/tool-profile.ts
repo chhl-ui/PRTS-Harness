@@ -14,6 +14,10 @@ export type ToolProfileMode = 'adaptive' | 'full'
 export interface SessionToolProfileState {
   /** 当前会话是否已绑定未终结任务。 */
   hasBoundTask: boolean
+  /** 当前绑定任务的相位（缺省视作 active，向后兼容）。 */
+  taskPhase?: 'draft' | 'active' | 'verifying' | 'blocked' | 'paused'
+  /** 当前绑定任务是否存在可重试步骤（failed / unknown；缺省 false）。 */
+  hasRetryableSteps?: boolean
   /** 当前会话绑定任务是否已创建过探索单（任一阶段）。 */
   hasExplorationRun: boolean
   /** 当前会话自身是否为探索分支会话。 */
@@ -90,6 +94,11 @@ export const SKILL_RETIRED_TOOLS: readonly string[] = [
   'prts_skill_restore',
 ]
 
+/** 技能列表工具：仅在技能库非空（存在任意状态技能）时可见。 */
+export const SKILL_LIST_TOOLS: readonly string[] = [
+  'prts_skill_list',
+]
+
 const TASK_EXEC_SET: ReadonlySet<string> = new Set(TASK_EXECUTION_TOOLS)
 const EXP_START_SET: ReadonlySet<string> = new Set(EXPLORATION_START_TOOLS)
 const EXP_ACTIVE_SET: ReadonlySet<string> = new Set(EXPLORATION_ACTIVE_TOOLS)
@@ -98,6 +107,7 @@ const KB_SET: ReadonlySet<string> = new Set(KB_TOOLS)
 const SKILL_CANDIDATE_SET: ReadonlySet<string> = new Set(SKILL_CANDIDATE_TOOLS)
 const SKILL_ACTIVE_SET: ReadonlySet<string> = new Set(SKILL_ACTIVE_TOOLS)
 const SKILL_RETIRED_SET: ReadonlySet<string> = new Set(SKILL_RETIRED_TOOLS)
+const SKILL_LIST_SET: ReadonlySet<string> = new Set(SKILL_LIST_TOOLS)
 
 export function resolveToolProfileMode(raw: string | undefined = process.env.PRTS_TOOL_PROFILE): ToolProfileMode {
   return (raw ?? '').trim().toLowerCase() === 'full' ? 'full' : 'adaptive'
@@ -112,6 +122,7 @@ export function isToolGatedByProfile(toolName: string): boolean {
     || SKILL_CANDIDATE_SET.has(toolName)
     || SKILL_ACTIVE_SET.has(toolName)
     || SKILL_RETIRED_SET.has(toolName)
+    || SKILL_LIST_SET.has(toolName)
 }
 
 export function isToolVisibleInProfile(toolName: string, state: SessionToolProfileState): boolean {
@@ -130,8 +141,19 @@ export function isToolVisibleInProfile(toolName: string, state: SessionToolProfi
   if (SKILL_RETIRED_SET.has(toolName)) {
     return state.hasRetiredSkills !== false
   }
+  if (SKILL_LIST_SET.has(toolName)) {
+    return state.hasCandidateSkills !== false
+      || state.hasActiveSkills !== false
+      || state.hasRetiredSkills !== false
+  }
   if (TASK_EXEC_SET.has(toolName)) {
-    return state.hasBoundTask
+    if (!state.hasBoundTask) return false
+    const phase = state.taskPhase ?? 'active'
+    if (toolName === 'prts_task_unblock') return phase === 'blocked'
+    if (toolName === 'prts_task_resume') return phase === 'paused'
+    if (toolName === 'prts_task_step_retry') return state.hasRetryableSteps === true
+    if (toolName === 'prts_task_claim_done') return phase !== 'verifying'
+    return true
   }
   if (EXP_START_SET.has(toolName)) {
     return state.hasBoundTask && !state.isSubagent

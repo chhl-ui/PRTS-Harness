@@ -252,3 +252,122 @@ test('1A-6 正常改代码→跑测试迭代不被误杀，但无改动空转仍
     h.cleanup()
   }
 })
+
+test('2A-1 拒权断路：同工具跨不同 URL 连吃 3 次审批拒绝后，第 4 次在 pre-execute 直接硬拦，第 5 次触发 onLoopAbort；成功执行可清零', async () => {
+  const aborted: Array<{ sessionId: string; tool: string; count: number }> = []
+  const h = createHarness({
+    onLoopAbort: (ev) => {
+      const e = ev as { sessionId: string; tool: string; count: number }
+      aborted.push({ sessionId: e.sessionId, tool: e.tool, count: e.count })
+    },
+  })
+  try {
+    const denyRes = {
+      isError: true,
+      content: [{ type: 'text', text: 'Error: the user rejected tool "web_fetch"' }],
+    }
+    // 换 3 个不同 URL 连吃 3 次审批拒绝
+    for (let i = 1; i <= 3; i += 1) {
+      assert.equal(
+        h.hooks.checkPreExecuteLoopBlock('s-deny', 'web_fetch', { url: `https://example.org/p${i}` }),
+        undefined,
+        `前 ${i} 次被拒前不应提前短路`,
+      )
+      await h.invokeTool('s-deny', 'web_fetch', { url: `https://example.org/p${i}` }, denyRes)
+    }
+    const hint = h.hooks.consumeLoopHint('s-deny')
+    assert.equal(hint?.kind, 'consecutive-denials', '第 3 次权限拒绝应触发 consecutive-denials 提示')
+    assert.equal(hint?.tool, 'web_fetch')
+
+    // 第 4 次：换新 URL，在 pre-execute 阶段即被短路拦截（跳过无意义审批）
+    const preBlock4 = h.hooks.checkPreExecuteLoopBlock('s-deny', 'web_fetch', { url: 'https://example.org/p4' })
+    assert.ok(preBlock4 !== undefined, '第 4 次 web_fetch 必须在 pre-execute 被拒权断路')
+    assert.match(preBlock4, /LOOP_GUARD_DENIAL_BLOCKED/)
+    assert.equal(aborted.length, 0)
+
+    // 模拟 pre-execute 短路产生的 tools/result 仍经 observe，第 4 次不中止，第 5 次触发 onLoopAbort
+    const r4 = await h.invokeTool('s-deny', 'web_fetch', { url: 'https://example.org/p4' }, denyRes)
+    assert.equal(r4.executed, false)
+    assert.equal(aborted.length, 0)
+
+    const r5 = await h.invokeTool('s-deny', 'web_fetch', { url: 'https://example.org/p5' }, denyRes)
+    assert.equal(r5.executed, false)
+    assert.equal(aborted.length, 1, '第 5 次无视拒权断路必须触发 onLoopAbort')
+    assert.equal(aborted[0]?.tool, 'web_fetch')
+
+    // 另一会话：先拒 2 次，第 3 次成功执行 → 拒权计数清零，后续再次被拒不会误拦
+    await h.invokeTool('s-recover', 'web_fetch', { url: 'https://a.test/1' }, denyRes)
+    await h.invokeTool('s-recover', 'web_fetch', { url: 'https://a.test/2' }, denyRes)
+    await h.invokeTool('s-recover', 'web_fetch', { url: 'https://a.test/3' }, { isError: false, content: [{ type: 'text', text: 'ok' }] })
+    await h.invokeTool('s-recover', 'web_fetch', { url: 'https://a.test/4' }, denyRes)
+    assert.equal(
+      h.hooks.checkPreExecuteLoopBlock('s-recover', 'web_fetch', { url: 'https://a.test/5' }),
+      undefined,
+      '成功执行一次后应清零该工具拒权计数',
+    )
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('2A-2 A-B 乒乓 2-cycle 死循环修复：第 6 步硬拦、第 8 步触发 onLoopAbort（不再卡死在 count=6）', async () => {
+  const aborted: Array<{ sessionId: string; tool: string; count: number }> = []
+  const h = createHarness({
+    onLoopAbort: (ev) => {
+      const e = ev as { sessionId: string; tool: string; count: number }
+      aborted.push({ sessionId: e.sessionId, tool: e.tool, count: e.count })
+    },
+  })
+  try {
+    const a = { url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC2314126/?report=printable' }
+    const b = { url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC2314126/?report=reader' }
+    // A, B, A, B, A（前 5 步放行）
+    const seq = [a, b, a, b, a]
+    for (let i = 0; i < seq.length; i += 1) {
+      const r = await h.invokeTool('s-pingpong', 'read', seq[i])
+      assert.equal(r.executed, true, `第 ${i + 1} 步应放行`)
+    }
+    // 第 6 步（B）：凑齐 3 轮 A-B 乒乓 → 硬拦截
+    const r6 = await h.invokeTool('s-pingpong', 'read', b)
+    assert.equal(r6.executed, false, '第 6 步 2-cycle 必须触发硬拦截')
+    const r6Text = (r6.result as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? ''
+    assert.match(r6Text, /LOOP_GUARD_BLOCKED/)
+    assert.equal(aborted.length, 0)
+
+    // 第 7 步（A）：仍硬拦，给最后一次改路机会
+    const r7 = await h.invokeTool('s-pingpong', 'read', a)
+    assert.equal(r7.executed, false)
+    assert.equal(aborted.length, 0)
+
+    // 第 8 步（B）：触发 onLoopAbort
+    const r8 = await h.invokeTool('s-pingpong', 'read', b)
+    assert.equal(r8.executed, false)
+    assert.equal(aborted.length, 1, '第 8 步必须触发 onLoopAbort，不得卡死在滑窗上限 6')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('2A-3 跨回合 agent/turn-stopping 复位拒权断路与循环计数', async () => {
+  const h = createHarness()
+  try {
+    const denyRes = {
+      isError: true,
+      content: [{ type: 'text', text: 'Error: the user rejected tool "web_search"' }],
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      await h.invokeTool('s-turn', 'web_search', { queries: [`q${i}`] }, denyRes)
+    }
+    assert.ok(h.hooks.checkPreExecuteLoopBlock('s-turn', 'web_search', { queries: ['q4'] }) !== undefined)
+
+    // 回合结束重置
+    h.emitTurnStopping('s-turn')
+    assert.equal(
+      h.hooks.checkPreExecuteLoopBlock('s-turn', 'web_search', { queries: ['q5'] }),
+      undefined,
+      '新回合开始后上一回合拒权断路计数必须归零',
+    )
+  } finally {
+    h.cleanup()
+  }
+})

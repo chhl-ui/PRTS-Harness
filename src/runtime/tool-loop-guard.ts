@@ -26,6 +26,14 @@ export interface LoopGuardDeps {
   softRepeatThreshold?: number
   /** 触发软干预提示的连续报错阈值，默认 3。 */
   consecutiveErrorThreshold?: number
+  /** 同一工具本回合累计被权限/审批拒绝达到该次数后，后续调用直接硬拦截，默认 3。 */
+  consecutiveDenialThreshold?: number
+  /** 拒权断路后继续无视拦截重发达到该总次数时中止本轮，默认 max(consecutiveDenialThreshold + 2, 5)。 */
+  denialAbortThreshold?: number
+  /** 末尾 2-cycle（A-B 交替乒乓）连续步数硬拦截阈值，默认 6。 */
+  cycleBlockThreshold?: number
+  /** 末尾 2-cycle（A-B 交替乒乓）连续步数超限止损阈值，默认 max(cycleBlockThreshold + 2, 8)。 */
+  cycleAbortThreshold?: number
   /** 触发软干预提示的同一只读/检索工具连续调用阈值，默认 8。 */
   sameToolFloodThreshold?: number
   /** 受 `sameToolFloodThreshold` 约束的只读/检索工具名列表。 */
@@ -49,10 +57,12 @@ export interface LoopObservation {
   args: unknown
   /** 本次工具调用是否返回错误。 */
   isError?: boolean
+  /** 本次工具调用是否属于权限/审批被拒（用于跨参数/URL 同工具拒权断路）。 */
+  isPermissionDenial?: boolean
 }
 
 export interface LoopHintEvent {
-  kind: 'identical-repeat' | 'consecutive-errors' | 'same-tool-flood'
+  kind: 'identical-repeat' | 'consecutive-errors' | 'same-tool-flood' | 'consecutive-denials'
   sessionId: string
   tool: string
   count: number
@@ -84,6 +94,7 @@ export interface LoopBlockDecision {
   abort: boolean
   count: number
   fingerprint: string
+  reason?: 'repeat' | 'cycle' | 'denied'
 }
 
 /**
@@ -122,10 +133,29 @@ function isShellFingerprint(fp: string): boolean {
   return idx > 0 && SHELL_COMMAND_TOOLS.has(fp.slice(0, idx))
 }
 
+/** 计算序列末尾严格 2-cycle（A,B,A,B,... 且 A !== B）的连续长度；不足 4 步返回 0。 */
+function trailingTwoCycleLength(seq: readonly string[]): number {
+  const n = seq.length
+  if (n < 4) return 0
+  const b = seq[n - 1]!
+  const a = seq[n - 2]!
+  if (a === b) return 0
+  let len = 2
+  for (let i = n - 3; i >= 0; i -= 1) {
+    if (seq[i] !== seq[i + 2]) break
+    len += 1
+  }
+  return len >= 4 ? len : 0
+}
+
 export class ToolLoopGuard {
   private readonly threshold: number
   private readonly softRepeatThreshold: number
   private readonly consecutiveErrorThreshold: number
+  private readonly consecutiveDenialThreshold: number
+  private readonly denialAbortThreshold: number
+  private readonly cycleBlockThreshold: number
+  private readonly cycleAbortThreshold: number
   private readonly sameToolFloodThreshold: number
   private readonly floodTools: ReadonlySet<string>
   private readonly windowSize: number
@@ -140,6 +170,8 @@ export class ToolLoopGuard {
   private readonly abortTriggered = new Set<string>()
   /** sessionId → 连续 isError 次数。 */
   private readonly errorStreak = new Map<string, number>()
+  /** sessionId → (toolName → 本回合累计权限/审批拒绝次数，该工具成功执行 1 次即清零)。 */
+  private readonly toolDenials = new Map<string, Map<string, number>>()
   /** sessionId → 同一 flood 工具连续调用次数。 */
   private readonly toolRun = new Map<string, { tool: string; count: number }>()
   /** sessionId → 待消费的软干预提示。 */
@@ -154,6 +186,16 @@ export class ToolLoopGuard {
     this.softRepeatThreshold = Number.isFinite(sr) && sr >= 2 ? Math.floor(sr) : 3
     const ce = deps.consecutiveErrorThreshold ?? 3
     this.consecutiveErrorThreshold = Number.isFinite(ce) && ce >= 2 ? Math.floor(ce) : 3
+    const cd = deps.consecutiveDenialThreshold ?? 3
+    this.consecutiveDenialThreshold = Number.isFinite(cd) && cd >= 2 ? Math.floor(cd) : 3
+    const defaultDenialAbort = Math.max(this.consecutiveDenialThreshold + 2, 5)
+    const da = deps.denialAbortThreshold ?? defaultDenialAbort
+    this.denialAbortThreshold = Number.isFinite(da) && da > this.consecutiveDenialThreshold ? Math.floor(da) : defaultDenialAbort
+    const cb = deps.cycleBlockThreshold ?? 6
+    this.cycleBlockThreshold = Number.isFinite(cb) && cb >= 4 ? Math.floor(cb) : 6
+    const defaultCycleAbort = Math.max(this.cycleBlockThreshold + 2, 8)
+    const ca = deps.cycleAbortThreshold ?? defaultCycleAbort
+    this.cycleAbortThreshold = Number.isFinite(ca) && ca >= this.cycleBlockThreshold ? Math.floor(ca) : defaultCycleAbort
     const sf = deps.sameToolFloodThreshold ?? 8
     this.sameToolFloodThreshold = Number.isFinite(sf) && sf >= 2 ? Math.floor(sf) : 8
     this.floodTools = new Set(deps.floodTools ?? DEFAULT_FLOOD_TOOLS)
@@ -189,6 +231,18 @@ export class ToolLoopGuard {
    */
   shouldBlock(sessionId: string, toolName: string, args: unknown): LoopBlockDecision {
     const fingerprint = `${toolName}:${fingerprintArgs(args)}`
+    const prevDenials = this.toolDenials.get(sessionId)?.get(toolName) ?? 0
+    if (prevDenials >= this.consecutiveDenialThreshold) {
+      const nextDenials = prevDenials + 1
+      return {
+        blocked: true,
+        abort: nextDenials >= this.denialAbortThreshold,
+        count: nextDenials,
+        fingerprint,
+        reason: 'denied',
+      }
+    }
+
     const prev = this.state.get(sessionId)
     const nextStreak = prev !== undefined && prev.fingerprint === fingerprint ? prev.count + 1 : 1
     const win = this.recentWindow.get(sessionId)
@@ -201,10 +255,18 @@ export class ToolLoopGuard {
     for (const fp of tail) {
       if (fp === fingerprint) nextWindowCount += 1
     }
-    const count = Math.max(nextStreak, nextWindowCount)
-    const blocked = nextStreak >= this.blockThreshold || nextWindowCount >= this.windowThreshold
-    const abort = nextStreak >= this.abortThreshold || nextWindowCount >= this.abortThreshold
-    return { blocked, abort, count, fingerprint }
+    const nextCycleLen = trailingTwoCycleLength([...tail, fingerprint])
+    const repeatBlocked = nextStreak >= this.blockThreshold || nextWindowCount >= this.windowThreshold
+    const cycleBlocked = nextCycleLen >= this.cycleBlockThreshold
+    const blocked = repeatBlocked || cycleBlocked
+    const abort = nextStreak >= this.abortThreshold
+      || nextWindowCount >= this.abortThreshold
+      || nextCycleLen >= this.cycleAbortThreshold
+    const count = cycleBlocked && !repeatBlocked
+      ? nextCycleLen
+      : Math.max(nextStreak, nextWindowCount, nextCycleLen)
+    const reason = repeatBlocked ? 'repeat' : cycleBlocked ? 'cycle' : undefined
+    return { blocked, abort, count, fingerprint, ...(reason === undefined ? {} : { reason }) }
   }
 
   /** 返回该会话是否已触达超限止损阈值。 */
@@ -233,10 +295,24 @@ export class ToolLoopGuard {
     for (const fp of win) {
       if (fp === fingerprint) windowCount += 1
     }
+    const cycleLen = trailingTwoCycleLength(win)
 
     const errors = o.isError === true ? (this.errorStreak.get(o.sessionId) ?? 0) + 1 : 0
     if (errors > 0) this.errorStreak.set(o.sessionId, errors)
     else this.errorStreak.delete(o.sessionId)
+
+    let denialCount = 0
+    if (o.isPermissionDenial === true) {
+      let byTool = this.toolDenials.get(o.sessionId)
+      if (byTool === undefined) {
+        byTool = new Map<string, number>()
+        this.toolDenials.set(o.sessionId, byTool)
+      }
+      denialCount = (byTool.get(o.toolName) ?? 0) + 1
+      byTool.set(o.toolName, denialCount)
+    } else if (o.isError !== true) {
+      this.toolDenials.get(o.sessionId)?.delete(o.toolName)
+    }
 
     let floodCount = 0
     if (this.floodTools.has(o.toolName)) {
@@ -248,7 +324,14 @@ export class ToolLoopGuard {
     }
 
     const repeatCount = Math.max(count, windowCount >= this.windowThreshold ? windowCount : 0)
-    if (repeatCount >= this.softRepeatThreshold) {
+    if (o.isPermissionDenial === true && denialCount >= this.consecutiveDenialThreshold) {
+      this.pendingHints.set(o.sessionId, {
+        kind: 'consecutive-denials',
+        sessionId: o.sessionId,
+        tool: o.toolName,
+        count: denialCount,
+      })
+    } else if (repeatCount >= this.softRepeatThreshold) {
       this.pendingHints.set(o.sessionId, {
         kind: 'identical-repeat',
         sessionId: o.sessionId,
@@ -274,10 +357,18 @@ export class ToolLoopGuard {
       })
     }
 
-    const hitSuspect = count >= this.threshold || windowCount >= this.windowThreshold
-    if (!hitSuspect) return { kind: 'ok', count }
-    const suspectCount = Math.max(count, windowCount)
-    const abort = suspectCount >= this.abortThreshold
+    const hitDenialSuspect = o.isPermissionDenial === true && denialCount > this.consecutiveDenialThreshold
+    const hitCycleSuspect = cycleLen >= this.cycleBlockThreshold
+    const hitRepeatSuspect = count >= this.threshold || windowCount >= this.windowThreshold
+    if (!hitRepeatSuspect && !hitCycleSuspect && !hitDenialSuspect) return { kind: 'ok', count }
+    const suspectCount = Math.max(
+      hitRepeatSuspect ? Math.max(count, windowCount) : 0,
+      hitCycleSuspect ? cycleLen : 0,
+      hitDenialSuspect ? denialCount : 0,
+    )
+    const abort = Math.max(count, windowCount) >= this.abortThreshold
+      || cycleLen >= this.cycleAbortThreshold
+      || (o.isPermissionDenial === true && denialCount >= this.denialAbortThreshold)
     if (abort) this.abortTriggered.add(o.sessionId)
     const event: SuspectEvent = {
       kind: 'tool.loop.suspected',
@@ -302,6 +393,7 @@ export class ToolLoopGuard {
       this.recentWindow.clear()
       this.abortTriggered.clear()
       this.errorStreak.clear()
+      this.toolDenials.clear()
       this.toolRun.clear()
       this.pendingHints.clear()
     } else {
@@ -309,6 +401,7 @@ export class ToolLoopGuard {
       this.recentWindow.delete(sessionId)
       this.abortTriggered.delete(sessionId)
       this.errorStreak.delete(sessionId)
+      this.toolDenials.delete(sessionId)
       this.toolRun.delete(sessionId)
       this.pendingHints.delete(sessionId)
     }

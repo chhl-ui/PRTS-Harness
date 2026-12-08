@@ -21,3 +21,23 @@ export function isSandboxDenial(result: unknown): boolean {
   const text = JSON.stringify(result)
   return text.includes('仅可查看（read-only）档') || text.includes('fs 写/删不可用')
 }
+
+/**
+ * 识别「权限 / 审批被拒」类工具错误（DSH 审批拒绝、K2a Authority.guard 拒绝、
+ * 以及本机拒权断路器 `LOOP_GUARD_DENIAL_BLOCKED` 拒绝）。
+ *
+ * 用于 `ToolLoopGuard` 的同工具拒权断路计数——绝不把普通脚本/运行错误（如 Python
+ * `ModuleNotFoundError`、文件不存在、命令非零退出）误归为权限拒绝。
+ */
+export function isPermissionOrApprovalDenial(result: unknown): boolean {
+  if (result === null || typeof result !== 'object') return false
+  const r = result as { isError?: unknown }
+  if (r.isError !== true) return false
+  const text = JSON.stringify(result)
+  return text.includes('the user rejected tool')
+    || text.includes('approval unavailable')
+    || text.includes('LOOP_GUARD_DENIAL_BLOCKED')
+    || text.includes('prts authority:')
+    || /\b(?:net|fs\.read|fs\.write|fs\.delete|tool)\s+denied:/i.test(text)
+    || text.includes('仅可查看（read-only）档')
+}
