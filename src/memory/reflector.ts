@@ -18,12 +18,15 @@ import type { ObservationRow, RecordObservationInput } from './types.ts'
 export const DEFAULT_TIER1_OBS_BUDGET = 3000
 const DEFAULT_TRIGGER_MULTIPLIER = 1.2
 const DEFAULT_MAX_ACTIVE_COUNT = 60
+export const DEFAULT_MIN_ENTITY_FRAGMENTS = 3
 
 export interface RunReflectorOptions {
   generator?: TextGenerator
   maxTokens?: number
   triggerMultiplier?: number
   maxActiveCount?: number
+  /** 同 (personaScope, entityKey) 碎片条数达到此阈值且提供 generator 时，未超预算也可触发演进合并（<=0 禁用，默认 3）。 */
+  minEntityFragmentCount?: number
   estimateTokens?: (text: string) => number
 }
 
@@ -73,13 +76,13 @@ function buildReflectorPrompt(groups: Array<{ entity: string; items: Observation
     })
     return `实体「${g.entity}」：\n${lines.join('\n')}`
   })
-  return `你是 PRTS 的记忆整理器（Reflector）。下面每个实体下有多条零散观察，请把同一实体的多条观察合并为 1 条致密、保留关键路径/数值/版本号与最新状态的演进观察。
+  return `你是 PRTS 的记忆整理器（Reflector）。下面每个实体下有多条零散观察，请把同一实体的多条观察合并为 1 条致密、保留关键路径/数值/版本号与完整演进链的观察。
 
 只返回 JSON 对象：
 {"merged":[{"entity":"与输入完全一致的实体名","priority":"P0|P1|P2","eventDate":"YYYY-MM-DD 或 null","summary":"合并后的客观摘要（严格跟随原文主语言）"}]}
 
 规则：
-- 每个实体最多输出 1 条合并观察，保留最新状态和关键演进节点，不丢路径/数值/日期；
+- 每个实体最多输出 1 条合并观察，必须保留「最初态度/起点 → 关键转折 → 最新状态」完整演进链，严禁只留最新阶段而丢掉初始立场或路径/数值/日期；
 - priority 取该组内最高优先级（P0 > P1 > P2）；
 - eventDate 写该组最新事件的 YYYY-MM-DD；
 
@@ -134,10 +137,23 @@ export async function runReflector(
   const maxTokens = resolveBudget(opts.maxTokens)
   const triggerMultiplier = opts.triggerMultiplier ?? DEFAULT_TRIGGER_MULTIPLIER
   const maxActiveCount = opts.maxActiveCount ?? DEFAULT_MAX_ACTIVE_COUNT
+  const minFragments = opts.minEntityFragmentCount ?? DEFAULT_MIN_ENTITY_FRAGMENTS
 
   const hot = store.listHotObservations({ limit: 500 })
   const tokensBefore = estimateObsTokens(hot, estimate)
-  if (tokensBefore <= maxTokens * triggerMultiplier && hot.length <= maxActiveCount) {
+  const overBudget = tokensBefore > maxTokens * triggerMultiplier || hot.length > maxActiveCount
+  const hasEntityFragments = opts.generator !== undefined && minFragments > 0 && (() => {
+    const counts = new Map<string, number>()
+    for (const o of hot) {
+      const k = `${o.personaScope}\0${o.entityKey}`
+      const next = (counts.get(k) ?? 0) + 1
+      if (next >= minFragments) return true
+      counts.set(k, next)
+    }
+    return false
+  })()
+
+  if (!overBudget && !hasEntityFragments) {
     return {
       triggered: false,
       mergedGroups: 0,
@@ -168,8 +184,9 @@ export async function runReflector(
         list.push(o)
         byEntity.set(o.entityKey, list)
       }
+      const groupThreshold = overBudget ? 2 : Math.max(2, minFragments)
       const candidates = [...byEntity.entries()]
-        .filter(([, items]) => items.length >= 2)
+        .filter(([, items]) => items.length >= groupThreshold)
         .slice(0, 8)
         .map(([entity, items]) => ({ entity, items }))
 

@@ -162,4 +162,55 @@ describe('observations & reflector (M2 热层观察账本、L4 级联与后台�
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('总 token 未超预算但同实体观察碎片 >=3 且有 generator 时触发演进合并并保真起点与来源', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prts-w1b-refl-'))
+    const dbPath = join(dir, 'memory.sqlite')
+    const store = MemoryStore.open(dbPath)
+    try {
+      const t1 = store.recordTurn({ actor: 'owner', sessionId: 's-evo', turnIndex: 0, speaker: 'user', text: '起初对乐理不感兴趣' })
+      const t2 = store.recordTurn({ actor: 'owner', sessionId: 's-evo', turnIndex: 1, speaker: 'user', text: '2018年正式学乐理后中途放弃' })
+      const t3 = store.recordTurn({ actor: 'owner', sessionId: 's-evo', turnIndex: 2, speaker: 'user', text: '遇到导师后重燃对乐理的热情' })
+      store.recordObservation({ entityKey: 'music theory', summary: 'Initially uninterested in music theory', priority: 'P1', eventDateMs: Date.parse('2016-01-01T00:00:00Z'), sourceTurnIds: [t1] })
+      store.recordObservation({ entityKey: 'music theory', summary: 'Took classes in 2018 and lost interest', priority: 'P1', eventDateMs: Date.parse('2018-01-01T00:00:00Z'), sourceTurnIds: [t2] })
+      store.recordObservation({ entityKey: 'music theory', summary: 'Mentor connected theory to heritage and revived passion', priority: 'P1', eventDateMs: Date.parse('2025-01-01T00:00:00Z'), sourceTurnIds: [t3] })
+
+      // 无 generator 且未超预算时不得误触发归档
+      const noGen = await runReflector(store)
+      assert.equal(noGen.triggered, false, '无 generator 且未超预算不应触发')
+
+      // 有 generator 且同实体碎片 >=3 时应触发合并，且 prompt 明确要求保留最初→转折→最新演进链
+      let capturedPrompt = ''
+      const res = await runReflector(store, {
+        generator: {
+          model: 'mock-reflector',
+          async generate(prompt) {
+            capturedPrompt = prompt
+            return JSON.stringify({
+              merged: [
+                {
+                  entity: 'music theory',
+                  priority: 'P1',
+                  eventDate: '2025-01-01',
+                  summary: 'Initially uninterested (2016) -> tried classes in 2018 and lost interest -> mentor connected theory to heritage and revived passion (2025)',
+                },
+              ],
+            })
+          },
+        },
+      })
+      assert.equal(res.triggered, true, '同实体碎片 >=3 且有 generator 应触发合并')
+      assert.equal(res.mergedGroups, 1)
+      assert.equal(res.createdCount, 1)
+      assert.equal(res.archivedCount, 3)
+      assert.match(capturedPrompt, /最初|初始|起点/)
+      assert.match(capturedPrompt, /转折/)
+      const hot = store.listHotObservations({ limit: 10 })
+      assert.equal(hot.length, 1)
+      assert.deepEqual([...hot[0]!.sourceTurnIds].sort(), [t1, t2, t3].sort())
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
