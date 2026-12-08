@@ -5,7 +5,7 @@
  * 与验收结局→情感/经验事实（DESIGN-05 / DESIGN-08）回写。
  */
 import { resolve } from 'node:path'
-import type { Ledger, TaskSnapshot } from '../../ledger/index.ts'
+import type { Ledger, TaskReviewBrief, TaskSnapshot } from '../../ledger/index.ts'
 import { runCleanRoomVerification } from '../../runtime/clean-room-verifier.ts'
 import { createEmotionSignals } from '../../runtime/emotion-signals.ts'
 import { selectOutcomeMood, type OutcomeMoodSelection } from '../../runtime/emotion-skill-outcome.ts'
@@ -27,7 +27,24 @@ export function renderTaskLine(
   const progress = steps.length === 0
     ? '0 步'
     : `${closed}/${steps.length} 步${unknown > 0 ? `（${unknown} unknown）` : ''}`
-  return `  ${t.id}  ${t.phase.padEnd(9)} ${progress.padEnd(22)} ${title}`
+  const badge = t.phase === 'verifying' && t.review !== undefined
+    ? ' [含审查面]'
+    : t.phase === 'blocked' && t.blockedReason?.code
+      ? ` [${t.blockedReason.code}]`
+      : ''
+  return `  ${t.id}  ${t.phase.padEnd(9)} ${progress.padEnd(22)} ${title}${badge}`
+}
+
+/** 格式化 30 秒核心假设/盲区审查面，供 `/accept` 裁决前快速扫读。 */
+export function formatReviewBrief(review: TaskReviewBrief | undefined): string[] {
+  if (review === undefined) return []
+  const lines = ['[prts] 30 秒审查面：']
+  if (review.assumptions.length > 0) lines.push(`  核心假设：${review.assumptions.join('；')}`)
+  if (review.blindSpots.length > 0) lines.push(`  未验证盲区：${review.blindSpots.join('；')}`)
+  if (review.riskBoundary) lines.push(`  风险边界：${review.riskBoundary}`)
+  if (review.tradeoffs) lines.push(`  取舍依据：${review.tradeoffs}`)
+  if (review.verification) lines.push(`  独立复核：${review.verification}`)
+  return lines
 }
 
 /** 未结相位（启动提示与 `/tasks` 默认视图共用）。verifying = 模型已声明完成、等博士裁决；paused = 挂起待续。 */
@@ -275,6 +292,11 @@ export async function runAccept(deps: ChatDeps, id: string, sessionId: string): 
     )
     if (evidence.length === 0) {
       deps.out('[prts] 注意：本任务无证据支撑，/accept 后即视为你已自行核实结果\n')
+    }
+    if (snap.review !== undefined) {
+      deps.out(formatReviewBrief(snap.review).join('\n') + '\n')
+    } else {
+      deps.out('[prts] 注意：本任务未附 30 秒审查面（核心假设/盲区未结构化登记）\n')
     }
     const accepted = deps.ledger.ownerAccept({ id: snap.id, revision: snap.revision })
     deps.out(`[prts] 已验收 ${accepted.id}（${accepted.phase}）\n`)

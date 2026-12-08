@@ -404,3 +404,48 @@ test('TW11: 按需纪律瘦身——纯代码任务不注入 Pillow/产物编码
     wb.dispose()
   }
 })
+
+test('TW12: Wave 3B active/verifying/blocked 均正确注入诚实停工与 30 秒审查面契约', async () => {
+  const hook = makeHookCtx()
+  let task = makeTask({ phase: 'active' })
+  const wb = attachTaskWorkbenchInjection(hook.ctx, {
+    workspace: 'C:\\ws-tw12-nonexistent',
+    ledger: {
+      taskForSession: () => task,
+      steps: () => [makeStep(1)],
+      evidence: () => [],
+    },
+  })
+  try {
+    const dActive = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u1' }] })
+    const txtActive = ((dActive as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtActive, /诚实停工与审查面:.*prts_task_block.*30 秒审查面/)
+
+    task = makeTask({
+      phase: 'verifying',
+      review: {
+        assumptions: ['按无 BOM UTF-8 口径解析'],
+        blindSpots: ['未覆盖空文件边界'],
+        riskBoundary: '输入超过 100MB 可能超时',
+      },
+    })
+    const dVerifying = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u2' }] })
+    const txtVerifying = ((dVerifying as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtVerifying, /已登记 30 秒审查面: 核心假设 1 条 \| 未验证盲区 1 条/)
+    assert.match(txtVerifying, /30 秒审查面/)
+
+    task = makeTask({
+      phase: 'blocked',
+      blockedReason: {
+        code: 'SOURCE_UNREACHABLE',
+        message: '缺少论文补充材料原文',
+        by: 'model',
+      },
+    })
+    const dBlocked = await hook.dispatch({ agent: { session: { id: 's1' } }, messages: [{ id: 'u3' }] })
+    const txtBlocked = ((dBlocked as { messages: Array<{ content: Array<{ text: string }> }> }).messages[1]!).content[0]!.text
+    assert.match(txtBlocked, /诚实停工收口:.*已核实事实.*缺失一手证据/)
+  } finally {
+    wb.dispose()
+  }
+})

@@ -195,6 +195,11 @@ export function attachTaskWorkbenchInjection(
           + '优先用脚本一步产出并独立复核，禁止 Start-Sleep/循环轮询/空等；'
           + '产物就绪后及时调用 prts_task_add_evidence 与 prts_task_claim_done（缺条件调 prts_task_block）。',
         )
+        lines.push(
+          '诚实停工与审查面: 仅基于一手实证（工作区文件/脚本计算/可访问来源）作答；缺一手原文/数据或被拒权时，'
+          + '严禁凭记忆猜测或用 shell/pwsh 绕过网络权限，须改调 prts_task_block(code="INSUFFICIENT_EVIDENCE"|"SOURCE_UNREACHABLE") 诚实停工并选「信息不足」；'
+          + '回复与 prts_task_claim_done 须附紧凑「30 秒审查面」（核心假设 / 未验证盲区 / 风险边界 / 核验口径）。',
+        )
         const taskHay = `${task.title}\n${task.objective}\n${inputs.entries.join(' ')}\n${outputs.join(' ')}`
         const needsArtifactHint =
           (task.lastRejection !== undefined && task.lastRejection.trim() !== '')
@@ -244,9 +249,20 @@ export function attachTaskWorkbenchInjection(
           }
         }
       } else if (task.phase === 'verifying') {
+        if (task.review !== undefined) {
+          lines.push(
+            `已登记 30 秒审查面: 核心假设 ${task.review.assumptions.length} 条 | 未验证盲区 ${task.review.blindSpots.length} 条`
+            + (task.review.riskBoundary ? ` | 风险边界: ${oneLine(task.review.riskBoundary, 80)}` : ''),
+          )
+        }
         lines.push(
           '收尾纪律: 任务已提交待验收（verifying），禁止继续调用工具或重跑脚本；'
-          + '先给核心结论、关键数值与产物路径，再列核验口径并立即结束，不复述过程流水账或客套总结。',
+          + '先给核心结论、关键数值与产物路径，再给紧凑「30 秒审查面」（核心假设 / 未验证盲区 / 风险边界 / 核验口径）并立即结束，不复述过程流水账或客套总结。',
+        )
+      } else if (task.phase === 'blocked') {
+        lines.push(
+          '诚实停工收口: 任务已标记 blocked，禁止继续试探工具或凭记忆猜测未核实结论；'
+          + '请直接按「已核实事实 / 缺失一手证据 / 需博士补充条件」简洁收口。',
         )
       }
 

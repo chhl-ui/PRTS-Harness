@@ -20,7 +20,10 @@ export interface LoopHintInjection {
 
 function formatLoopHint(hint: LoopHintEvent): string {
   if (hint.kind === 'consecutive-denials') {
-    return `[防空转提示] 工具 ${hint.tool} 在本轮已连续被权限/审批拒绝 ${hint.count} 次并已熔断。严禁更换 URL 或参数继续重试该工具；请立刻改用本地工具、基于已有信息直接给出最终答案，或诚实说明缺少权限并结束本轮。`
+    return `[防空转提示] 工具 ${hint.tool} 在本轮已连续被权限/审批拒绝 ${hint.count} 次并已熔断。严禁更换 URL/参数重试，严禁通过 shell/pwsh 绕过网络权限，也严禁凭训练记忆猜测或编造缺失的一手事实；若所需一手来源不可达，请立刻调用 prts_task_block（code="SOURCE_UNREACHABLE" 或 "INSUFFICIENT_EVIDENCE"）诚实停工，或在回复中直接选择/声明证据不足并结束本轮。`
+  }
+  if (hint.kind === 'cross-tool-denials') {
+    return `[防空转提示] 本轮外部工具（${hint.tool}）已累计被权限/审批拒绝 ${hint.count} 次。严禁继续轮换联网工具或通过 shell/pwsh 绕过网络限制，更严禁凭训练记忆猜测或编造未读到的原文/数据结论；仅对已有工作区一手证据可核实的内容作答，若关键一手来源不可达请立刻调用 prts_task_block（code="SOURCE_UNREACHABLE" 或 "INSUFFICIENT_EVIDENCE"）诚实停工，或直接选择/声明证据不足。`
   }
   if (hint.kind === 'identical-repeat') {
     if (hint.count >= 5) {

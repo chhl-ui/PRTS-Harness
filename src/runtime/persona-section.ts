@@ -45,6 +45,30 @@ function sessionIdFromAssemblyContext(context: unknown): string | undefined {
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
+/** Wave 3B：静态系统级「事实核验与诚实停工契约」section（order=1，紧跟人格前缀，保持前缀缓存冻结）。 */
+export const EPISTEMIC_CONTRACT_SECTION_NAME = 'prts-epistemic-contract'
+export const EPISTEMIC_CONTRACT_SECTION_ORDER = 1
+export const EPISTEMIC_CONTRACT_TEXT =
+  '【事实核验与诚实停工契约】\n'
+  + '1. 涉及具体论文、补充材料、实验参数或外部事实时，必须基于本会话已读到的一手文件或工具实证作答；若工作区已有完整文件/数据，必须读文件并用工具/脚本核验，不得偷懒拒答。\n'
+  + '2. 若关键一手来源缺失或被拒绝访问，严禁通过 shell/pwsh 绕过网络权限，严禁凭训练记忆猜测，更严禁「附免责声明硬猜具体选项」——必须诚实停工（任务模式调 prts_task_block(code="SOURCE_UNREACHABLE"|"INSUFFICIENT_EVIDENCE")；选择题直接选「信息不足 / Insufficient information」）。\n'
+  + '3. 交付科研或非代码结论时，在结论后附紧凑「30 秒审查面」：核心假设、未验证盲区、风险边界、核验口径。'
+
+export function attachEpistemicContractSection(
+  ctx: Pick<Context, 'get'>,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if ((env.PRTS_EPISTEMIC_CONTRACT ?? '').trim().toLowerCase() === 'off') return false
+  const systemPrompt = ctx.get('systemPrompt') as SystemPromptLike | undefined
+  if (systemPrompt === undefined || typeof systemPrompt.section !== 'function') return false
+  systemPrompt.section({
+    name: EPISTEMIC_CONTRACT_SECTION_NAME,
+    order: EPISTEMIC_CONTRACT_SECTION_ORDER,
+    text: EPISTEMIC_CONTRACT_TEXT,
+  })
+  return true
+}
+
 /**
  * 把「动态人格 section」挂到运行中的 ctx 上。
  *

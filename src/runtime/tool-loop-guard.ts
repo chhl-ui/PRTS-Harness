@@ -62,7 +62,7 @@ export interface LoopObservation {
 }
 
 export interface LoopHintEvent {
-  kind: 'identical-repeat' | 'consecutive-errors' | 'same-tool-flood' | 'consecutive-denials'
+  kind: 'identical-repeat' | 'consecutive-errors' | 'same-tool-flood' | 'consecutive-denials' | 'cross-tool-denials'
   sessionId: string
   tool: string
   count: number
@@ -94,7 +94,7 @@ export interface LoopBlockDecision {
   abort: boolean
   count: number
   fingerprint: string
-  reason?: 'repeat' | 'cycle' | 'denied'
+  reason?: 'repeat' | 'cycle' | 'denied' | 'net-bypass' | 'error-streak'
 }
 
 /**
@@ -123,10 +123,31 @@ export function fingerprintArgs(args: unknown): string {
   return createHash('sha256').update(JSON.stringify(canon(args)) ?? 'null').digest('hex').slice(0, 16)
 }
 
-const DEFAULT_FLOOD_TOOLS: readonly string[] = ['prts_kb_search', 'grep', 'glob', 'read']
+const DEFAULT_FLOOD_TOOLS: readonly string[] = [
+  'prts_kb_search',
+  'prts_memory_recall',
+  'prts_session_recall',
+  'grep',
+  'glob',
+  'read',
+]
 /** 写/改工作区文件成功后，此前命令类工具（如 pwsh 跑测试）的重复计数应失效，避免误杀正常「改码→跑测试」迭代。 */
 const WORKSPACE_MUTATION_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'apply_patch'])
 const SHELL_COMMAND_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'sh', 'cmd'])
+const NETWORK_TOOLS: ReadonlySet<string> = new Set([
+  'web_search',
+  'web_fetch',
+  'prts_web_search',
+  'prts_web_fetch',
+  'prts_academic_search',
+])
+const SHELL_NET_BYPASS_RE = /\b(?:Invoke-WebRequest|Invoke-RestMethod|curl|wget|urllib|requests\.(?:get|post|request|head)|httpx|aiohttp|http\.client|WebClient)\b|https?:\/\/(?:doi\.org|dx\.doi\.org|www\.nature\.com|pubmed|www\.ebi\.ac\.uk|api\.crossref\.org|export\.arxiv\.org|arxiv\.org|pmc\.ncbi\.nlm\.nih\.gov|web\.archive\.org|api\.semanticscholar\.org)/i
+
+function isShellNetBypassAttempt(toolName: string, args: unknown): boolean {
+  if (!SHELL_COMMAND_TOOLS.has(toolName)) return false
+  const text = typeof args === 'string' ? args : JSON.stringify(args ?? '')
+  return SHELL_NET_BYPASS_RE.test(text)
+}
 
 function isShellFingerprint(fp: string): boolean {
   const idx = fp.indexOf(':')
@@ -172,6 +193,10 @@ export class ToolLoopGuard {
   private readonly errorStreak = new Map<string, number>()
   /** sessionId → (toolName → 本回合累计权限/审批拒绝次数，该工具成功执行 1 次即清零)。 */
   private readonly toolDenials = new Map<string, Map<string, number>>()
+  /** sessionId → 本回合跨工具累计权限/审批拒绝（防 web_search/web_fetch/academic_search 轮换试探）。 */
+  private readonly sessionDenials = new Map<string, { count: number; tools: Set<string> }>()
+  /** sessionId → 本回合联网工具族权限拒绝记录（用于跨工具断路与防 shell 绕过联网）。 */
+  private readonly networkDenials = new Map<string, { count: number; tools: Set<string> }>()
   /** sessionId → 同一 flood 工具连续调用次数。 */
   private readonly toolRun = new Map<string, { tool: string; count: number }>()
   /** sessionId → 待消费的软干预提示。 */
@@ -243,6 +268,41 @@ export class ToolLoopGuard {
       }
     }
 
+    const netDeny = this.networkDenials.get(sessionId)
+    if (netDeny !== undefined && netDeny.count > 0) {
+      if (NETWORK_TOOLS.has(toolName) && netDeny.tools.size >= 2) {
+        const nextNet = netDeny.count + 1
+        return {
+          blocked: true,
+          abort: nextNet >= this.denialAbortThreshold,
+          count: nextNet,
+          fingerprint,
+          reason: 'denied',
+        }
+      }
+      if (isShellNetBypassAttempt(toolName, args)) {
+        return {
+          blocked: true,
+          abort: false,
+          count: netDeny.count + 1,
+          fingerprint,
+          reason: 'net-bypass',
+        }
+      }
+    }
+
+    const prevErrors = this.errorStreak.get(sessionId) ?? 0
+    if (prevErrors >= 10) {
+      const nextErr = prevErrors + 1
+      return {
+        blocked: true,
+        abort: nextErr >= 12,
+        count: nextErr,
+        fingerprint,
+        reason: 'error-streak',
+      }
+    }
+
     const prev = this.state.get(sessionId)
     const nextStreak = prev !== undefined && prev.fingerprint === fingerprint ? prev.count + 1 : 1
     const win = this.recentWindow.get(sessionId)
@@ -302,6 +362,8 @@ export class ToolLoopGuard {
     else this.errorStreak.delete(o.sessionId)
 
     let denialCount = 0
+    let sessionDenialCount = 0
+    let sessionDeniedTools = ''
     if (o.isPermissionDenial === true) {
       let byTool = this.toolDenials.get(o.sessionId)
       if (byTool === undefined) {
@@ -310,8 +372,31 @@ export class ToolLoopGuard {
       }
       denialCount = (byTool.get(o.toolName) ?? 0) + 1
       byTool.set(o.toolName, denialCount)
+
+      let sd = this.sessionDenials.get(o.sessionId)
+      if (sd === undefined) {
+        sd = { count: 0, tools: new Set<string>() }
+        this.sessionDenials.set(o.sessionId, sd)
+      }
+      sd.count += 1
+      sd.tools.add(o.toolName)
+      sessionDenialCount = sd.count
+      sessionDeniedTools = [...sd.tools].join('/')
+
+      if (NETWORK_TOOLS.has(o.toolName)) {
+        let nd = this.networkDenials.get(o.sessionId)
+        if (nd === undefined) {
+          nd = { count: 0, tools: new Set<string>() }
+          this.networkDenials.set(o.sessionId, nd)
+        }
+        nd.count += 1
+        nd.tools.add(o.toolName)
+      }
     } else if (o.isError !== true) {
       this.toolDenials.get(o.sessionId)?.delete(o.toolName)
+      if (NETWORK_TOOLS.has(o.toolName)) {
+        this.networkDenials.delete(o.sessionId)
+      }
     }
 
     let floodCount = 0
@@ -330,6 +415,13 @@ export class ToolLoopGuard {
         sessionId: o.sessionId,
         tool: o.toolName,
         count: denialCount,
+      })
+    } else if (o.isPermissionDenial === true && sessionDenialCount >= 2) {
+      this.pendingHints.set(o.sessionId, {
+        kind: 'cross-tool-denials',
+        sessionId: o.sessionId,
+        tool: sessionDeniedTools,
+        count: sessionDenialCount,
       })
     } else if (repeatCount >= this.softRepeatThreshold) {
       this.pendingHints.set(o.sessionId, {
@@ -357,18 +449,29 @@ export class ToolLoopGuard {
       })
     }
 
-    const hitDenialSuspect = o.isPermissionDenial === true && denialCount > this.consecutiveDenialThreshold
+    const netDenyAfter = this.networkDenials.get(o.sessionId)
+    const hitCrossNetDenial = o.isPermissionDenial === true
+      && NETWORK_TOOLS.has(o.toolName)
+      && netDenyAfter !== undefined
+      && netDenyAfter.tools.size >= 2
+      && netDenyAfter.count > 2
+    const hitErrorStreakSuspect = o.isError === true && errors > 10
+    const hitDenialSuspect = (o.isPermissionDenial === true && denialCount > this.consecutiveDenialThreshold)
+      || hitCrossNetDenial
     const hitCycleSuspect = cycleLen >= this.cycleBlockThreshold
     const hitRepeatSuspect = count >= this.threshold || windowCount >= this.windowThreshold
-    if (!hitRepeatSuspect && !hitCycleSuspect && !hitDenialSuspect) return { kind: 'ok', count }
+    if (!hitRepeatSuspect && !hitCycleSuspect && !hitDenialSuspect && !hitErrorStreakSuspect) return { kind: 'ok', count }
     const suspectCount = Math.max(
       hitRepeatSuspect ? Math.max(count, windowCount) : 0,
       hitCycleSuspect ? cycleLen : 0,
-      hitDenialSuspect ? denialCount : 0,
+      hitDenialSuspect ? Math.max(denialCount, netDenyAfter?.count ?? 0) : 0,
+      hitErrorStreakSuspect ? errors : 0,
     )
     const abort = Math.max(count, windowCount) >= this.abortThreshold
       || cycleLen >= this.cycleAbortThreshold
       || (o.isPermissionDenial === true && denialCount >= this.denialAbortThreshold)
+      || (hitCrossNetDenial && (netDenyAfter?.count ?? 0) >= this.denialAbortThreshold)
+      || (o.isError === true && errors >= 12)
     if (abort) this.abortTriggered.add(o.sessionId)
     const event: SuspectEvent = {
       kind: 'tool.loop.suspected',
@@ -394,6 +497,8 @@ export class ToolLoopGuard {
       this.abortTriggered.clear()
       this.errorStreak.clear()
       this.toolDenials.clear()
+      this.sessionDenials.clear()
+      this.networkDenials.clear()
       this.toolRun.clear()
       this.pendingHints.clear()
     } else {
@@ -402,6 +507,8 @@ export class ToolLoopGuard {
       this.abortTriggered.delete(sessionId)
       this.errorStreak.delete(sessionId)
       this.toolDenials.delete(sessionId)
+      this.sessionDenials.delete(sessionId)
+      this.networkDenials.delete(sessionId)
       this.toolRun.delete(sessionId)
       this.pendingHints.delete(sessionId)
     }

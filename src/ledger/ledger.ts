@@ -23,9 +23,11 @@ import type {
   LedgerEventRow,
   ReproCapsule,
   StepRecord,
+  TaskBlockedReason,
   TaskId,
   TaskPhase,
   TaskRef,
+  TaskReviewBrief,
   TaskSnapshot,
   Usage,
   VerifyChainResult,
@@ -51,6 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   objective TEXT NOT NULL,
   phase TEXT NOT NULL,
   blocked_json TEXT,
+  review_json TEXT,
   last_rejection TEXT,
   acceptance_json TEXT NOT NULL,
   budget_json TEXT NOT NULL,
@@ -92,6 +95,7 @@ interface TaskRow {
   objective: string
   phase: string
   blocked_json: string | null
+  review_json?: string | null
   last_rejection: string | null
   acceptance_json: string
   budget_json: string
@@ -154,6 +158,76 @@ export function ensureEvidenceReproColumn(db: DatabaseSync): void {
   if (!cols.includes('repro_json')) {
     db.exec('ALTER TABLE evidence ADD COLUMN repro_json TEXT')
   }
+}
+
+export function ensureTasksReviewColumn(db: DatabaseSync): void {
+  const cols = (db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name)
+  if (!cols.includes('review_json')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN review_json TEXT')
+  }
+}
+
+const REVIEW_FIELDS = new Set(['assumptions', 'blindSpots', 'riskBoundary', 'tradeoffs', 'verification'])
+const MAX_REVIEW_LIST_ITEMS = 8
+const MAX_REVIEW_ITEM_CHARS = 240
+const MAX_REVIEW_TEXT_CHARS = 320
+
+function clipText(raw: string, maxChars: number): string {
+  const s = raw.replace(/\s+/g, ' ').trim()
+  if (s.length <= maxChars) return s
+  return `${s.slice(0, maxChars - 1)}…`
+}
+
+function sanitizeStringList(raw: unknown, fieldName: string): string[] {
+  if (!Array.isArray(raw)) {
+    raise('INVALID_INPUT', `${fieldName} must be an array of strings`)
+  }
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      raise('INVALID_INPUT', `${fieldName} entries must be strings`)
+    }
+    const clean = clipText(item, MAX_REVIEW_ITEM_CHARS)
+    if (clean !== '' && out.length < MAX_REVIEW_LIST_ITEMS) {
+      out.push(clean)
+    }
+  }
+  return out
+}
+
+export function validateTaskReviewBrief(raw: unknown): TaskReviewBrief {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    raise('INVALID_INPUT', 'review must be a plain object')
+  }
+  const obj = raw as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (!REVIEW_FIELDS.has(key)) {
+      raise('INVALID_INPUT', `unknown review field: ${key}`)
+    }
+  }
+  const assumptions = obj.assumptions === undefined ? [] : sanitizeStringList(obj.assumptions, 'review.assumptions')
+  const blindSpots = obj.blindSpots === undefined ? [] : sanitizeStringList(obj.blindSpots, 'review.blindSpots')
+  const out: TaskReviewBrief = { assumptions, blindSpots }
+  for (const key of ['riskBoundary', 'tradeoffs', 'verification'] as const) {
+    const val = obj[key]
+    if (val !== undefined) {
+      if (typeof val !== 'string') {
+        raise('INVALID_INPUT', `review.${key} must be a string`)
+      }
+      const clean = clipText(val, MAX_REVIEW_TEXT_CHARS)
+      if (clean !== '') out[key] = clean
+    }
+  }
+  if (
+    out.assumptions.length === 0
+    && out.blindSpots.length === 0
+    && out.riskBoundary === undefined
+    && out.tradeoffs === undefined
+    && out.verification === undefined
+  ) {
+    raise('INVALID_INPUT', 'review must include at least one non-empty field (assumptions, blindSpots, riskBoundary, tradeoffs, or verification)')
+  }
+  return out
 }
 
 function validateReproCapsule(raw: unknown): ReproCapsule {
@@ -244,6 +318,7 @@ export class Ledger {
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec(SCHEMA)
     ensureEvidenceReproColumn(db)
+    ensureTasksReviewColumn(db)
     return new Ledger(db, opts?.now ?? (() => Date.now()), false, true)
   }
 
@@ -253,6 +328,7 @@ export class Ledger {
     if (!readOnly) {
       db.exec(SCHEMA)
       ensureEvidenceReproColumn(db)
+      ensureTasksReviewColumn(db)
     }
     return new Ledger(db, opts?.now ?? (() => Date.now()), readOnly, false)
   }
@@ -325,9 +401,12 @@ export class Ledger {
       updatedAt: row.updated_at,
     }
     if (row.phase === 'blocked' && row.blocked_json) {
-      // 存的是 {code, message, by}（fold.ts 的 task.blocked 分支从事件 actor 取 by）。
+      // 存的是 {code, message, by, missingEvidence?, verifiedFacts?}（fold.ts 的 task.blocked 分支从事件 actor 取 by）。
       // 按快照声明的完整形状断言，别在这里窄化——窄化会让 `by` 在类型上消失。
-      snap.blockedReason = JSON.parse(row.blocked_json) as NonNullable<TaskSnapshot['blockedReason']>
+      snap.blockedReason = JSON.parse(row.blocked_json) as TaskBlockedReason
+    }
+    if (typeof row.review_json === 'string' && row.review_json !== '') {
+      snap.review = JSON.parse(row.review_json) as TaskReviewBrief
     }
     if (row.last_rejection !== null) {
       snap.lastRejection = row.last_rejection
@@ -602,10 +681,26 @@ export class Ledger {
     return this.transition(actor, ref, 'pause', ['active'], 'task.paused', {})
   }
 
-  block(actor: Actor, ref: TaskRef, reason: { code: string; message: string }): TaskSnapshot {
+  block(
+    actor: Actor,
+    ref: TaskRef,
+    reason: { code: string; message: string; missingEvidence?: string[]; verifiedFacts?: string[] },
+  ): TaskSnapshot {
     Ledger.nonEmpty(reason?.code, 'reason.code')
     Ledger.nonEmpty(reason?.message, 'reason.message')
-    return this.transition(actor, ref, 'block', ['active'], 'task.blocked', reason)
+    const payload: Record<string, unknown> = {
+      code: reason.code.trim(),
+      message: reason.message.trim(),
+    }
+    if (reason.missingEvidence !== undefined) {
+      const clean = sanitizeStringList(reason.missingEvidence, 'reason.missingEvidence')
+      if (clean.length > 0) payload.missingEvidence = clean
+    }
+    if (reason.verifiedFacts !== undefined) {
+      const clean = sanitizeStringList(reason.verifiedFacts, 'reason.verifiedFacts')
+      if (clean.length > 0) payload.verifiedFacts = clean
+    }
+    return this.transition(actor, ref, 'block', ['active'], 'task.blocked', payload)
   }
 
   unblock(actor: Actor, ref: TaskRef): TaskSnapshot {
@@ -652,10 +747,12 @@ export class Ledger {
   claimDone(
     actor: Actor,
     ref: TaskRef,
-    opts?: { requireReproCapsule?: boolean; verifyArtifacts?: boolean },
+    opts?: { requireReproCapsule?: boolean; verifyArtifacts?: boolean; review?: TaskReviewBrief },
   ): TaskSnapshot {
+    const review = opts?.review === undefined ? undefined : validateTaskReviewBrief(opts.review)
+    const payload = review === undefined ? {} : { review }
     if (!opts?.requireReproCapsule && !opts?.verifyArtifacts) {
-      return this.transition(actor, ref, 'claimDone', ['active'], 'task.done-claimed', {})
+      return this.transition(actor, ref, 'claimDone', ['active'], 'task.done-claimed', payload)
     }
     return this.tx(() => {
       const row = this.mustTask(ref.id)
@@ -689,7 +786,7 @@ export class Ledger {
           }
         }
       }
-      this.appendEvent(row.task_id, row.revision + 1, 'task.done-claimed', actor, {})
+      this.appendEvent(row.task_id, row.revision + 1, 'task.done-claimed', actor, payload)
       return this.snapshot(row.task_id)
     })
   }

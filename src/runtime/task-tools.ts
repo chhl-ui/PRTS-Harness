@@ -32,7 +32,16 @@ import { extname } from 'node:path'
 import { verifyArtifact } from '../artifacts/index.ts'
 import { resolveWorkspacePath } from '../authority/index.ts'
 import type { Authority } from '../authority/index.ts'
-import type { Actor, Ledger, ReproCapsule, StepRecord, TaskId, TaskSnapshot } from '../ledger/index.ts'
+import type {
+  Actor,
+  Ledger,
+  ReproCapsule,
+  StepRecord,
+  TaskBlockedReason,
+  TaskId,
+  TaskReviewBrief,
+  TaskSnapshot,
+} from '../ledger/index.ts'
 
 /** 只用到 register 这一个方法——不把整个 tools 服务拖进依赖。 */
 export interface ToolRegistry {
@@ -87,6 +96,8 @@ export const CLAIM_DONE_DESCRIPTION =
   '声明任务已完成。任务进入 verifying，等待博士 /accept 裁决；你不能自己判定完成。'
   + '完成前必须做一次独立于主路径的复核（换工具 / 换口径 / 重新读落盘产物），'
   + '并把复核方法与结果写进 evidence——同一份数据内部自洽（如条目求和等于首行合计）不算复核。'
+  + '建议附 review（30 秒审查面：核心假设 assumptions、未验证盲区 blindSpots、风险边界 riskBoundary、取舍依据 tradeoffs、独立复核口径 verification）；'
+  + '若关键一手来源缺失或被拒权，严禁凭记忆猜测后调用本工具，必须改用 prts_task_block 诚实停工。'
 
 /** 前缀兜底：漏登记的工具也不会自记账，但会打一次 stderr 让名单漂移可见。 */
 const LEDGER_TOOL_PREFIX = 'prts_task_'
@@ -264,7 +275,8 @@ interface TaskDetail {
   resume: TaskSnapshot['resume']
   usage: TaskSnapshot['usage']
   budget: TaskSnapshot['budget']
-  blockedReason?: { code: string; message: string; by?: string }
+  blockedReason?: TaskBlockedReason
+  review?: TaskReviewBrief
   lastRejection?: string
 }
 
@@ -292,6 +304,7 @@ function buildDetail(ledger: Ledger, taskId: TaskId): TaskDetail {
     budget: snap.budget,
   }
   if (snap.blockedReason !== undefined) detail.blockedReason = snap.blockedReason
+  if (snap.review !== undefined) detail.review = snap.review
   if (snap.lastRejection !== undefined) detail.lastRejection = snap.lastRejection
   return detail
 }
@@ -317,6 +330,20 @@ function detailMessage(d: TaskDetail): string {
     // 报出 by：model 只能解除自己造成的阻塞，看不到归因就会直接去试 unblock 然后被拒。
     const by = d.blockedReason.by !== undefined ? `（由 ${d.blockedReason.by} 造成）` : ''
     lines.push(`阻塞：${d.blockedReason.code} — ${d.blockedReason.message}${by}`)
+    if (d.blockedReason.missingEvidence && d.blockedReason.missingEvidence.length > 0) {
+      lines.push(`缺失一手证据：${d.blockedReason.missingEvidence.join('；')}`)
+    }
+    if (d.blockedReason.verifiedFacts && d.blockedReason.verifiedFacts.length > 0) {
+      lines.push(`已核实事实：${d.blockedReason.verifiedFacts.join('；')}`)
+    }
+  }
+  if (d.review !== undefined) {
+    lines.push('30 秒审查面：')
+    if (d.review.assumptions.length > 0) lines.push(`  核心假设：${d.review.assumptions.join('；')}`)
+    if (d.review.blindSpots.length > 0) lines.push(`  未验证盲区：${d.review.blindSpots.join('；')}`)
+    if (d.review.riskBoundary) lines.push(`  风险边界：${d.review.riskBoundary}`)
+    if (d.review.tradeoffs) lines.push(`  取舍依据：${d.review.tradeoffs}`)
+    if (d.review.verification) lines.push(`  独立复核：${d.review.verification}`)
   }
   if (d.lastRejection !== undefined) lines.push(`上次验收未通过：${d.lastRejection}`)
   lines.push(d.evidence.length > 0
@@ -616,26 +643,97 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
     },
   )
 
+  /** 清洗可选 30 秒审查面：滤除模型常填的空数组/空串/null 占位值，全空视为省略；非法非空值交由 ledger 拒绝。 */
+  const sanitizeReview = (raw: unknown): TaskReviewBrief | undefined => {
+    if (raw === undefined || raw === null) return undefined
+    if (typeof raw !== 'object' || Array.isArray(raw)) return raw as TaskReviewBrief
+    const obj = raw as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    let hasContent = false
+    for (const [key, val] of Object.entries(obj)) {
+      if (val === undefined || val === null) continue
+      if (key === 'assumptions' || key === 'blindSpots') {
+        if (!Array.isArray(val)) {
+          out[key] = val
+          hasContent = true
+        } else {
+          const items = val.filter((x) => typeof x !== 'string' || x.trim() !== '')
+          if (items.length > 0) {
+            out[key] = items
+            hasContent = true
+          }
+        }
+      } else if (key === 'riskBoundary' || key === 'tradeoffs' || key === 'verification') {
+        if (typeof val !== 'string' || val.trim() !== '') {
+          out[key] = val
+          hasContent = true
+        }
+      } else {
+        out[key] = val
+        hasContent = true
+      }
+    }
+    return hasContent ? (out as unknown as TaskReviewBrief) : undefined
+  }
+
+  const sanitizeOptionalStringList = (raw: unknown): string[] | undefined => {
+    if (raw === undefined || raw === null) return undefined
+    if (!Array.isArray(raw)) return raw as string[]
+    const clean = raw.filter((x) => typeof x !== 'string' || x.trim() !== '') as string[]
+    return clean.length > 0 ? clean : undefined
+  }
+
   writeTool(
     'prts_task_claim_done',
     CLAIM_DONE_DESCRIPTION,
-    { type: 'object', properties: { ...TASK_ID_PARAM }, additionalProperties: false },
+    {
+      type: 'object',
+      properties: {
+        ...TASK_ID_PARAM,
+        review: {
+          type: 'object',
+          description: '30 秒核心审查面（可选但强烈建议）：把隐蔽假设、未验证盲区、出错边界与独立复核口径结构化交给博士拍板。',
+          properties: {
+            assumptions: { type: 'array', items: { type: 'string' }, description: '核心假设或口径选择（每条简明一句）' },
+            blindSpots: { type: 'array', items: { type: 'string' }, description: '未验证盲区或缺失一手来源' },
+            riskBoundary: { type: 'string', description: '最可能出错的边界条件或敏感阈值' },
+            tradeoffs: { type: 'string', description: '多方案/口径取舍依据' },
+            verification: { type: 'string', description: '独立复核方法与口径（未做独立复核应写 none）' },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
     { task: { type: 'object' } },
-    (c) => {
-      const snap = ledger.claimDone(c.model, refOf(taskIdOf(c)), { verifyArtifacts: true })
-      return { message: `已声明完成（${snap.phase}），等待博士裁决`, task: summarize(snap) }
+    (c, a) => {
+      const review = sanitizeReview(a.review)
+      const snap = ledger.claimDone(c.model, refOf(taskIdOf(c)), {
+        verifyArtifacts: true,
+        ...(review === undefined ? {} : { review }),
+      })
+      const suffix = snap.review !== undefined ? '（已附 30 秒审查面）' : ''
+      return { message: `已声明完成（${snap.phase}）${suffix}，等待博士裁决`, task: summarize(snap) }
     },
   )
 
   writeTool(
     'prts_task_block',
-    '标记当前任务被阻塞，写明原因。阻塞由你造成时也只能由你或博士解除。',
+    '诚实停工/标记当前任务被阻塞。当关键一手来源不可达、缺少原文/数据、权限被拒或前提矛盾无法核实时，'
+    + '必须主动调用本工具诚实停工，严禁凭训练记忆猜测或绕过权限。'
+    + '推荐标准 code：INSUFFICIENT_EVIDENCE（证据不足）/ SOURCE_UNREACHABLE（一手来源不可达）/ '
+    + 'PERMISSION_DENIED（权限被拒）/ CONFLICTING_PREMISE（前提矛盾）。阻塞由你造成时也只能由你或博士解除。',
     {
       type: 'object',
       properties: {
         ...TASK_ID_PARAM,
-        code: { type: 'string', description: '阻塞原因的机器可读代号' },
-        message: { type: 'string', description: '阻塞原因的人读说明' },
+        code: {
+          type: 'string',
+          description: '停工/阻塞代号（推荐 INSUFFICIENT_EVIDENCE / SOURCE_UNREACHABLE / PERMISSION_DENIED / CONFLICTING_PREMISE）',
+        },
+        message: { type: 'string', description: '诚实停工/阻塞的人读说明与需博士补充的条件' },
+        missingEvidence: { type: 'array', items: { type: 'string' }, description: '缺失的一手文件/论文/权限清单（可选）' },
+        verifiedFacts: { type: 'array', items: { type: 'string' }, description: '停工前已通过一手工具核实的事实（可选）' },
       },
       required: ['code', 'message'],
       additionalProperties: false,
@@ -646,8 +744,15 @@ export function createTaskTools(tools: ToolRegistry, deps: TaskToolDeps): TaskTo
       if (required.trim() === '') throw new Error('prts: code 必须是非空字符串')
       const why = String(a.message ?? '')
       if (why.trim() === '') throw new Error('prts: message 必须是非空字符串')
-      const snap = ledger.block(c.model, refOf(taskIdOf(c)), { code: required, message: why })
-      return { message: `已标记阻塞：${why}`, task: summarize(snap) }
+      const missingEvidence = sanitizeOptionalStringList(a.missingEvidence)
+      const verifiedFacts = sanitizeOptionalStringList(a.verifiedFacts)
+      const snap = ledger.block(c.model, refOf(taskIdOf(c)), {
+        code: required,
+        message: why,
+        ...(missingEvidence === undefined ? {} : { missingEvidence }),
+        ...(verifiedFacts === undefined ? {} : { verifiedFacts }),
+      })
+      return { message: `已标记阻塞（${required.trim()}）：${why}`, task: summarize(snap) }
     },
   )
 

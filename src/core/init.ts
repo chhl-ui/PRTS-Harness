@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { ensureEvidenceReproColumn, SCHEMA as LEDGER_SCHEMA } from '../ledger/ledger.ts'
+import { ensureEvidenceReproColumn, ensureTasksReviewColumn, SCHEMA as LEDGER_SCHEMA } from '../ledger/ledger.ts'
 import { SCHEMA as AUDIT_SCHEMA } from '../audit/audit.ts'
 
 /**
@@ -17,6 +17,7 @@ export function openCoreDb(dbPath: string): DatabaseSync {
     try {
       db.exec(LEDGER_SCHEMA)
       ensureEvidenceReproColumn(db)
+      ensureTasksReviewColumn(db)
       db.exec(AUDIT_SCHEMA)
       db.exec('COMMIT')
     } catch (e) {

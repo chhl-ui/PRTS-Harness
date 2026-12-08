@@ -123,7 +123,7 @@ import type { PersonaStore } from '../persona/index.ts'
 import type { EmotionStore } from '../emotion/index.ts'
 import type { KbStore } from '../kb/index.ts'
 import { attachSpill, resolveSpillRoot } from '../spill/wiring.ts'
-import { attachPersonaSection } from './persona-section.ts'
+import { attachEpistemicContractSection, attachPersonaSection } from './persona-section.ts'
 import type { DeviceTwinRegistry } from '../devices/index.ts'
 import { createVoiceBridge, type VoiceBridge } from './voice-bridge.ts'
 import { createClosureSentinel, type ClosureSentinel } from './closure-sentinel.ts'
@@ -1472,6 +1472,7 @@ async function wireBootedRuntime(params: {
   disposables.add('hooks', detachTurnStop, 'detachTurnStop')
 
   if (ctx.get('loader') !== undefined) appReady.commit()
+  attachEpistemicContractSection(ctx as never)
   if (persona !== undefined) {
     const attached = attachPersonaSection(
       ctx as never,

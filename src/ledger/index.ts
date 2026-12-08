@@ -15,7 +15,8 @@
  * 本库按声明的 actor 执行权限矩阵，不验证 actor 的真实来源；
  * 来源真实性由宿主通道的不可伪造性保证。
  */
-export { Ledger } from './ledger.ts'
+export { Ledger, validateTaskReviewBrief, ensureTasksReviewColumn } from './ledger.ts'
+export { HONEST_STOP_CODES } from './types.ts'
 export { LedgerError } from './errors.ts'
 export { canonicalJson, eventHash, sha256hex, ZERO_HASH } from '../chain/index.ts'
 export { applyEvent, usageExceeded } from './fold.ts'
@@ -48,9 +49,12 @@ export type {
   ReproCapsule,
   StepRecord,
   StepStatus,
+  HonestStopCode,
+  TaskBlockedReason,
   TaskId,
   TaskPhase,
   TaskRef,
+  TaskReviewBrief,
   TaskSnapshot,
   Usage,
   VerifyChainResult,

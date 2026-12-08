@@ -65,8 +65,21 @@ export interface LedgerHooks {
 function formatLoopBlockMessage(toolName: string, block: LoopBlockDecision): string {
   if (block.reason === 'denied') {
     return (
-      `LOOP_GUARD_DENIAL_BLOCKED: 工具 ${toolName} 在本轮已连续被权限/审批拒绝（第 ${block.count} 次）并已熔断，`
-      + `严禁更换 URL 或参数继续重试。请立刻改用本地工具、基于已有信息直接给出最终答案，或诚实说明缺少权限。`
+      `LOOP_GUARD_DENIAL_BLOCKED: 工具 ${toolName} 在本轮已累计被权限/审批拒绝（第 ${block.count} 次）并已熔断，`
+      + `严禁更换 URL/参数重试或换用其他联网工具，也严禁通过 shell/pwsh 绕过网络权限，更严禁凭训练记忆猜测或附免责声明硬答。`
+      + `若所需一手来源不可达，必须立刻调用 prts_task_block(code="SOURCE_UNREACHABLE") 诚实停工，并在回答中选择/声明「信息不足 / Insufficient information」。`
+    )
+  }
+  if (block.reason === 'net-bypass') {
+    return (
+      `LOOP_GUARD_NET_BYPASS_BLOCKED: 本回合外部网络权限已被拒绝，严禁通过 ${toolName} 发起外部 HTTP/文献抓取绕过权限。`
+      + `严禁凭训练记忆猜测或附免责声明硬答；若缺少一手原文/补充材料，必须立刻调用 prts_task_block(code="SOURCE_UNREACHABLE") 诚实停工并选择「信息不足 / Insufficient information」。`
+    )
+  }
+  if (block.reason === 'error-streak') {
+    return (
+      `LOOP_GUARD_BLOCKED: 工具调用已连续失败 ${block.count} 次并已熔断，严禁继续盲试。`
+      + `若环境/依赖或一手来源确实缺失，请立刻调用 prts_task_block 诚实停工并说明具体卡点，不得凭记忆编造结论。`
     )
   }
   if (block.reason === 'cycle') {

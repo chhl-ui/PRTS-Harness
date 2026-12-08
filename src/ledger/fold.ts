@@ -94,16 +94,36 @@ export function applyEvent(db: DatabaseSync, e: LedgerEventRow): void {
       setPhase('active')
       break
     case 'task.blocked': {
-      const p = e.payload as { code: string; message: string }
-      setPhase('blocked', JSON.stringify({ code: p.code, message: p.message, by: e.actor.kind }))
+      const p = e.payload as {
+        code: string
+        message: string
+        missingEvidence?: string[]
+        verifiedFacts?: string[]
+      }
+      const blocked: Record<string, unknown> = {
+        code: p.code,
+        message: p.message,
+        by: e.actor.kind,
+      }
+      if (Array.isArray(p.missingEvidence) && p.missingEvidence.length > 0) {
+        blocked.missingEvidence = p.missingEvidence
+      }
+      if (Array.isArray(p.verifiedFacts) && p.verifiedFacts.length > 0) {
+        blocked.verifiedFacts = p.verifiedFacts
+      }
+      setPhase('blocked', JSON.stringify(blocked))
       break
     }
     case 'task.unblocked':
       setPhase('active')
       break
-    case 'task.done-claimed':
-      setPhase('verifying')
+    case 'task.done-claimed': {
+      const p = e.payload as { review?: unknown } | null | undefined
+      const reviewJson = p?.review !== undefined ? JSON.stringify(p.review) : null
+      db.prepare('UPDATE tasks SET phase = ?, blocked_json = NULL, review_json = ? WHERE task_id = ?')
+        .run('verifying', reviewJson, e.task_id)
       break
+    }
     case 'task.owner-accepted':
       setPhase('done')
       break
@@ -122,14 +142,14 @@ export function applyEvent(db: DatabaseSync, e: LedgerEventRow): void {
       if (p.ok) {
         setPhase('done')
       } else {
-        db.prepare('UPDATE tasks SET phase = ?, blocked_json = NULL, last_rejection = ? WHERE task_id = ?')
+        db.prepare('UPDATE tasks SET phase = ?, blocked_json = NULL, review_json = NULL, last_rejection = ? WHERE task_id = ?')
           .run('active', p.rejection ?? '', e.task_id)
       }
       break
     }
     case 'task.owner-rejected': {
       const p = e.payload as { reason: string }
-      db.prepare('UPDATE tasks SET phase = ?, blocked_json = NULL, last_rejection = ? WHERE task_id = ?')
+      db.prepare('UPDATE tasks SET phase = ?, blocked_json = NULL, review_json = NULL, last_rejection = ? WHERE task_id = ?')
         .run('active', p.reason, e.task_id)
       break
     }
