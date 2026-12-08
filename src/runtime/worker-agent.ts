@@ -6,8 +6,17 @@
  * - `resolveSubtaskReasoningEffort(env)`
  * - `origin: 'subagent'` 与 `delegationDepth: 1`
  */
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { applySubtaskToolPolicy, resolveSubtaskReasoningEffort } from './subtask.ts'
 import type { WorkerProfileId } from './worker-profiles.ts'
+
+/** 统一封装子会话文本用户消息，隔离 `@deepseek-ai/dsh-llm` 依赖不泄漏出 `src/runtime/`。 */
+export function createWorkerUserMessage(text: string): unknown {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+}
 
 export type WorkerRole = 'general' | 'verify' | 'background' | 'scout' | 'deep'
 

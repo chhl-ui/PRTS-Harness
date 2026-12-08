@@ -572,6 +572,8 @@ test('HB5 chat 运行中途后端掉线后，下一轮发消息前自动重新�
 
 test('HB6 运行时挂接独立心跳并随 dispose 清理（源码守卫）', () => {
   const start = readFileSync(fileURLToPath(new URL('../../src/runtime/start.ts', import.meta.url)), 'utf8')
+    + '\n'
+    + readFileSync(fileURLToPath(new URL('../../src/runtime/boot/lifecycle-services.ts', import.meta.url)), 'utf8')
   const serve = readFileSync(fileURLToPath(new URL('../../src/cli/chat-serve.ts', import.meta.url)), 'utf8')
   const main = readFileSync(fileURLToPath(new URL('../../src/cli/chat-main.ts', import.meta.url)), 'utf8')
   assert.match(start, /attachModelBackendHeartbeat\(/, 'start.ts 必须挂载运行期独立心跳')

@@ -16,7 +16,6 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isWithin, realpathBestEffort, resolveWorkspacePath, type Authority } from '../authority/index.ts'
 import { assistantAfterSeq, waitIdle } from '../runtime/agent-turn.ts'
 import type { CostArbiter } from '../cost/index.ts'
@@ -26,7 +25,12 @@ import { acquireWorkerResources, type WorkerResourceLease } from '../runtime/exe
 import type { LocalGpuMutex } from '../runtime/gpu-mutex.ts'
 import { ensureSubtaskDir, planSubtask, TASK_ID } from '../runtime/subtask.ts'
 import type { SuspectEvent } from '../runtime/tool-loop-guard.ts'
-import { createWorkerAgent, type WorkerAgentHandle, type WorkerAgentsService } from '../runtime/worker-agent.ts'
+import {
+  createWorkerAgent,
+  createWorkerUserMessage,
+  type WorkerAgentHandle,
+  type WorkerAgentsService,
+} from '../runtime/worker-agent.ts'
 import { resolveProfileAllowedTools, resolveWorkerProfile } from '../runtime/worker-profiles.ts'
 import type { WorkerRouteResolver } from '../runtime/worker-routing.ts'
 import { buildRepairInstruction, listRaceSiblingsToPrune } from './orchestrator.ts'
@@ -1078,10 +1082,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
       }
 
       const executionStartedAtMs = Date.now()
-      await Promise.resolve(handle.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: buildBranchPrompt(run, live.branch, deps.workspace, effectiveTimeoutMs, branchTaskContext) }],
-        source: { kind: 'user' },
-      })))
+      await Promise.resolve(handle.agent.followup(createWorkerUserMessage(
+        buildBranchPrompt(run, live.branch, deps.workspace, effectiveTimeoutMs, branchTaskContext),
+      )))
 
       remainingWallMs = wallDeadlineMs - Date.now()
       if (remainingWallMs <= 0) {
@@ -1439,10 +1442,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         if (typeof live.handle?.agent.steer !== 'function') {
           throw new Error(`exploration-runner: live agent for branch ${branchId} does not support steer()`)
         }
-        live.handle.agent.steer(createUserMessage({
-          content: [{ type: 'text', text: `[${actorTag}] ${trimmed}` }],
-          source: { kind: 'user' },
-        }))
+        live.handle.agent.steer(createWorkerUserMessage(`[${actorTag}] ${trimmed}`))
         emitProgress(runId, true)
         return { runId, branchId, delivered: true, mode: 'live-steer', updatedAtMs: nowMs }
       }
@@ -1545,10 +1545,7 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
         })
 
         const repairPrompt = buildRepairInstruction(branch, feedback)
-        await Promise.resolve(handle.agent.followup(createUserMessage({
-          content: [{ type: 'text', text: repairPrompt }],
-          source: { kind: 'user' },
-        })))
+        await Promise.resolve(handle.agent.followup(createWorkerUserMessage(repairPrompt)))
 
         const settled = await waitIdle(handle.agent, Math.max(5_000, wallDeadlineMs - Date.now()))
         const summary = settled ? await readSummaryBestEffort(repairSessionId, new AbortController().signal) : 'repair timeout'
@@ -1852,13 +1849,9 @@ export function createExplorationRunner(deps: ExplorationRunnerDeps): Exploratio
           .some((entry) => entry.branchId === branch.branchId)
         if (!hasBoardProgress) {
           try {
-            live.handle.agent.steer(createUserMessage({
-              content: [{
-                type: 'text',
-                text: '[系统回合预算] 这是最后一次模型生成。你的第一个动作必须且只能是调用 prts_board_post，模板：{"kind":"dead_end","title":"分支侦查截止","content":"已核实: ...；未能完成: ...；证据: ...","evidenceRefs":["<实际读取或产生文件的绝对路径>"]}。只有结论明确且 evidenceRefs 可复核时才可把 kind 改为 finding；没有可复核证据不得写 finding。content 必须 <=300 字。调用成功后立刻结束，禁止再调用任何其他工具。',
-              }],
-              source: { kind: 'user' },
-            }))
+            live.handle.agent.steer(createWorkerUserMessage(
+              '[系统回合预算] 这是最后一次模型生成。你的第一个动作必须且只能是调用 prts_board_post，模板：{"kind":"dead_end","title":"分支侦查截止","content":"已核实: ...；未能完成: ...；证据: ...","evidenceRefs":["<实际读取或产生文件的绝对路径>"]}。只有结论明确且 evidenceRefs 可复核时才可把 kind 改为 finding；没有可复核证据不得写 finding。content 必须 <=300 字。调用成功后立刻结束，禁止再调用任何其他工具。',
+            ))
           } catch { /* 收敛 steer 失败不阻断回合预算执行 */ }
         }
       }

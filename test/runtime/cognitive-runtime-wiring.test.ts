@@ -328,9 +328,13 @@ test('CRW3 createMemoryTools 透传认知配额，prts_memory_recall 召回零�
 })
 
 test('CRW4 start.ts 生产接线锚点守卫：trustedOnly Tier1、认知配额、摘要注入与后台编译', () => {
-  const startSrc = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'runtime', 'start.ts'), 'utf8')
-    + '\n'
-    + readFileSync(join(import.meta.dirname, '..', '..', 'src', 'runtime', 'boot', 'memory-runtime.ts'), 'utf8')
+  const bootDir = join(import.meta.dirname, '..', '..', 'src', 'runtime', 'boot')
+  const startSrc = [
+    readFileSync(join(import.meta.dirname, '..', '..', 'src', 'runtime', 'start.ts'), 'utf8'),
+    readFileSync(join(bootDir, 'memory-runtime.ts'), 'utf8'),
+    readFileSync(join(bootDir, 'context-assembly.ts'), 'utf8'),
+    readFileSync(join(bootDir, 'compaction-and-injectors.ts'), 'utf8'),
+  ].join('\n')
   assert.match(startSrc, /buildTier1SnapshotFromMemory\(\s*memory\s*,\s*\{[\s\S]*includeInferred:\s*true[\s\S]*includeObservations:\s*true[\s\S]*\}\s*\)/)
   assert.match(startSrc, /obsQuota:\s*3/)
   assert.match(startSrc, /PRTS_COGNITIVE_COMPILE\s*!==\s*'off'/)
