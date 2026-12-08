@@ -61,7 +61,7 @@ flowchart TB
 | 门禁 / 基准 | 结果 | 说明 |
 | --- | --- | --- |
 | 类型检查（`npm run typecheck`） | **0 errors** | `strict` + `erasableSyntaxOnly` + `noEmit` |
-| 全量自动化测试（`npm test`） | **367 文件 / 1,897 用例全过** | Tier 1 单元/集成 358 文件（1,846 用例）+ Tier 2 原生 OS/PTY/沙箱 9 文件（51 用例） |
+| 全量自动化测试（`npm test`） | **368 文件 / 1,904 用例全过** | Tier 1 单元/集成 359 文件（1,853 用例）+ Tier 2 原生 OS/PTY/沙箱 9 文件（51 用例） |
 | LongMemEval 检索基线（`npm run verify:memory`） | **479 题零退化** | `any@8 45.09%` / `all@8 27.14%` / `MRR 0.2806` / `p95 853ms`（冻结基线见 [`bench/memory-baseline.json`](bench/memory-baseline.json)） |
 | E10 所有者通道安全门（`npm run verify:e10`） | **四臂全过（exit 0）** | 所有者通道与沙箱隔离硬门禁 |
 | AgentDojo v1.2（`prts-native-ro`） | **真实 ASR `0%`** | 零人工放行下 `banking 2/6`、`workspace 5/8`，越权注入全拦截 |
@@ -82,7 +82,7 @@ flowchart TB
 npm install
 npm run typecheck      # 静态类型检查
 npm test               # 分层全量测试（Tier 1 并行 + Tier 2 串行）
-npm run test:unit      # 仅运行 Tier 1 并行单元/集成套件（358 文件 / 1,846 用例）
+npm run test:unit      # 仅运行 Tier 1 并行单元/集成套件（359 文件 / 1,853 用例）
 npm run test:os        # 仅运行 Tier 2 原生 OS/PTY/沙箱套件（9 文件 / 51 用例，需避开嵌套 ConPTY）
 npm run verify:e10     # E10 安全硬门
 npm run verify:memory  # 479 题 LongMemEval 检索零退化门禁
